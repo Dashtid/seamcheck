@@ -88,7 +88,7 @@ To probe a llama-server you started yourself, create the slot directory first, s
 with one slot and slot saving on, and run `probe` while nobody else uses that server:
 
 ```text
-mkdir work/slots
+mkdir -p work/slots
 
 llama-server -m model.gguf -np 1 --slot-save-path work/slots
 
