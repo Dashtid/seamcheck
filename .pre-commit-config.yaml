@@ -1,0 +1,169 @@
+# pre-commit hooks for this repository. Generated file: change the standard's
+# source, not this copy. A hand edit anywhere in it, the repository-specific
+# hooks at the bottom included, is lost when the file is regenerated.
+#
+# Every hook below is pinned to an exact revision, and a revision moves only once
+# its release is at least 7 days old (a security fix may move sooner). Pins move
+# in the standard's source, never in this file. `pre-commit autoupdate` takes the
+# newest tag on the day it appears, so it shows what is new; it does not choose
+# the pin.
+#
+# Before a repository takes this file, compare the revisions it already runs:
+# this file replaces them, so a hook it ran at a newer revision would move back
+# to the pin here.
+#
+# Install once per clone:
+#     pre-commit install --install-hooks
+#
+# There is deliberately no `mixed-line-ending` hook. .gitattributes owns line
+# endings, and its rule that *.ps1 stays CRLF is one that `--fix=lf` would fight
+# on every commit.
+
+# Paths NO hook may read or rewrite.
+#
+# Some files are records, not source, and rewriting one destroys what it records:
+#
+#   * a test fixture's exact bytes ARE the test. end-of-file-fixer fixing the end
+#     of a fixture whose checksum a test verifies makes that test fail exactly
+#     the way a real tamper would;
+#   * in a unified diff a context line MUST begin with a space, so
+#     trailing-whitespace stripping that space corrupts the patch. A .sarif is a
+#     scan result, which is evidence for the same reason.
+exclude: '(^|/)(tests?/fixtures|testdata|__snapshots__)/|\.(patch|diff|sarif)$'
+
+# pre-push is in the list because hooks can declare that stage (mypy, pytest,
+# pip-audit), and an install that omits the stage leaves those hooks as YAML
+# that never runs.
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+
+# A hook with no `stages` of its own runs at EVERY installed stage, so without
+# default_stages the whole file suite would also run against COMMIT_EDITMSG at
+# the commit-msg stage. Two things would follow:
+#
+#   * trailing-whitespace and end-of-file-fixer would rewrite the commit
+#     message, a file that is not source and not theirs to fix;
+#   * check-illegal-windows-names would FAIL every commit made from a git
+#     worktree nested inside the repository. Its pattern flags a path segment
+#     ending in a dot, and there pre-commit passes the message file as a
+#     relative path with several `../` segments - `/../` matches. Without
+#     default_stages, this fails with "Illegal Windows filenames" (the message
+#     file has to exist):
+#       pre-commit run --hook-stage commit-msg \
+#         --commit-msg-filename ../../some/path/COMMIT_EDITMSG \
+#         check-illegal-windows-names
+#     A commit then needs SKIP= or --no-verify, and a gate that forces its own
+#     bypass is worse than no gate.
+#
+# So file hooks default to the stages where a file list means something. The two
+# hooks that genuinely belong elsewhere name their stage themselves:
+# conventional-pre-commit (commit-msg) and gitleaks-history (manual).
+default_stages: [pre-commit, pre-push]
+minimum_pre_commit_version: "3.0.0"
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+        args: [--markdown-linebreak-ext=md]   # two trailing spaces are a hard break
+        # .editorconfig already rules that TSV trailing whitespace is data
+        # (empty trailing cells); the gate has to agree with the editor.
+        exclude: \.tsv$
+      - id: end-of-file-fixer
+      - id: check-merge-conflict
+      - id: check-case-conflict               # two files differing only in case break a Windows clone
+      # A shebang file committed at mode 100644 fails ruff EXE001 in CI - a rule
+      # that cannot fire on Windows, where there is no bit to be missing. This
+      # hook reads the mode from the git index, so it catches it here instead.
+      # Fix with `git add --chmod=+x <file>`.
+      - id: check-shebang-scripts-are-executable
+      - id: check-illegal-windows-names
+      - id: check-added-large-files
+        args: [--maxkb=1000]
+      - id: check-yaml
+        args: [--allow-multiple-documents]
+      - id: check-json
+      - id: check-toml
+      - id: detect-private-key
+
+  # detect-private-key above reads CONTENT, so a binary key store - .p12, .pfx,
+  # .jks - sails straight past it. The filename catches what content inspection
+  # cannot. Public halves (.pub) are deliberately not matched: a public key is
+  # meant to be committed.
+  - repo: local
+    hooks:
+      - id: forbid-key-material
+        name: forbid key/cert material by filename
+        entry: 'key or certificate material must never be committed (matched on FILENAME)'
+        language: fail
+        files: '((^|/)id_(rsa|dsa|ecdsa|ed25519)|\.(pem|key|p12|pfx|jks|keystore))$'
+
+  # A credential that reaches a commit has to be rotated, because the history
+  # keeps it. This is the hook that stops the commit, and it is the reason the
+  # hooks are worth having even in a repository that holds only notes.
+  #
+  # [i] The top-level exclude does NOT apply here: the hook ignores the
+  # filenames pre-commit passes and scans the content itself. That is the right
+  # behaviour - a real secret in a fixture is still a real secret - and a
+  # deliberately planted canary belongs in the repo's own .gitleaks.toml.
+  #
+  # [!] TWO hooks, because one of them cannot do the other's job. Upstream's
+  # entry is `gitleaks git --pre-commit --staged`, which scans what is about to
+  # be committed. That is exactly right at a commit and USELESS in CI, where
+  # nothing is ever staged: `pre-commit run --all-files` on a clean checkout
+  # reports "0 commits scanned, scanned ~0 bytes ... no leaks found" - a green
+  # pass over nothing. The manual-stage twin below scans the whole history
+  # instead and is what CI runs; --verbose is load-bearing, because without it
+  # pre-commit hides the "N commits scanned" line that shows whether anything
+  # was scanned. Same repo, same pinned rev, no second tool.
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+      - id: gitleaks
+        alias: gitleaks-history
+        name: gitleaks (full history)
+        entry: gitleaks git --redact --verbose --no-banner
+        pass_filenames: false
+        always_run: true
+        stages: [manual]
+
+  - repo: https://github.com/igorshubovych/markdownlint-cli
+    rev: v0.49.1
+    hooks:
+      # Rules live in .markdownlint.jsonc, which turns off the rules whose fixes
+      # corrupt or move prose. No --fix even so: a fix rewrites a document at
+      # commit time, where nobody reviews the change.
+      - id: markdownlint
+
+  - repo: https://github.com/compilerla/conventional-pre-commit
+    rev: v4.4.0
+    hooks:
+      - id: conventional-pre-commit
+        stages: [commit-msg]
+        args: [--strict]
+
+  # --- Python ---------------------------------------------------------------
+  # Line length and rule selection belong to each repository's own [tool.ruff]
+  # block, which is where Python tooling config lives; passing them here would
+  # silently override a repository that meant something different.
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      - id: ruff-check
+        args: [--fix, --exit-non-zero-on-fix]
+      # types_or is pinned back to the pre-0.16 set on purpose. From v0.16,
+      # ruff-pre-commit's own set includes `markdown`, and with it ruff format
+      # rewrites the ```python fences inside every .md file -- collapsing
+      # hand-aligned comment columns in documentation examples that are shaped
+      # that way deliberately. Prose is markdownlint's job; this hook formats
+      # code. Drop the override only as a deliberate decision, not by accident.
+      - id: ruff-format
+        types_or: [python, pyi, jupyter]
+
+  # ---------------------------------------------------------------------------
+  # REPO-SPECIFIC HOOKS BELOW THIS LINE
+  # Generated too: the hooks below are this repository's own, kept with the
+  # standard's source, and a hand edit here is lost when the file is
+  # regenerated. Change the source, not this copy.
+  # ---------------------------------------------------------------------------

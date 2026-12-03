@@ -1,0 +1,83 @@
+# Line endings, declared once so every machine, editor and CI agent agrees.
+# Generated file: change the standard's source, not this copy. Rules of this
+# repository's own go below the marker at the end.
+#
+# WHY THIS FILE EXISTS: Git for Windows sets core.autocrlf=true system-wide, so git
+# stores LF and checks out CRLF - and says so, loudly, on every single `git add`
+# ("LF will be replaced by CRLF the next time Git touches it"). That warning is
+# harmless and endless, and it hides real ones. Declaring the rules here makes the
+# behaviour explicit and identical on any machine, whatever its autocrlf happens to
+# be. Adding it does not rewrite history: with autocrlf=true the blobs are already
+# LF, so `git add --renormalize .` is a no-op; run it to confirm.
+
+# Normalise everything text-like to LF in the repository.
+* text=auto
+
+# Text formats: LF in the repository and in the working tree.
+# (.bash and .bats are bash; bats tests run on Linux runners.)
+# [!] No trailing comments on a rule line - git parses the '#' as another
+# attribute name and warns on every command.
+*.md    text eol=lf
+*.txt   text eol=lf
+*.rst   text eol=lf
+*.py    text eol=lf
+*.pyi   text eol=lf
+*.sh    text eol=lf
+*.bash  text eol=lf
+*.bats  text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.json  text eol=lf
+*.jsonc text eol=lf
+*.toml  text eol=lf
+*.cfg   text eol=lf
+*.ini   text eol=lf
+*.tsv   text eol=lf
+*.csv   text eol=lf
+*.sql   text eol=lf
+*.ts    text eol=lf
+*.tsx   text eol=lf
+*.js    text eol=lf
+*.vue   text eol=lf
+*.css   text eol=lf
+*.html  text eol=lf
+Dockerfile      text eol=lf
+*.dockerfile    text eol=lf
+
+# Windows-native scripts: CRLF, because that is how they are edited and run.
+*.ps1   text eol=crlf
+*.psm1  text eol=crlf
+*.psd1  text eol=crlf
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+
+# Binary: never normalise, never diff, never try to merge.
+*.png    binary
+*.jpg    binary
+*.jpeg   binary
+*.gif    binary
+*.ico    binary
+*.svg    text eol=lf
+*.pdf    binary
+*.zip    binary
+*.gz     binary
+*.tgz    binary
+*.7z     binary
+*.docx   binary
+*.xlsx   binary
+*.pptx   binary
+*.dcm    binary
+*.bundle binary
+*.woff   binary
+*.woff2  binary
+*.ttf    binary
+*.otf    binary
+*.eot    binary
+
+# ---------------------------------------------------------------------------
+# REPO-SPECIFIC RULES BELOW THIS LINE
+# Everything above is generated and is replaced whole when the file is
+# regenerated: change the standard's source, not this copy. Everything below is
+# this repository's own and is kept as it is: merge drivers, evidence trees that
+# must never be filtered, linguist overrides.
+# ---------------------------------------------------------------------------

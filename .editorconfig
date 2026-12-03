@@ -1,0 +1,59 @@
+# One indentation and encoding contract, honoured by VS Code, Visual Studio,
+# JetBrains and most editors without a plugin. Pairs with .gitattributes: that file
+# decides what lands in git, this one decides what the editor types.
+#
+# Generated file: change the standard's source, not this copy. Repo-specific
+# rules go below the marker at the bottom of this file; the block above it is
+# replaced whole when the file is regenerated.
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+# Markdown uses two trailing spaces as a hard line break, so stripping them
+# silently changes rendered output.
+[*.{md,markdown}]
+trim_trailing_whitespace = false
+max_line_length = off
+
+[*.py]
+indent_size = 4
+max_line_length = 100
+
+[*.{ts,tsx,js,jsx,vue,css,scss,html}]
+indent_size = 2
+max_line_length = 100
+
+[*.{yml,yaml,json,jsonc}]
+indent_size = 2
+
+[*.{toml,ini,cfg}]
+indent_size = 2
+
+# Windows-native scripts stay CRLF, matching .gitattributes. 120 columns because
+# PowerShell's verb-noun cmdlets and named parameters run long by design.
+[*.{ps1,psm1,psd1,bat,cmd}]
+end_of_line = crlf
+indent_size = 4
+max_line_length = 120
+
+[Makefile]
+indent_style = tab
+
+# Tab-separated data is defined by its tabs.
+[*.tsv]
+indent_style = tab
+trim_trailing_whitespace = false
+
+# ---------------------------------------------------------------------------
+# REPO-SPECIFIC RULES BELOW THIS LINE
+# Everything above is generated and is replaced whole when the file is
+# regenerated: change the standard's source, not this copy. Everything below is
+# this repository's own and is kept as it is: settings for this repository
+# only.
+# ---------------------------------------------------------------------------

@@ -1,0 +1,23 @@
+# Paths markdownlint must not read. Generated file: change the standard's
+# source, not this copy. Paths of this repository's own go below the marker at
+# the end.
+node_modules/
+.venv/
+venv/
+build/
+dist/
+.tox/
+htmlcov/
+site/
+
+# Test fixtures are inputs to a parser: their exact bytes, including deliberate
+# malformations, ARE the test. Reformatting one rewrites the test it belongs to.
+**/tests/fixtures/**
+**/test/fixtures/**
+
+# ---------------------------------------------------------------------------
+# REPO-SPECIFIC IGNORES BELOW THIS LINE
+# Everything above is generated and is replaced whole when the file is
+# regenerated: change the standard's source, not this copy. Everything below is
+# this repository's own and is kept as it is.
+# ---------------------------------------------------------------------------
