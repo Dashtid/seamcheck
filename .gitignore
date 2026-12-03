@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# A lab run's work directory holds slot files (KV state), raw server logs and
+# rendered prompts. None of it belongs in the repository; the JSON record does.
+work/
+slots/
+prompts/
+*.bin
+*.gguf
+llama-server.log
