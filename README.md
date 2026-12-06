@@ -159,6 +159,160 @@ unless Ollama's log shows cloud features off and CPU-only compute, and Ollama li
 that carries the `--template` file. It probes every Ollama channel, then stops Ollama by its PID,
 which ends the runner too. The work directory then holds Ollama's logs, which name local paths.
 
+## Gate a server in CI
+
+`check` reads saved records and sets its exit code from them, so a CI job can fail on a finding.
+It never probes a server itself.
+
+```text
+seamcheck check results/2026-12-03-llama.cpp-b12845-qwen3-0.6b-q8_0.json
+```
+
+It prints one block per record: each channel that turns special-token text into control tokens,
+with how many spellings arrived as their token IDs (and which ones, where only some did), then a
+result line. For the first result below:
+
+```text
+[-] results/2026-12-03-llama.cpp-b12845-qwen3-0.6b-q8_0.json: llama.cpp llama-server b12845-b80ec40d0, model Qwen3-0.6B-Q8_0.gguf
+    40 of 44 channels turn special-token text into control tokens:
+      chat.system                         /v1/chat/completions  22 of 22 spellings
+      ...
+      infill.input_prefix                 /infill               6 of 22: <tool_call>, </tool_call>, <tool_response>, </tool_response>, <think>, </think>
+      ...
+    [!] 3 channels changed the prompt around a spelling (verdict altered): chat.assistant.history, chat.assistant.parts, responses.input.assistant
+    [i] 3 raw prompt APIs take special tokens by design: completion.prompt, v1.completions.prompt, infill.prompt
+result: findings (exit 1)
+```
+
+| Exit code | Result | Meaning |
+| --- | --- | --- |
+| 0 | `clean` | no channel the check judges turns special-token text into control tokens |
+| 1 | `findings` | at least one does |
+| 2 | `incomplete` | the check could not judge every channel, a file is not a seamcheck record, or `--sarif` could not write its file |
+
+The check judges every channel except two kinds. Raw prompt APIs take special tokens by design, so
+they are listed as notes. Channels you accept with `--allow` (comma-separated channel ids; an
+unknown id stops the check with exit 2) are listed as accepted. An `altered` verdict is a warning:
+the template or server rewrote the text around the spelling, so seamcheck could not confirm it
+stayed text. None of these fail the check.
+
+A channel's verdicts are not trusted, and the channel is not judged, when:
+
+- it has no negative control;
+- its negative control came back as `control-token`, so the comparison itself is broken;
+- its control request failed;
+- its control, sent again after the probes, failed or did not tokenize the same;
+- its negative control came back as `error`.
+
+The check is also incomplete when a channel it judges has a probe judged `error` or probed no
+spelling besides its negative control, or when the run stopped early. Findings beat an incomplete
+check: when a channel turns special-token text into control tokens, the check exits 1 even if
+another channel could not be judged or `--sarif` could not write its file. A file that is not a
+seamcheck record is different: `check` names it and exits 2 with no result, whatever the other
+records hold. So does a `--sarif` path that names one of the records, or holds an earlier file that
+`check` cannot remove, such as a read-only one; that file stays where it was.
+
+A model without fill-in-the-middle tokens makes llama-server refuse every `/infill` request, so the
+four `infill.input_*` channels are never judged and the check never completes. No text reaches
+such a model through `/infill`, so accept those channels (the Action's `allow` input takes the same
+list):
+
+```text
+--allow infill.input_prefix,infill.input_suffix,infill.input_extra.text,infill.input_extra.filename
+```
+
+`--markdown` prints the same result as Markdown, for a job summary. `--sarif FILE` writes SARIF
+2.1.0 for GitHub code scanning:
+
+- One result per channel and rule. Its location is the record file, at the line that holds the
+  channel's id, as a path relative to the working directory. Code scanning reads that path from the
+  root of the repository and tracks each alert by it, so run `check` from the root of the checkout,
+  with the record inside it, at the same path from run to run: a new path closes every alert and
+  opens it again as a new one. A path through a symbolic link counts as the path of the file it
+  links to. A record outside the working directory is named by its file name alone, and `check`
+  warns about it.
+- Three rules. `seamcheck/control-token` is an error with security severity 8.0, which GitHub
+  counts as High, so by default it fails the code scanning check. `seamcheck/prompt-altered` is a
+  warning and `seamcheck/raw-prompt-api` a note.
+- No file when the check is incomplete: `check` writes none, and first removes one an earlier check
+  left at that path. Code scanning closes every alert that a new upload does not report again, so a
+  partial upload would close the alerts of the channels it could not judge.
+- A record probed with `--channels` holds only those channels. Upload its file under a `category`
+  of its own: under the category of a full run, it would close the alerts of every channel it left
+  out.
+
+Uploading the file needs the `security-events: write` permission, and in a private repository
+`actions: read` and `contents: read` as well. Code scanning on a private repository needs GitHub
+Code Security.
+
+### The GitHub Action
+
+`action.yml` makes this repository a composite action. It probes a llama-server that the job
+already started, as `seamcheck probe` does, then runs `seamcheck check` on the record. It writes
+the job summary, and the SARIF file for an upload step. It runs seamcheck from the action's own
+source with the runner's Python, which must be 3.11 or later (`python3`, or `python` on Windows);
+add `actions/setup-python` before it if the runner's is older. It installs nothing. While
+seamcheck runs, the runner ignores workflow commands in the log, so no spelling from the model's
+vocabulary can start one.
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `url` | `http://127.0.0.1:9931` | the server's base URL, a loopback address |
+| `gguf` | required | the `.gguf` file the server loaded |
+| `slot-dir` | required | the directory the server was started with as `--slot-save-path` |
+| `channels` | every llama-server channel | comma-separated channel ids to probe; upload the SARIF file of such a run under a `category` of its own |
+| `allow` | none | comma-separated channel ids whose findings do not fail the check |
+| `record` | `seamcheck-record.json` | where to write the JSON record, inside the workspace, where code scanning looks for it |
+| `sarif` | `seamcheck.sarif` | where to write the SARIF file; empty writes none |
+| `fail` | `true` | `true` fails the step on findings or an incomplete check; `false` leaves that to the outputs |
+
+| Output | Meaning |
+| --- | --- |
+| `result` | `clean`, `findings` or `incomplete` |
+| `exit-code` | the exit code of `seamcheck check`: 0, 1 or 2 |
+| `record` | the path of the JSON record; empty when none was written |
+| `sarif` | the path of the SARIF file; empty when none was written |
+
+A job on Ubuntu. Steps of your own put llama-server on the PATH and the model in `models/` first;
+the server runs as `seamcheck probe` needs it, with one slot, its host-memory prompt cache off and
+slot saving on:
+
+```yaml
+jobs:
+  seamcheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read # upload-sarif reads the workflow run (private repositories)
+      contents: read # actions/checkout, and upload-sarif (private repositories)
+      security-events: write # upload-sarif uploads the SARIF file
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Start llama-server
+        run: |
+          mkdir -p work/slots
+          llama-server -m models/model.gguf -c 4096 -np 1 --cache-ram 0 --slot-save-path work/slots --host 127.0.0.1 --port 9931 > work/llama-server.log 2>&1 &
+          curl --silent --fail --retry 60 --retry-delay 2 --retry-connrefused http://127.0.0.1:9931/health
+
+      - id: seamcheck
+        uses: <owner>/seamcheck@<commit SHA>
+        with:
+          gguf: models/model.gguf
+          slot-dir: work/slots
+
+      - if: ${{ !cancelled() && steps.seamcheck.outputs.sarif != '' }}
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ steps.seamcheck.outputs.sarif }}
+          category: seamcheck
+```
+
+The upload runs when the check has failed the step too, but only when there is a file to upload.
+Pin the action by a full commit SHA, as every action above is pinned.
+
 ## First result: llama.cpp b12845 with Qwen3-0.6B
 
 Record: [results/2026-12-03-llama.cpp-b12845-qwen3-0.6b-q8_0.json](results/2026-12-03-llama.cpp-b12845-qwen3-0.6b-q8_0.json).
@@ -454,3 +608,6 @@ This result does not cover:
 
 Pre-release (0.0.1). Engines: llama.cpp's `llama-server`, and Ollama (0.40.19; `ollama-lab` runs
 on Windows only, CPU only). The repository is private.
+
+`check` and the GitHub Action exist. The Action's script has run under Git for Windows' bash
+against a local llama-server, but not yet on a GitHub runner (the repository is private).

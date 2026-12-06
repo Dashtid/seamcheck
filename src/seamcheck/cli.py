@@ -1,4 +1,4 @@
-"""Command line: list a model's special tokens, probe a server, run a lab, or summarise records."""
+"""Command line: list special tokens, probe a server, run a lab, summarise records, or gate CI."""
 
 from __future__ import annotations
 
@@ -7,12 +7,13 @@ import hashlib
 import json
 import os
 import sys
+import traceback
 import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import __version__, lab, ollama_lab
+from . import __version__, gate, lab, ollama_lab
 from .channels import CHANNEL_IDS, CHANNELS, Channel, select
 from .client import Client, is_loopback_host
 from .gguf import SpecialToken, Vocab, read_vocab
@@ -26,6 +27,7 @@ from .markers import (
 from .ollama_channels import OLLAMA_CHANNEL_IDS, OLLAMA_CHANNELS, OLLAMA_NEVER_SEND
 from .probe import OLLAMA, Prober, check_same_model, find_load_time_specials, tokenizer_table
 from .report import compare, overall, record_label, table
+from .sarif import build_sarif, inside
 
 SCHEMA = 1
 
@@ -414,6 +416,105 @@ def cmd_summary(args: argparse.Namespace) -> int:
     return 0
 
 
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return a.samefile(b)
+    except OSError:  # one of them does not exist
+        return False
+
+
+def _clear(path: Path) -> str | None:
+    """Remove a file at `path`, if there is one; why that failed, or None."""
+    try:
+        # os.path.isfile is False on any stat error; Path.is_file raises some
+        # before Python 3.14. A path that cannot be written fails at the write.
+        if os.path.isfile(path):
+            path.unlink()
+    except OSError as err:
+        return err.strerror or type(err).__name__
+    return None
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    """Exit 0 clean, 1 findings, 2 could not judge; a crash is 2 as well.
+
+    Python exits 1 on an uncaught exception, which a CI job would read as a finding.
+    """
+    try:
+        return _check(args)
+    except Exception:
+        print("[-] check stopped on an unexpected error; the check is incomplete", file=sys.stderr)
+        traceback.print_exc()
+        return gate.EXIT_CODES[gate.INCOMPLETE]
+
+
+def _check(args: argparse.Namespace) -> int:
+    allow = frozenset(args.allow or ())
+    if args.sarif and any(_same_file(Path(args.sarif), Path(path)) for path in args.records):
+        print(
+            f"[-] the --sarif file is one of the records: {gate.safe(args.sarif)}", file=sys.stderr
+        )
+        return gate.EXIT_CODES[gate.INCOMPLETE]
+    # A SARIF file an earlier check left there must not pass for this one's.
+    if args.sarif and (reason := _clear(Path(args.sarif))) is not None:
+        print(f"[-] could not remove the old {gate.safe(args.sarif)}: {reason}", file=sys.stderr)
+        return gate.EXIT_CODES[gate.INCOMPLETE]
+    evaluations: list[gate.Evaluation] = []
+    texts: list[str] = []
+    for path in args.records:
+        try:
+            text, record = gate.load_record(Path(path))
+            evaluation = gate.evaluate(record, path, allow)
+        except gate.RecordError as err:
+            print(f"[-] {gate.safe(path)}: {err}", file=sys.stderr)
+            continue
+        evaluations.append(evaluation)
+        texts.append(text)
+    if len(evaluations) < len(args.records):
+        return gate.EXIT_CODES[gate.INCOMPLETE]
+    outcome = gate.overall_outcome(evaluations)
+    if args.sarif:
+        if not all(evaluation.complete for evaluation in evaluations):
+            # Code scanning closes every alert an upload does not repeat.
+            print(
+                "[!] no SARIF written: the check is incomplete, and a partial upload would close "
+                "the code scanning alerts of every channel it did not judge",
+                file=sys.stderr,
+            )
+        elif not _write_sarif(args.sarif, evaluations, texts) and outcome == gate.CLEAN:
+            # Without its SARIF file a clean check is incomplete; a finding still stands.
+            outcome = gate.INCOMPLETE
+    # Printed last, so that the result line says the exit code the check returns.
+    render = gate.render_markdown if args.markdown else gate.render_text
+    print(render(evaluations, outcome))
+    return gate.EXIT_CODES[outcome]
+
+
+def _write_sarif(path: str, evaluations: list[gate.Evaluation], texts: list[str]) -> bool:
+    """Write the SARIF file of a complete check; False, said on stderr, when that fails."""
+    root = Path.cwd()
+    for evaluation in evaluations:
+        if not inside(evaluation.path, root):
+            print(
+                f"[!] {gate.safe(evaluation.path)} is outside the working directory: the SARIF "
+                "file names it by its file name alone, and code scanning looks for that in the "
+                "checkout",
+                file=sys.stderr,
+            )
+    out = Path(path)
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(build_sarif(evaluations, texts, root), indent=2, ensure_ascii=False)
+        out.write_text(text + "\n", encoding="utf-8", newline="\n")
+    except OSError as err:
+        reason = err.strerror or type(err).__name__
+        print(f"[-] could not write {gate.safe(path)}: {reason}", file=sys.stderr)
+        _clear(out)  # what a failed write left there is not a SARIF file
+        return False
+    print(f"[+] wrote {gate.safe(path)}", file=sys.stderr)
+    return True
+
+
 def _channel_ids(value: str, known: tuple[str, ...]) -> list[str]:
     ids = [v.strip() for v in value.split(",") if v.strip()]
     if not ids:
@@ -430,6 +531,10 @@ def _channels_arg(value: str) -> list[str]:
 
 def _ollama_channels_arg(value: str) -> list[str]:
     return _channel_ids(value, OLLAMA_CHANNEL_IDS)
+
+
+def _allow_arg(value: str) -> list[str]:
+    return _channel_ids(value, CHANNEL_IDS + OLLAMA_CHANNEL_IDS)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -524,6 +629,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("results", nargs="+", help="one or more JSON records")
     p.add_argument("--markdown", action="store_true")
     p.set_defaults(func=cmd_summary)
+
+    p = sub.add_parser(
+        "check", help="judge saved records for CI: exit 0 clean, 1 findings, 2 could not judge"
+    )
+    p.add_argument("records", nargs="+", help="one or more JSON records")
+    p.add_argument(
+        "--allow",
+        type=_allow_arg,
+        help="comma-separated channel ids whose findings do not fail the check",
+    )
+    p.add_argument("--sarif", help="write SARIF 2.1.0 for GitHub code scanning to this file")
+    p.add_argument("--markdown", action="store_true", help="print Markdown for a job summary")
+    p.set_defaults(func=cmd_check)
     return parser
 
 

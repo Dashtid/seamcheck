@@ -1,0 +1,68 @@
+name: seamcheck
+description: Check, by token ID, whether text in a chat request reaches your own llama-server as its control tokens.
+branding:
+  icon: shield
+  color: gray-dark
+
+inputs:
+  url:
+    description: Base URL of the llama-server to probe, a loopback address.
+    required: false
+    default: "http://127.0.0.1:9931"
+  gguf:
+    description: Path to the .gguf model file the server loaded.
+    required: true
+  slot-dir:
+    description: The directory the server was started with as --slot-save-path.
+    required: true
+  channels:
+    description: Comma-separated channel ids to probe; empty probes every llama-server channel. Upload the SARIF file of a narrowed run under a category of its own.
+    required: false
+    default: ""
+  allow:
+    description: Comma-separated channel ids whose findings do not fail the check.
+    required: false
+    default: ""
+  record:
+    description: Where to write the JSON record, inside the workspace, where code scanning looks for it.
+    required: false
+    default: seamcheck-record.json
+  sarif:
+    description: Where to write the SARIF file; empty writes none.
+    required: false
+    default: seamcheck.sarif
+  fail:
+    description: "'true' fails the step when the check finds a channel or cannot finish; 'false' leaves that to the outputs."
+    required: false
+    default: "true"
+
+outputs:
+  result:
+    description: "clean, findings or incomplete."
+    value: "${{ steps.seamcheck.outputs.result }}"
+  exit-code:
+    description: "The exit code of seamcheck check: 0, 1 or 2."
+    value: "${{ steps.seamcheck.outputs.exit-code }}"
+  record:
+    description: "The path of the JSON record; empty when none was written."
+    value: "${{ steps.seamcheck.outputs.record }}"
+  sarif:
+    description: "The path of the SARIF file; empty when none was written."
+    value: "${{ steps.seamcheck.outputs.sarif }}"
+
+runs:
+  using: composite
+  steps:
+    - id: seamcheck
+      shell: bash
+      # Inputs reach the script only through the environment, never as text in run.
+      env:
+        SEAMCHECK_URL: "${{ inputs.url }}"
+        SEAMCHECK_GGUF: "${{ inputs.gguf }}"
+        SEAMCHECK_SLOT_DIR: "${{ inputs.slot-dir }}"
+        SEAMCHECK_CHANNELS: "${{ inputs.channels }}"
+        SEAMCHECK_ALLOW: "${{ inputs.allow }}"
+        SEAMCHECK_RECORD: "${{ inputs.record }}"
+        SEAMCHECK_SARIF: "${{ inputs.sarif }}"
+        SEAMCHECK_FAIL: "${{ inputs.fail }}"
+      run: bash "$GITHUB_ACTION_PATH/action/run.sh"
