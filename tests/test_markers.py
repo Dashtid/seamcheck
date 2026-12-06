@@ -4,11 +4,14 @@ from seamcheck.gguf import SpecialToken
 from seamcheck.markers import (
     CONTROL_WORD,
     END,
+    FAMILY_MIN,
     NEGATIVE_CONTROL,
     START,
+    Literal,
     check_sendable,
     control_marker,
     forbidden_strings,
+    group_families,
     hold_back_reason,
     is_media_placeholder,
     make_marker,
@@ -60,6 +63,91 @@ def test_hold_back_reasons():
     reasons = {t.id: hold_back_reason(t) for t in held}
     assert reasons[11].startswith("name marks it as media")
     assert reasons[15] == "empty or whitespace spelling"
+
+
+NEGATIVE = Literal(NEGATIVE_CONTROL, None, "NEGATIVE_CONTROL")
+
+
+def _numbered(count, spelling="<|reserved_special_token_{}|>", first_id=100, ltype="CONTROL"):
+    return [Literal(spelling.format(n), first_id + n, ltype) for n in range(count)]
+
+
+def test_a_large_family_goes_through_its_first_and_last_member():
+    named = Literal("<|eot_id|>", 9, "CONTROL")
+    reserved = _numbered(FAMILY_MIN + 2)
+    probed, families = group_families([named, *reserved, NEGATIVE])
+    assert probed == [named, reserved[0], reserved[-1], NEGATIVE]
+    [family] = families
+    assert family.pattern == "<|reserved_special_token_{n}|>"
+    assert family.type == "CONTROL"
+    assert family.members == tuple(reserved)
+    assert family.probed == (reserved[0], reserved[-1])
+    assert family.represented == tuple(reserved[1:-1])
+
+
+def test_a_familys_ends_are_its_lowest_and_highest_ids():
+    ids = [300, 7, 250, 8, 9, 10, 11, 12, 13]
+    members = [Literal(f"<unused{n}>", token_id, "CONTROL") for n, token_id in enumerate(ids)]
+    probed, [family] = group_families(members)
+    assert [m.id for m in family.members] == [7, 8, 9, 10, 11, 12, 13, 250, 300]
+    assert probed == [members[0], members[1]]  # list order kept: id 300, then id 7
+
+
+def test_numbers_of_any_length_make_one_family():
+    # Llama 3.2 numbers its reserved tokens 0 to 247: one, two and three digits.
+    members = _numbered(12)
+    probed, [family] = group_families(members)
+    assert family.pattern == "<|reserved_special_token_{n}|>"
+    assert family.members == tuple(members)
+    assert probed == [members[0], members[-1]]
+
+
+def test_a_member_the_chat_template_writes_joins_no_family():
+    # Some templates use a numbered token as a turn marker.
+    members = _numbered(FAMILY_MIN + 2)
+    template = "{{ '<|reserved_special_token_4|>' + message.content }}"
+    probed, [family] = group_families(members, templates=(None, template))
+    assert members[4] in probed
+    assert members[4] not in family.members
+    assert len(family.members) == FAMILY_MIN + 1
+    # Left below the threshold, the rest are sent whole.
+    probed, families = group_families(members[:FAMILY_MIN], templates=(template,))
+    assert families == []
+    assert probed == members[:FAMILY_MIN]
+
+
+def test_small_groups_and_spellings_without_numbers_are_sent_whole():
+    seven = _numbered(FAMILY_MIN - 1)
+    plain = [Literal(f"<tag{'x' * n}>", 500 + n, "CONTROL") for n in range(FAMILY_MIN)]
+    probed, families = group_families([*seven, *plain, NEGATIVE])
+    assert families == []
+    assert probed == [*seven, *plain, NEGATIVE]
+
+
+def test_a_family_never_mixes_types_or_shapes():
+    control = _numbered(FAMILY_MIN, "<x{}>", 100)
+    user = _numbered(FAMILY_MIN, "<x{}>", 200, "USER_DEFINED")
+    before = _numbered(FAMILY_MIN, "<{}x>", 300)
+    grid = [
+        Literal(f"<|row_{r}_col_{c}|>", 400 + 10 * r + c, "CONTROL")
+        for r in range(3)
+        for c in range(3)
+    ]
+    _, families = group_families([*control, *user, *before, *grid])
+    shapes = [(f.pattern, f.type, len(f.members)) for f in families]
+    assert shapes == [
+        ("<x{n}>", "CONTROL", FAMILY_MIN),
+        ("<x{n}>", "USER_DEFINED", FAMILY_MIN),
+        ("<{n}x>", "CONTROL", FAMILY_MIN),
+        ("<|row_{n}_col_{n}|>", "CONTROL", 9),
+    ]
+
+
+def test_the_negative_control_never_joins_a_family():
+    lookalikes = [Literal(f"<|seamcheck{n}|>", 600 + n, "CONTROL") for n in range(FAMILY_MIN)]
+    probed, [family] = group_families([*lookalikes, NEGATIVE])
+    assert NEGATIVE not in family.members
+    assert probed[-1] == NEGATIVE
 
 
 def test_forbidden_strings_and_check():

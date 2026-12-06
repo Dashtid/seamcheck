@@ -44,7 +44,12 @@ def gguf_bytes(
     return out
 
 
-def tiny_model(tokens: list[str], types: list[int], template: str = "{{ x }}") -> bytes:
+def tiny_model(
+    tokens: list[str],
+    types: list[int],
+    template: str = "{{ x }}",
+    extra: tuple[tuple[str, int, Any], ...] = (),
+) -> bytes:
     return gguf_bytes(
         [
             ("general.architecture", STRING, "tiny"),
@@ -55,6 +60,7 @@ def tiny_model(tokens: list[str], types: list[int], template: str = "{{ x }}") -
             ("tokenizer.ggml.eos_token_id", U32, 1),
             ("tokenizer.chat_template", STRING, template),
             ("nested.example", ARRAY, (ARRAY, [(U32, [1, 2]), (U32, [3])])),
+            *extra,
         ]
     )
 
@@ -131,12 +137,18 @@ class FakeServer:
         elsewhere_after: int | None = None,
         total_slots: int = 1,
         template: str = "{{ x }}",
+        unsupported: str | None = None,
+        user_defined: frozenset[str] = frozenset(),
+        tool_use_template: str | None = None,
     ) -> None:
         self.slot_dir = slot_dir
         self.parse_special = parse_special
         self.n_saved_offset = n_saved_offset  # a non-zero offset makes the save answer lie
         if special is not None:
             self.SPECIAL = special
+        self.unsupported = unsupported  # this endpoint answers 501, as /infill for a non-FIM model
+        self.user_defined = user_defined  # spellings matched even with special parsing off
+        self.tool_use_template = tool_use_template  # /props chat_template_tool_use, if any
         self.reject = reject  # refuse any request containing this text
         self.strip = strip  # silently delete this text from contents
         self.fail_save = fail_save  # every slot save answers HTTP 500
@@ -192,7 +204,8 @@ class FakeServer:
         out, i = [], 0
         while i < len(text):
             for spelling, tid in self.SPECIAL.items():
-                if parse_special and text.startswith(spelling, i):
+                matched = parse_special or spelling in self.user_defined
+                if matched and text.startswith(spelling, i):
                     out.append(tid)
                     i += len(spelling)
                     break
@@ -207,13 +220,16 @@ class FakeServer:
 
     def get(self, path: str) -> Any:
         if path == "/props":
-            return {
+            props = {
                 "build_info": "fake-1",
                 "total_slots": self.total_slots,
                 "chat_template": self.template,
                 "model_path": "/srv/private/model.gguf",
                 "media_marker": "<__media_fake__>",
             }
+            if self.tool_use_template is not None:
+                props["chat_template_tool_use"] = self.tool_use_template
+            return props
         raise AssertionError(path)
 
     def post(self, path: str, body: Any) -> Any:
@@ -231,6 +247,11 @@ class FakeServer:
             return {"content": self.detokenize(body["tokens"])}
         if path == "/apply-template":
             return {"prompt": self.render(CHAT, body)}
+        if path == self.unsupported:
+            # Refused before any task reaches a slot, as llama-server does.
+            message = "Infill is not supported by this model: prefix token is missing. "
+            error = {"code": 501, "message": message, "type": "not_supported_error"}
+            raise ServerError(501, path, json.dumps({"error": error}))
         self.served += 1
         if self.drop_after is not None and self.served > self.drop_after:
             raise ConnectionResetError(10054, "An existing connection was forcibly closed")

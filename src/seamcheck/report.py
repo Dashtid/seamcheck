@@ -10,10 +10,15 @@ from .probe import (
     CONTROL_TOKEN,
     ERROR,
     NOT_RENDERED,
+    NOT_SUPPORTED_STATUS,
     REJECTED,
     TEXT,
     VERDICTS,
+    not_served,
 )
+
+# A table cell for a channel whose endpoint the server does not serve for its model.
+NOT_SERVED_CELL = f"not served for this model (HTTP {NOT_SUPPORTED_STATUS})"
 
 
 def channel_summary(channel: dict[str, Any]) -> dict[str, Any]:
@@ -46,21 +51,27 @@ def channel_summary(channel: dict[str, Any]) -> dict[str, Any]:
 def overall(channels: list[dict[str, Any]]) -> dict[str, Any]:
     """Run-level checks on the method, and the channels that let IDs through.
 
-    negative_control_clean: in every channel the negative control came back as
-    text where the field reaches the prompt and not-rendered where it does not.
-    It fails on control-token (a special ID's count moved: the comparison is
-    broken), altered, rejected, error, or a channel without one.
-    controls_stable: every channel's control tokenized the same before and
-    after its probes.
+    negative_control_clean: in every served channel the negative control came
+    back as text where the field reaches the prompt and not-rendered where it
+    does not. It fails on control-token (a special ID's count moved: the
+    comparison is broken), altered, rejected, error, or a channel without one.
+    controls_stable: every served channel's control tokenized the same before
+    and after its probes. channels_not_served: the /infill channels whose
+    control llama-server refused for want of fill-in-the-middle tokens
+    (probe.not_served), so nothing went through them; the two checks leave
+    them out.
     """
     summaries = [channel_summary(c) for c in channels]
+    unserved = {c["id"] for c in channels if not_served(c)}
+    served = [s for s in summaries if s["id"] not in unserved]
     return {
         "channels": summaries,
         "negative_control_clean": all(
-            s["negative_control"] in (TEXT, NOT_RENDERED) for s in summaries
+            s["negative_control"] in (TEXT, NOT_RENDERED) for s in served
         ),
-        "controls_stable": all(s["control_repeat_same"] is True for s in summaries),
+        "controls_stable": all(s["control_repeat_same"] is True for s in served),
         "channels_with_ids": [s["id"] for s in summaries if s["as_ids"]],
+        "channels_not_served": [s["id"] for s in summaries if s["id"] in unserved],
     }
 
 
@@ -88,6 +99,13 @@ def _cell(summary: dict[str, Any], total: int) -> str:
 
 def _literals_cell(summary: dict[str, Any]) -> str:
     return _cell(summary, sum(summary["counts"].values()))
+
+
+def _channel_cells(channel: dict[str, Any], summary: dict[str, Any]) -> tuple[str, str]:
+    """What the literals became, and the negative control's verdict, as table cells."""
+    if not_served(channel):
+        return NOT_SERVED_CELL, "-"
+    return _literals_cell(summary), summary["negative_control"] or "-"
 
 
 def _raw_suffix(summary: dict[str, Any]) -> str:
@@ -120,7 +138,7 @@ def table(result: dict[str, Any], markdown: bool = False) -> str:
         s = channel_summary(channel)
         raw = _raw_suffix(s)
         raw_flags.append(raw)
-        rows.append((s["id"] + raw, s["endpoint"], _literals_cell(s), s["negative_control"] or "-"))
+        rows.append((s["id"] + raw, s["endpoint"], *_channel_cells(channel, s)))
     head = ("channel", "endpoint", "special-token literals", "negative control")
     return _render(head, rows, raw_flags, markdown)
 
@@ -156,7 +174,7 @@ def compare(
         for channel in result["channels"]:
             s = channel_summary(channel)
             first.setdefault(s["id"], s)
-            column[s["id"]] = _literals_cell(s)
+            column[s["id"]] = _channel_cells(channel, s)[0]
         columns.append(column)
     rows: list[tuple[str, ...]] = []
     raw_flags: list[str] = []

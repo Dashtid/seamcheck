@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from _build import FakeServer, tiny_model
+from _build import STRING, FakeServer, tiny_model
 
 from seamcheck import __version__, cli, lab
 from seamcheck.cli import _dump, build_parser, main, record_url, run_probe, summary_labels
@@ -83,6 +83,55 @@ def test_lab_runs_require_the_models_own_template(tmp_path):
         )
 
 
+def _template_run(tmp_path, file_template, served_template):
+    model = tmp_path / "m.gguf"
+    model.write_bytes(tiny_model(TOKENS, TYPES, template=file_template))
+    vocab = read_vocab(model)
+    server = FakeServer(tmp_path, special=SAME_IDS, template=served_template)
+    return run_probe(
+        Prober(server, tmp_path),
+        vocab,
+        cli._model_info(vocab, model),
+        {},
+        ["chat.user"],
+        require_model_template=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("file_template", "served"),
+    [
+        # llama.cpp's Jinja lexer drops one trailing newline, as Llama 3.2's template has.
+        ("{{ x }}\n", "{{ x }}"),
+        # It writes each CRLF and lone CR as LF first; only a final LF in the file
+        # is dropped.
+        ("{{ x }}\r\n", "{{ x }}"),
+        ("{{ x }}\r\n{{ y }}", "{{ x }}\n{{ y }}"),
+        ("{{ x }}\r", "{{ x }}\n"),
+        ("{{ x }}\r\r\n", "{{ x }}\n"),
+    ],
+)
+def test_a_template_as_the_server_loaded_it_is_the_models(tmp_path, file_template, served):
+    engine = _template_run(tmp_path, file_template, served)["engine"]
+    assert engine["chat_template_is_models"] is True
+    assert engine["chat_template_note"] == cli.LOADED_TEMPLATE_NOTE
+
+
+def test_a_template_the_server_reports_as_is_needs_no_note(tmp_path):
+    engine = _template_run(tmp_path, "{{ x }}", "{{ x }}")["engine"]
+    assert engine["chat_template_is_models"] is True
+    assert "chat_template_note" not in engine
+
+
+@pytest.mark.parametrize(
+    ("file_template", "served"),
+    [("{{ x }}\n\n", "{{ x }}"), ("{{ x }}", ""), ("{{ x }}\r", "{{ x }}"), ("{{ x }}\n", "")],
+)
+def test_any_other_difference_is_another_template(tmp_path, file_template, served):
+    with pytest.raises(RuntimeError, match="model's own chat template"):
+        _template_run(tmp_path, file_template, served)
+
+
 def test_a_run_that_breaks_keeps_what_it_measured(tmp_path):
     model = tmp_path / "m.gguf"
     model.write_bytes(tiny_model(TOKENS, TYPES))
@@ -118,12 +167,196 @@ def test_summary_and_tables(tmp_path):
     assert table({"channels": []}).startswith("channel")
 
 
+# --- families of numbered spellings -----------------------------------------------
+
+# Numbers of one and two digits, as Llama 3.2's run from 0 to 247.
+RESERVED = [f"<|reserved_{n}|>" for n in range(12)]
+FAMILY_TOKENS = ["a", "<|im_end|>", *RESERVED, "<think>"]
+FAMILY_TYPES = [1, 3, *[3] * len(RESERVED), 4]
+FAMILY_IDS = {text: n for n, text in enumerate(FAMILY_TOKENS) if n}
+
+
+def _family_result(
+    tmp_path,
+    special=FAMILY_IDS,
+    template="{{ x }}",
+    extra=(),
+    other_template=None,
+    served_template="{{ x }}",
+    **fake,
+):
+    model = tmp_path / "f.gguf"
+    model.write_bytes(tiny_model(FAMILY_TOKENS, FAMILY_TYPES, template=template, extra=extra))
+    server = FakeServer(tmp_path, special=special, template=served_template, **fake)
+    prober = Prober(server, tmp_path)
+    result = run_probe(
+        prober,
+        read_vocab(model),
+        {},
+        {"name": "fake"},
+        ["chat.user"],
+        other_template=other_template,
+    )
+    return result, server
+
+
+def test_a_family_goes_through_the_channels_as_its_first_and_last_member(tmp_path):
+    result, server = _family_result(tmp_path)
+    sent = ["<|im_end|>", RESERVED[0], RESERVED[-1], "<think>", NEGATIVE_CONTROL]
+    assert [x["text"] for x in result["literals"]] == sent
+    assert result["families"] == [
+        {
+            "pattern": "<|reserved_{n}|>",
+            "type": "CONTROL",
+            "size": 12,
+            "probed": [RESERVED[0], RESERVED[-1]],
+            "members": [[FAMILY_IDS[text], text] for text in RESERVED],
+        }
+    ]
+    assert [p["literal"] for p in result["channels"][0]["probes"]] == sent
+    assert [row["literal"] for row in result["tokenizer"]] == sent
+    # Every other member was tokenized on the server, with special parsing and without,
+    # and went through no channel.
+    asked = [
+        (b["content"], b["parse_special"]) for path, b in server.requests if path == "/tokenize"
+    ]
+    for text in RESERVED[1:-1]:
+        assert asked.count((text, True)) == asked.count((text, False)) == 1
+    channel_bodies = json.dumps(
+        [b for path, b in server.requests if path == "/v1/chat/completions"]
+    )
+    assert not any(text in channel_bodies for text in RESERVED[1:-1])
+
+
+def test_a_member_that_tokenizes_unlike_its_familys_ends_is_probed_itself(tmp_path):
+    # The server matches this one even with special parsing off, as llama.cpp
+    # does a user-defined token.
+    result, _ = _family_result(tmp_path, user_defined=frozenset({RESERVED[4]}))
+    texts = [x["text"] for x in result["literals"]]
+    assert texts == [
+        "<|im_end|>",
+        RESERVED[0],
+        RESERVED[4],
+        RESERVED[-1],
+        "<think>",
+        NEGATIVE_CONTROL,
+    ]
+    [family] = result["families"]
+    assert family["size"] == 11
+    assert RESERVED[4] not in [text for _, text in family["members"]]
+
+
+WRITES_7 = "{{ '<|reserved_7|>' }}{{ x }}"
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        {"template": WRITES_7},  # the model file's default template
+        {"extra": (("tokenizer.chat_template.tool_use", STRING, WRITES_7),)},  # its tool_use one
+        {"served_template": WRITES_7},  # the server's, as --chat-template sets it
+        {"tool_use_template": WRITES_7},  # the server's tool-use template
+        {"other_template": WRITES_7},  # Ollama's Go template
+    ],
+    ids=["model", "model-tool-use", "served", "served-tool-use", "go-template"],
+)
+def test_a_member_a_rendered_template_writes_is_probed_itself(tmp_path, where):
+    result, _ = _family_result(tmp_path, **where)
+    assert RESERVED[7] in [x["text"] for x in result["literals"]]
+    [family] = result["families"]
+    assert RESERVED[7] not in [text for _, text in family["members"]]
+    assert family["size"] == len(RESERVED) - 1
+
+
+def test_a_family_whose_ends_tokenize_apart_is_sent_whole(tmp_path):
+    result, _ = _family_result(tmp_path, user_defined=frozenset({RESERVED[-1]}))
+    assert result["families"] == []
+    assert [x["text"] for x in result["literals"]][1:-2] == RESERVED
+
+
+def test_a_family_member_the_server_spells_otherwise_stops_the_run(tmp_path):
+    with pytest.raises(ModelMismatchError, match=r"<\|reserved_5\|>"):
+        _family_result(tmp_path, special={**FAMILY_IDS, RESERVED[5]: 999})
+
+
+def test_cli_vocab_lists_a_family_by_its_pattern(tmp_path, capsys):
+    model = tmp_path / "f.gguf"
+    model.write_bytes(tiny_model(FAMILY_TOKENS, FAMILY_TYPES))
+    assert main(["vocab", str(model)]) == 0
+    out = capsys.readouterr().out
+    assert "4 special literals sent, 0 held back; 10 more are judged through two members" in out
+    assert (
+        "<|reserved_{n}|>: 12 members, sent as <|reserved_0|> (2) and <|reserved_11|> (13)" in out
+    )
+    assert "send        5" not in out  # a represented member is not listed as sent
+
+
+def test_cli_vocab_sends_a_member_the_models_templates_write(tmp_path, capsys):
+    model = tmp_path / "f.gguf"
+    tool_use = (("tokenizer.chat_template.tool_use", STRING, "{{ '<|reserved_3|>' }}"),)
+    model.write_bytes(tiny_model(FAMILY_TOKENS, FAMILY_TYPES, template=WRITES_7, extra=tool_use))
+    assert main(["vocab", str(model)]) == 0
+    out = capsys.readouterr().out
+    assert "6 special literals sent, 0 held back; 8 more are judged through two members" in out
+    assert "send        9  CONTROL          <|reserved_7|>" in out
+    assert "send        5  CONTROL          <|reserved_3|>" in out
+    assert "<|reserved_{n}|>: 10 members" in out
+
+
+# --- channels not served for the model --------------------------------------------
+
+
+def test_a_channel_not_served_for_the_model_sends_one_request_and_is_reported(tmp_path):
+    result, server = _result(
+        tmp_path, channels=("chat.user", "infill.input_prefix"), unsupported="/infill"
+    )
+    infill = result["channels"][1]
+    assert infill["control"] == {
+        "ok": False,
+        "status": 501,
+        "error": "HTTP 501 from /infill: Infill is not supported by this model: "
+        "prefix token is missing. ",
+    }
+    assert {(p["verdict"], p["error"]) for p in infill["probes"]} == {
+        ("error", "control request failed")
+    }
+    assert [path for path, _ in server.requests].count("/infill") == 1
+    summary = result["summary"]
+    assert summary["channels_not_served"] == ["infill.input_prefix"]
+    assert summary["negative_control_clean"] is True
+    assert summary["controls_stable"] is True
+    rows = table(result, markdown=True).splitlines()
+    assert rows[-1] == (
+        "| `infill.input_prefix` | `/infill` | not served for this model (HTTP 501) | - |"
+    )
+    assert "not served for this model (HTTP 501)" in table(result)
+    both = compare([result, result], labels=["a", "b"], markdown=True).splitlines()
+    assert both[-1].count("not served for this model (HTTP 501)") == 2
+
+
+def test_overall_counts_a_501_on_infill_only_when_every_probe_is_an_error():
+    channel = _channel("error", repeat_same=None)
+    channel["endpoint"] = "/infill"
+    error = "HTTP 501 from /infill: Infill is not supported by this model: no FIM"
+    channel["control"] = {"ok": False, "status": 501, "error": error}
+    assert overall([channel])["channels_not_served"] == ["c"]
+    # Any other refusal is a failed control, even on /infill.
+    other = {**channel["control"], "error": "HTTP 501 from /infill: this server does not support"}
+    assert overall([{**channel, "control": other}])["channels_not_served"] == []
+    # On another endpoint a 501 means the server cannot generate text at all.
+    assert overall([{**channel, "endpoint": "/v1/chat/completions"}])["channels_not_served"] == []
+    channel["probes"].append({"literal": "<a>", "verdict": "text"})
+    assert overall([channel])["channels_not_served"] == []
+    assert overall([channel])["negative_control_clean"] is False
+
+
 def _channel(negative_verdict, repeat_same=True):
+    control = {"ok": True} if repeat_same is None else {"ok": True, "repeat_same": repeat_same}
     return {
         "id": "c",
         "endpoint": "/x",
         "raw_prompt": False,
-        "control": {"ok": True, "repeat_same": repeat_same},
+        "control": control,
         "probes": [{"literal": NEGATIVE_CONTROL, "verdict": negative_verdict}],
     }
 

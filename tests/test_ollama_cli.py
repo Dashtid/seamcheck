@@ -1,3 +1,4 @@
+import dataclasses
 import json
 
 import pytest
@@ -26,6 +27,7 @@ RECORD_KEYS = [
     "model",
     "literals",
     "held_back",
+    "families",
     "tokenizer",
     "channels",
     "summary",
@@ -247,6 +249,51 @@ def test_cli_ollama_lab_writes_a_clean_record(tmp_path, monkeypatch, mode):
     # Every request found the slot holding the previous one's prompt.
     assert check_slot_walk(record) == 2 * (1 + len(record["literals"]) + 1)
     _assert_no_local_detail(record)
+
+
+def test_cli_ollama_lab_hands_the_run_the_go_template_ollama_got(tmp_path, monkeypatch):
+    # A numbered spelling the Go template writes out must join no family, so the
+    # run needs the text that start() checked and gave Ollama.
+    model = _model(tmp_path)
+    template = tmp_path / "library-template.txt"
+    template.write_text("{{ .Prompt }}", encoding="utf-8")
+    lab, front = _fake_lab(tmp_path, GO_TEMPLATE)
+    lab.model = dataclasses.replace(lab.model, template_text="{{ .Prompt }} as Ollama got it")
+
+    def fake_start(*args, **kwargs):
+        lab.watch.client()
+        return lab
+
+    seen = {}
+    real_run_probe = cli.run_probe
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return real_run_probe(*args, **kwargs)
+
+    monkeypatch.setattr(ollama_lab, "start", fake_start)
+    monkeypatch.setattr(ollama_lab, "stop", lambda server: None)
+    monkeypatch.setattr(cli, "Client", lambda url: front)
+    monkeypatch.setattr(cli, "run_probe", spy)
+    argv = [
+        "ollama-lab",
+        "--ollama",
+        str(lab.exe),
+        "--model",
+        str(model),
+        "--work-dir",
+        str(lab.work_dir),
+        "--mode",
+        GO_TEMPLATE,
+        "--template",
+        str(template),
+        "--channels",
+        "api.chat.user",
+        "--out",
+        str(tmp_path / "r.json"),
+    ]
+    assert main(argv) == 0
+    assert seen["other_template"] == "{{ .Prompt }} as Ollama got it"
 
 
 class _RunnerDies(FakeOllama):

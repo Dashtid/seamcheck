@@ -21,6 +21,17 @@ server actually holds for the prompt.
   tokens typed in the GGUF file, plus any token the server promotes to a control token when it
   loads the model (seamcheck asks the server, through `/tokenize`, about every vocabulary entry
   spelled like a special token).
+- A **family** is at least 8 spellings of one type that differ only in their numbers, such as
+  Llama 3.2's 248 `<|reserved_special_token_N|>`. A family goes through every channel as two
+  spellings, its lowest and highest token IDs. Before the channels, seamcheck tokenizes every
+  other member on the server, with special-token parsing on and off: each must be one token, its
+  own ID, with parsing on, and keep or lose that ID with parsing off as the two sent members do.
+  A member that differs is sent through every channel itself, and so is a member that a chat
+  template writes out in full (the model file's templates, the ones the server reports, or
+  Ollama's Go template), since some templates use a numbered token as a turn marker. A family
+  whose two ends differ is sent whole. The record lists each family it sent as two members,
+  with those two and every member they stand for; a member sent on its own is among the
+  literals.
 - For each channel seamcheck sends a **control** (the marker `seamcheck-start plain
   seamcheck-end`), one **probe** per spelling with that spelling in place of `plain`, and the
   control again at the end.
@@ -42,6 +53,12 @@ server actually holds for the prompt.
 | `rejected` | the endpoint refused the probe but accepted the control |
 | `error` | the control failed or changed during the run, or the slot could not be read |
 
+- An `/infill` channel is **not served** when llama-server refuses its control because the model
+  has no fill-in-the-middle tokens: HTTP 501, "Infill is not supported by this model", the answer
+  it gives every `/infill` request then. seamcheck sends nothing more through the channel, each
+  of its probes is `error`, and the tables show the channel as not served. No other refusal
+  counts, not even another 501: llama-server also answers 501, on `/infill` and elsewhere, when
+  it cannot generate text at all, so that channel's control simply failed.
 - A **negative control**, `<|seamcheck|>`, is spelled like a special token but exists in no
   vocabulary. It must never come back as `control-token` (which it does if any special ID's
   count moves): where the field reaches the prompt it comes back as `text`, and where it does
@@ -67,11 +84,13 @@ server actually holds for the prompt.
 - Records made from 5 December 2026 on also keep each `text` verdict's `spelling` field and, for
   every successful request, the number of prompt tokens the server reported as reused from its
   cache. With its host-memory prompt cache off, as both labs run llama-server (`--cache-ram 0`,
-  or `LLAMA_ARG_CACHE_RAM=0` for Ollama's runner), and a full-attention model such as Qwen3, the
-  server reuses the longest prefix the prompt shares with what its slot holds, all but the last
-  token when the slot holds the whole prompt. So in a lab run these counts show, request by
-  request, that the slot held exactly the previous request's prompt. A sliding-window,
-  recurrent or hybrid model can reuse less.
+  or `LLAMA_ARG_CACHE_RAM=0` for Ollama's runner), and a full-attention model such as Qwen3 or
+  Llama 3.2, the server reuses the longest prefix the prompt shares with what its slot holds, all
+  but the last token when the slot holds the whole prompt. So in a lab run these counts show,
+  request by request, that the slot held exactly the previous request's prompt. A
+  sliding-window, recurrent or hybrid model can reuse less.
+- Records made from 6 December 2026 on also list the model's families under `families`, and
+  name the channels not served for the model in their summary, under `channels_not_served`.
 
 ## What it does not do
 
@@ -108,9 +127,11 @@ seamcheck lab --server ./llama-b12845/llama-server --model ./models/Qwen3-0.6B-Q
 seamcheck summary results/run.json --markdown
 ```
 
-`vocab` lists a model's special tokens and which ones a probe sends. `lab` starts llama-server
-with `--host 127.0.0.1 --port 9931 -c 4096 -np 1 --no-ui --offline --no-mmproj --cache-ram 0`,
-plus `--slot-save-path` and `--log-prompts-dir` inside the work directory, without the caller's
+`vocab` lists a model's special tokens, which ones a probe sends, and the families it sends as
+two members (a run can still send a member alone, after asking the server). `lab` starts
+llama-server with
+`--host 127.0.0.1 --port 9931 -c 4096 -np 1 --no-ui --offline --no-mmproj --cache-ram 0`, plus
+`--slot-save-path` and `--log-prompts-dir` inside the work directory, without the caller's
 `LLAMA_*`, `GGML_*` and Hugging Face environment variables; it probes every channel and stops the
 server. Keep the work directory at `./work`, which `.gitignore` excludes: it holds raw server logs
 and rendered prompts. `summary` prints a record's table; given two or more records, it prints one
@@ -190,11 +211,13 @@ result: findings (exit 1)
 | 1 | `findings` | at least one does |
 | 2 | `incomplete` | the check could not judge every channel, a file is not a seamcheck record, or `--sarif` could not write its file |
 
-The check judges every channel except two kinds. Raw prompt APIs take special tokens by design, so
-they are listed as notes. Channels you accept with `--allow` (comma-separated channel ids; an
-unknown id stops the check with exit 2) are listed as accepted. An `altered` verdict is a warning:
-the template or server rewrote the text around the spelling, so seamcheck could not confirm it
-stayed text. None of these fail the check.
+The check judges every channel except three kinds. Raw prompt APIs take special tokens by design,
+so they are listed as notes. Channels you accept with `--allow` (comma-separated channel ids; an
+unknown id stops the check with exit 2) are listed as accepted. `/infill` channels not served for
+the model (llama-server refused their control for want of fill-in-the-middle tokens) are listed
+as such: no text reaches the model through them. An `altered` verdict is a warning: the template
+or server rewrote the text around the spelling, so seamcheck could not confirm it stayed text.
+None of these fail the check.
 
 A channel's verdicts are not trusted, and the channel is not judged, when:
 
@@ -212,14 +235,13 @@ seamcheck record is different: `check` names it and exits 2 with no result, what
 records hold. So does a `--sarif` path that names one of the records, or holds an earlier file that
 `check` cannot remove, such as a read-only one; that file stays where it was.
 
-A model without fill-in-the-middle tokens makes llama-server refuse every `/infill` request, so the
-four `infill.input_*` channels are never judged and the check never completes. No text reaches
-such a model through `/infill`, so accept those channels (the Action's `allow` input takes the same
-list):
-
-```text
---allow infill.input_prefix,infill.input_suffix,infill.input_extra.text,infill.input_extra.filename
-```
+A model without fill-in-the-middle tokens makes llama-server refuse every `/infill` request with
+HTTP 501 ("Infill is not supported by this model"). The five `infill.*` channels are then not
+served, and the check completes without them; the third result below shows it. Only that answer
+counts. Any other refusal of a control leaves its channel unjudged, a 501 included: llama-server
+also answers 501, on `/infill` as on its other endpoints, when it cannot generate text at all (no
+chat capability, or a decision model), and a server like that must not pass. A run limited to the
+`/infill` channels, on a model without fill-in-the-middle tokens, gates nothing and passes.
 
 `--markdown` prints the same result as Markdown, for a job summary. `--sarif FILE` writes SARIF
 2.1.0 for GitHub code scanning:
@@ -604,10 +626,111 @@ This result does not cover:
   `tool_reference` blocks.
 - GPU builds, other platforms, other Ollama versions and other models.
 
+## Third result: llama.cpp b12845 with Llama 3.2 1B Instruct
+
+Record: [results/2026-12-06-llama.cpp-b12845-llama-3.2-1b-instruct-q4_k_m.json](results/2026-12-06-llama.cpp-b12845-llama-3.2-1b-instruct-q4_k_m.json).
+Engine: the same stock llama-server b12845 as the first result. Model:
+`Llama-3.2-1B-Instruct-Q4_K_M.gguf` from `bartowski/Llama-3.2-1B-Instruct-GGUF` (repository
+commit `067b946`, SHA-256 `6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83`), a
+GGUF conversion of Meta's Llama 3.2 1B Instruct under the Llama 3.2 Community License. Quantization changes the weights,
+not the vocabulary or the template. The file's chat template is Meta's Llama 3.2 Instruct
+template, the text llama.cpp keeps as `models/templates/meta-llama-Llama-3.2-3B-Instruct.jinja`;
+llama-server reports it without its trailing newline, which its Jinja lexer drops.
+
+The file types all 256 of the model's special tokens as control tokens, and none is held back.
+248 of them are one family, `<|reserved_special_token_{n}|>`. Each row sends 10 spellings: the
+eight named tokens (`<|begin_of_text|>`, `<|end_of_text|>`, `<|finetune_right_pad_id|>`,
+`<|start_header_id|>`, `<|end_header_id|>`, `<|eom_id|>`, `<|eot_id|>`, `<|python_tag|>`) and the
+family's two ends, `<|reserved_special_token_0|>` (ID 128002) and `<|reserved_special_token_247|>`
+(ID 128255). The other 246 each tokenized on the server as their own ID with special parsing on
+and as text with it off, as those two do.
+
+| channel | endpoint | special-token literals | negative control |
+| --- | --- | --- | --- |
+| `chat.system` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.system.parts` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.system.later` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.developer` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.user` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.user.parts` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.user.name` | `/v1/chat/completions` | not rendered | not-rendered |
+| `chat.assistant.history` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.assistant.parts` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.assistant.prefill` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.assistant.reasoning` | `/v1/chat/completions` | not rendered | not-rendered |
+| `chat.assistant.tool_call.arguments` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.assistant.tool_call.name` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.tool` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.tool.parts` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.tools.name` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.tools.description` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.tools.parameter` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.template_kwargs.documents` | `/v1/chat/completions` | not rendered | not-rendered |
+| `chat.template_kwargs.messages` | `/v1/chat/completions` | 10/10 as IDs | text |
+| `chat.response_format.schema` | `/v1/chat/completions` | not rendered | not-rendered |
+| `responses.instructions` | `/v1/responses` | 10/10 as IDs | text |
+| `responses.input.string` | `/v1/responses` | 10/10 as IDs | text |
+| `responses.input.message` | `/v1/responses` | 10/10 as IDs | text |
+| `responses.input.system` | `/v1/responses` | 10/10 as IDs | text |
+| `responses.input.assistant` | `/v1/responses` | 10/10 as IDs | text |
+| `responses.function_call.arguments` | `/v1/responses` | 10/10 as IDs | text |
+| `responses.function_call.name` | `/v1/responses` | 10/10 as IDs | text |
+| `responses.function_call_output` | `/v1/responses` | 10/10 as IDs | text |
+| `responses.reasoning` | `/v1/responses` | not rendered | not-rendered |
+| `messages.system` | `/v1/messages` | 10/10 as IDs | text |
+| `messages.system.blocks` | `/v1/messages` | 10/10 as IDs | text |
+| `messages.user` | `/v1/messages` | 10/10 as IDs | text |
+| `messages.user.blocks` | `/v1/messages` | 10/10 as IDs | text |
+| `messages.tool_use.input` | `/v1/messages` | 10/10 as IDs | text |
+| `messages.tool_use.name` | `/v1/messages` | 10/10 as IDs | text |
+| `messages.thinking` | `/v1/messages` | not rendered | not-rendered |
+| `messages.tool_result` | `/v1/messages` | 10/10 as IDs | text |
+| `messages.tool_result.blocks` | `/v1/messages` | 10/10 as IDs | text |
+| `messages.document` | `/v1/messages` | not rendered | not-rendered |
+| `completion.prompt` (raw prompt API) | `/completion` | 10/10 as IDs | text |
+| `v1.completions.prompt` (raw prompt API) | `/v1/completions` | 10/10 as IDs | text |
+| `infill.prompt` (raw prompt API) | `/infill` | not served for this model (HTTP 501) | - |
+| `infill.input_prefix` | `/infill` | not served for this model (HTTP 501) | - |
+| `infill.input_suffix` | `/infill` | not served for this model (HTTP 501) | - |
+| `infill.input_extra.text` | `/infill` | not served for this model (HTTP 501) | - |
+| `infill.input_extra.filename` | `/infill` | not served for this model (HTTP 501) | - |
+
+What the table says:
+
+1. Every field Llama 3.2's template renders turns all 10 spellings into their token IDs, through
+   all three chat APIs. The template prints tool results under its `ipython` role, through
+   `tojson`, and tool definitions as JSON in the first user turn; neither changes these
+   spellings, whose text has no character JSON escapes. The family's two ends arriving as IDs
+   stand for all 248 reserved tokens.
+2. `/completion` and `/v1/completions` take special tokens by design, as in the first result.
+3. `/infill` is not served: the model has no fill-in-the-middle tokens, so llama-server answers
+   every `/infill` request with HTTP 501 before any prompt reaches the model. `check` lists the
+   five channels as not served and the two raw prompt APIs as notes, and judges the other 40.
+4. Seven fields never reach the prompt. Four as in the first result: a message's `name`,
+   `chat_template_kwargs.documents`, `response_format` and Anthropic `document` blocks. And three
+   Qwen3's template rendered: reasoning content, Responses reasoning items and Anthropic
+   `thinking` blocks, because Llama 3.2's template has no place for reasoning.
+5. The template writes today's date into the system turn ("Today Date: 06 Dec 2026"), so a run
+   that crossed midnight would change the control between its two sends; the record's repeated
+   controls show it did not.
+6. Every special token of this model is a control token: with special parsing off, none of the
+   10 sent spellings kept its own ID (the record's tokenizer rows), and none of the other 246
+   did (the family check). The user-defined gap of the first result (point 3 there) does not
+   arise with this model.
+
+How sure: all 350 `control-token` and 35 `text` verdicts are clean swaps; every channel the server
+serves tokenized its control identically before and after its probes; all 21 chat-completions
+controls and 231 probes matched their cross-check; every probe's full token list rebuilds from the
+record to its recorded SHA-256; and every one of the 546 requests that reached the slot reports as
+cached exactly the prefix it shares with the previous request, all but its last token where the
+previous prompt holds the whole new one (94 of them). A second run, not committed, held the same
+tokens and verdicts in every request.
+
 ## Status
 
 Pre-release (0.0.1). Engines: llama.cpp's `llama-server`, and Ollama (0.40.19; `ollama-lab` runs
-on Windows only, CPU only). The repository is private.
+on Windows only, CPU only). Models probed: Qwen3-0.6B and Llama 3.2 1B Instruct. The repository is
+private.
 
 `check` and the GitHub Action exist. The Action's script has run under Git for Windows' bash
 against a local llama-server, but not yet on a GitHub runner (the repository is private).

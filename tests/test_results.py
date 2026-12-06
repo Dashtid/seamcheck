@@ -19,9 +19,11 @@ from seamcheck.probe import (
     CONTROL_TOKEN,
     JSON_ESCAPED,
     NOT_RENDERED,
+    NOT_SUPPORTED_STATUS,
     RAW,
     TEXT,
     VERDICTS,
+    not_served,
     rebuild_probe_tokens,
     tokens_sha256,
 )
@@ -35,9 +37,14 @@ OLLAMA_PAIR = (
     ROOT / "results" / "2026-12-05-ollama-0.40.19-qwen3-0.6b-q8_0-native.json",
     ROOT / "results" / "2026-12-05-ollama-0.40.19-qwen3-0.6b-q8_0-go-template.json",
 )
+# The third result: a second model family on the first result's engine.
+THIRD = ROOT / "results" / "2026-12-06-llama.cpp-b12845-llama-3.2-1b-instruct-q4_k_m.json"
 # Made before observations kept their cached-token counts and text verdicts
 # their spelling; every later record carries both.
 PREDATES_CACHED_AND_SPELLING = frozenset({FIRST})
+# Made before records listed numbered-spelling families and their summaries
+# the channels not served for the model; every later record carries both.
+PREDATES_FAMILIES = frozenset({FIRST, *OLLAMA_PAIR})
 OLLAMA = "Ollama"
 
 # Local paths, on decoded strings (one backslash is one backslash): a drive
@@ -113,6 +120,12 @@ def test_record_is_sane(path):
     assert summary["controls_stable"] is True
     held = [h["text"] for h in record["held_back"]]
     for channel in record["channels"]:
+        if not_served(channel):
+            # The endpoint refused the control as not supported for the model,
+            # so nothing more went through it, and each probe says why.
+            assert channel["control"]["status"] == NOT_SUPPORTED_STATUS, channel["id"]
+            assert {p["error"] for p in channel["probes"]} == {"control request failed"}
+            continue
         assert channel["control"]["ok"] is True, channel["id"]
         assert channel["control"]["repeat_same"] is True, channel["id"]
         if "cross_check" in channel["control"]:
@@ -134,6 +147,8 @@ def test_every_probe_token_list_rebuilds_to_its_hash(path):
     record = _load(path)
     rebuilt = 0
     for channel in record["channels"]:
+        if not_served(channel):
+            continue  # its control was refused, so no prompt reached a slot
         control = channel["control"]
         assert tokens_sha256(control["tokens"]) == control["prompt_ids_sha256"], channel["id"]
         assert len(control["tokens"]) == control["reported_prompt_tokens"], channel["id"]
@@ -168,7 +183,12 @@ def test_record_fits_the_commit_hooks_size_limit(path):
 @pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
 def test_the_stored_summary_is_the_recount(path):
     record = _load(path)
-    assert record["summary"] == overall(record["channels"])
+    recount = overall(record["channels"])
+    if path in PREDATES_FAMILIES:
+        # Its summary predates the key; none of its channels went unserved.
+        assert "channels_not_served" not in record["summary"]
+        assert recount.pop("channels_not_served") == []
+    assert record["summary"] == recount
 
 
 def negative_control_allowed(verdicts):
@@ -188,8 +208,10 @@ def negative_control_allowed(verdicts):
 
 
 def check_negative_control(record):
-    """Assert each channel's negative control is text where its field reaches the prompt."""
+    """Assert each served channel's negative control is text where its field reaches the prompt."""
     for channel in record["channels"]:
+        if not_served(channel):
+            continue  # nothing went through it
         verdicts = {p["literal"]: p["verdict"] for p in channel["probes"]}
         negative = verdicts.pop(NEGATIVE_CONTROL)
         assert verdicts, channel["id"]
@@ -226,9 +248,10 @@ def expected_cached(previous, tokens):
 # any prefix of what it holds. For a sliding-window, recurrent or hybrid model
 # llama-server cuts the reused prefix to a checkpoint, or to nothing (b12845:
 # server_prompt::get_reuse, tools/server/server-slot-sched.cpp:13-57, applied
-# at server-context.cpp:4227). qwen3 reads no sliding-window key
-# (src/models/qwen3.cpp) and is neither recurrent nor hybrid (src/llama-arch.cpp).
-FULL_ATTENTION_ARCHITECTURES = frozenset({"qwen3"})
+# at server-context.cpp:4227). qwen3 and llama read no sliding-window key
+# (src/models/qwen3.cpp, src/models/llama.cpp:3-32) and are neither recurrent
+# nor hybrid (src/llama-arch.cpp:1473-1521).
+FULL_ATTENTION_ARCHITECTURES = frozenset({"qwen3", "llama"})
 # Both labs start a server of their own, so its slot is empty at the first request.
 LAB_STARTERS = frozenset({"seamcheck lab", "seamcheck ollama-lab"})
 
@@ -337,6 +360,34 @@ def test_cached_counts_show_the_slot_held_the_previous_prompt(path):
     assert check_slot_walk(record) > 0
 
 
+# --- families of numbered spellings -------------------------------------------
+
+
+@pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
+def test_a_family_lists_each_member_once_and_is_probed_through_its_ends(path):
+    record = _load(path)
+    if path in PREDATES_FAMILIES:
+        assert "families" not in record
+        return
+    literals = {x["text"]: x for x in record["literals"]}
+    seen: set[int] = set()
+    for family in record["families"]:
+        members = family["members"]
+        ids = [token_id for token_id, _ in members]
+        assert ids == sorted(ids) and not seen & set(ids), family["pattern"]
+        seen |= set(ids)
+        assert family["size"] == len(members) > 2, family["pattern"]
+        assert family["probed"] == [members[0][1], members[-1][1]]
+        for token_id, text in members:
+            assert re.sub(r"[0-9]+", "{n}", text) == family["pattern"], text
+            # The two at the ends go through every channel; the rest through none.
+            probed = text in family["probed"]
+            assert (text in literals) == probed, text
+            if probed:
+                assert literals[text]["id"] == token_id
+                assert literals[text]["type"] == family["type"]
+
+
 # --- which spelling a text verdict saw ----------------------------------------
 
 
@@ -421,6 +472,23 @@ def test_an_ollama_record_matches_its_mode_and_holds_nothing_local(path):
 def test_readme_table_is_generated_from_the_first_record():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert table(_load(FIRST), markdown=True) in readme
+
+
+def test_the_third_record_is_committed_with_a_family_and_infill_not_served():
+    record = _load(THIRD)
+    assert record["model"]["general.architecture"] == "llama"
+    [family] = record["families"]
+    assert (family["pattern"], family["size"]) == ("<|reserved_special_token_{n}|>", 248)
+    infill = [c["id"] for c in record["channels"] if c["endpoint"] == "/infill"]
+    assert record["summary"]["channels_not_served"] == infill
+    assert len(infill) == 5
+    # The README's how-sure line rests on the slot walk's premises.
+    assert walk_premises_missing(record) is None
+
+
+def test_readme_table_is_generated_from_the_third_record():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert table(_load(THIRD), markdown=True) in readme
 
 
 def test_readme_compares_the_ollama_records_side_by_side():

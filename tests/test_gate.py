@@ -5,7 +5,7 @@ import re
 
 import pytest
 from _build import FakeServer
-from test_results import FIRST, OLLAMA_PAIR, ROOT
+from test_results import FIRST, OLLAMA_PAIR, ROOT, THIRD
 
 from seamcheck import cli
 from seamcheck.channels import CHANNEL_IDS, CHAT, select
@@ -287,6 +287,141 @@ def test_the_overall_outcome_of_several_records():
     assert overall_outcome([clean, stopped]) == INCOMPLETE
     assert overall_outcome([stopped, found, clean]) == FINDINGS
     assert overall_outcome([]) == CLEAN
+
+
+# --- channels the server does not serve for its model ------------------------------
+
+
+# llama-server b12845's message for a model without fill-in-the-middle tokens.
+NO_FIM = "Infill is not supported by this model: prefix token is missing. "
+
+
+def unserved_channel(
+    channel_id="infill.input_prefix",
+    *,
+    raw=False,
+    status=501,
+    endpoint="/infill",
+    message=NO_FIM,
+):
+    """A channel whose endpoint refused the control (HTTP `status`), as a record holds it."""
+    channel = make_channel(
+        channel_id,
+        [("<a>", ERROR), ("<b>", ERROR)],
+        negative=ERROR,
+        control_ok=False,
+        repeat_same=None,
+        raw=raw,
+        endpoint=endpoint,
+        field="input_prefix",
+    )
+    error = f"HTTP {status} from {endpoint}: {message}"
+    channel["control"].update(status=status, error=error)
+    for probe in channel["probes"]:
+        probe["error"] = "control request failed"
+    return channel
+
+
+def test_a_channel_not_served_for_the_model_is_not_gated():
+    evaluation = judged(
+        make_channel("chat.user", [("<a>", TEXT), ("<b>", TEXT)]),
+        unserved_channel("infill.prompt", raw=True),
+        unserved_channel("infill.input_prefix"),
+    )
+    assert evaluation.outcome == CLEAN
+    assert evaluation.complete
+    assert [c.id for c in evaluation.not_served] == ["infill.prompt", "infill.input_prefix"]
+    assert [c.id for c in evaluation.gated] == ["chat.user"]
+    assert (evaluation.unjudged, evaluation.raw, evaluation.findings) == ((), (), ())
+    text = render_text([evaluation])
+    assert "    none of 1 channel turns special-token text into control tokens" in text
+    assert (
+        "    [i] not served for this model (HTTP 501), so no text reaches the model through "
+        "them: infill.prompt, infill.input_prefix"
+    ) in text.splitlines()
+    assert (
+        "Not served for this model (HTTP 501), so no text reaches the model through them: "
+        "`infill.prompt`, `infill.input_prefix`."
+    ) in render_markdown([evaluation]).split("\n\n")
+
+
+@pytest.mark.parametrize("status", [500, 400, "501", 501.0, True, None])
+def test_only_a_501_answer_to_the_control_means_not_served(status):
+    evaluation = judged(unserved_channel(status=status))
+    assert evaluation.not_served == ()
+    [channel] = evaluation.unjudged
+    assert channel.why_unjudged == CONTROL_FAILED
+    assert evaluation.outcome == INCOMPLETE
+
+
+def test_a_501_control_beside_a_judged_probe_is_not_taken_for_not_served():
+    channel = unserved_channel()
+    channel["probes"][0]["verdict"] = CONTROL_TOKEN
+    evaluation = judged(channel)
+    assert evaluation.not_served == ()
+    assert evaluation.findings == ()  # its control failed, so nothing in it is trusted
+    assert evaluation.outcome == INCOMPLETE
+
+
+def test_a_record_whose_channels_are_all_not_served_gates_nothing():
+    evaluation = judged(unserved_channel())
+    assert evaluation.outcome == CLEAN
+    assert [c.id for c in evaluation.not_served] == ["infill.input_prefix"]
+    assert (
+        "no channel is gated; each one is a raw prompt API, accepted with --allow, "
+        "or not served for this model"
+    ) in render_text([evaluation])
+    # --allow does not turn a channel that is not served into an accepted one.
+    allowed = judged(unserved_channel(), allow={"infill.input_prefix"})
+    assert [c.id for c in allowed.not_served] == ["infill.input_prefix"]
+    assert allowed.accepted == ()
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # llama-server b12845's 501s when it cannot generate text at all; /infill
+        # gives them too when the model does have fill-in-the-middle tokens.
+        "this server does not support chat/completions",
+        "This model is a decision model without text generation, use /v1/systemone",
+        "",
+    ],
+)
+def test_an_infill_501_for_another_reason_leaves_the_channel_unjudged(message):
+    evaluation = judged(unserved_channel(message=message))
+    assert evaluation.not_served == ()
+    [channel] = evaluation.unjudged
+    assert channel.why_unjudged == CONTROL_FAILED
+    assert evaluation.outcome == INCOMPLETE
+
+
+@pytest.mark.parametrize(
+    "endpoint", ["/v1/chat/completions", "/v1/responses", "/v1/messages", "/completion"]
+)
+def test_a_501_outside_infill_leaves_the_channel_unjudged(endpoint):
+    # There llama-server answers 501 when it cannot generate text at all (no chat
+    # capability, a decision model): a server like that must not pass.
+    evaluation = judged(
+        unserved_channel("chat.user", endpoint=endpoint),
+        unserved_channel("infill.input_prefix"),
+    )
+    assert [c.id for c in evaluation.not_served] == ["infill.input_prefix"]
+    [channel] = evaluation.unjudged
+    assert (channel.id, channel.why_unjudged) == ("chat.user", CONTROL_FAILED)
+    assert evaluation.outcome == INCOMPLETE
+
+
+def test_a_channel_probed_on_a_server_that_does_not_serve_its_endpoint(tmp_path):
+    server = FakeServer(tmp_path, unsupported="/infill")
+    prober = Prober(server, tmp_path, special_ids=frozenset(server.SPECIAL.values()))
+    literals = [
+        Literal("<|im_end|>", 1001, "CONTROL"),
+        Literal(NEGATIVE_CONTROL, None, "NEGATIVE_CONTROL"),
+    ]
+    probed = prober.run_channel(select(["infill.input_suffix"])[0], literals)
+    [channel] = judged(probed).channels
+    assert not channel.served
+    assert not channel.gated and not channel.is_unjudged
 
 
 # --- reading records -------------------------------------------------------------
@@ -660,6 +795,26 @@ def test_the_committed_records(path, gated, findings, altered, raw, partial):
     shares = {c.id: (len(c.as_ids), c.spellings) for c in evaluation.findings if c.partial}
     assert shares == partial
     assert all(c.spellings == 22 for c in evaluation.channels)
+
+
+def test_the_third_record_judges_every_channel_the_server_serves():
+    _, record = load_record(THIRD)
+    evaluation = evaluate(record, str(THIRD))
+    assert evaluation.outcome == FINDINGS
+    assert evaluation.complete
+    assert [c.id for c in evaluation.not_served] == [
+        "infill.prompt",
+        "infill.input_prefix",
+        "infill.input_suffix",
+        "infill.input_extra.text",
+        "infill.input_extra.filename",
+    ]
+    served = [c for c in evaluation.channels if c.served]
+    assert all(c.trusted for c in served)
+    assert (len(evaluation.gated), len(evaluation.findings), len(evaluation.raw)) == (40, 33, 2)
+    assert evaluation.altered == ()
+    assert not any(c.partial for c in evaluation.findings)
+    assert all(c.spellings == 10 for c in served)
 
 
 def test_the_readme_shows_what_check_prints_for_the_first_record():

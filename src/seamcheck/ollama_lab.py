@@ -330,6 +330,8 @@ class ModelSetup:
     template_sha256: str | None = None
     template_bytes: int | None = None
     capabilities: tuple[str, ...] | None = None  # as /api/show reports them
+    # The Go template's text as Ollama got it; read by the run, never recorded.
+    template_text: str | None = None
 
 
 # Recorded with every run. No request sets think, so Ollama picks it: on for a
@@ -457,7 +459,8 @@ def import_model(
     if template is None:
         raise ValueError("go-template mode needs a template file")
     name = model_name(gguf, GO_TEMPLATE)
-    create_model(port, {"model": name, "from": native, "template": template.decode("utf-8")})
+    text = template.decode("utf-8")
+    create_model(port, {"model": name, "from": native, "template": text})
     info = client.post("/api/show", {"model": name})
     check_template_source(info, "go_template")
     return ModelSetup(
@@ -467,6 +470,7 @@ def import_model(
         hashlib.sha256(template).hexdigest(),
         len(template),
         capabilities=show_capabilities(info),
+        template_text=text,
     )
 
 

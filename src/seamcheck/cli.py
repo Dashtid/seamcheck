@@ -9,6 +9,7 @@ import os
 import sys
 import traceback
 import urllib.parse
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -20,12 +21,21 @@ from .gguf import SpecialToken, Vocab, read_vocab
 from .markers import (
     CONTROL_AT_LOAD,
     forbidden_strings,
+    group_families,
     hold_back_reason,
     is_media_placeholder,
     select_literals,
 )
 from .ollama_channels import OLLAMA_CHANNEL_IDS, OLLAMA_CHANNELS, OLLAMA_NEVER_SEND
-from .probe import OLLAMA, Prober, check_same_model, find_load_time_specials, tokenizer_table
+from .probe import (
+    OLLAMA,
+    Prober,
+    check_families,
+    check_same_model,
+    family_record,
+    find_load_time_specials,
+    tokenizer_table,
+)
 from .report import compare, overall, record_label, table
 from .sarif import build_sarif, inside
 
@@ -38,6 +48,30 @@ def _now() -> str:
 
 def _sha256_text(text: str | None) -> str | None:
     return hashlib.sha256(text.encode("utf-8")).hexdigest() if text is not None else None
+
+
+# Recorded when the server reports the model's template as llama.cpp's lexer
+# loads it, which is not the file's text.
+LOADED_TEMPLATE_NOTE = (
+    "the server reports the model's chat template as llama.cpp's Jinja lexer loads it: each "
+    "line end as LF, and without one trailing newline, as Jinja drops it by default; the two "
+    "hashes differ by that only"
+)
+
+
+def _loaded_template(template: str | None) -> str | None:
+    """A model's chat template as llama.cpp's Jinja lexer loads it.
+
+    The lexer writes each CRLF and lone CR as LF, then drops one trailing
+    newline if the file's text ends with LF, as Jinja does by default
+    (common/jinja/lexer.cpp:39-60 at b12845); /props reports the result.
+    Other load-time rewrites (llama.cpp patches some gpt-oss templates) are
+    not modelled, so such a template still reads as another one.
+    """
+    if template is None:
+        return None
+    loaded = template.replace("\r\n", "\n").replace("\r", "\n")
+    return loaded[:-1] if template.endswith("\n") else loaded
 
 
 def source_sha256() -> str:
@@ -97,20 +131,44 @@ def _model_info(vocab: Vocab, model_path: Path) -> dict[str, Any]:
     }
 
 
-def _server_info(client: Client) -> tuple[dict[str, Any], str | None]:
-    """Build facts from GET /props, and the server's media marker.
+@dataclass(frozen=True)
+class ServerFacts:
+    """What GET /props says: facts for the record, and what a run uses but never records."""
+
+    info: dict[str, Any]
+    media_marker: str | None = None
+    # The chat templates the server renders, its default and its tool-use one.
+    templates: tuple[str, ...] = ()
+
+
+def _server_info(client: Client) -> ServerFacts:
+    """Build facts from GET /props, the server's media marker and its chat templates.
 
     /props also reports model_path and model_alias, which can carry a local
-    path; only the fields named here are kept.
+    path; only the fields named here are kept in the record.
     """
     props = client.get("/props")
     if not isinstance(props, dict):
-        return {}, None
+        return ServerFacts({})
     keep = ("build_info", "total_slots", "modalities")
     info = {k: props[k] for k in keep if k in props}
     info["chat_template_sha256"] = _sha256_text(props.get("chat_template"))
     marker = props.get("media_marker")
-    return info, marker if isinstance(marker, str) and marker.strip() else None
+    texts = (props.get("chat_template"), props.get("chat_template_tool_use"))
+    return ServerFacts(
+        info,
+        marker if isinstance(marker, str) and marker.strip() else None,
+        tuple(text for text in texts if isinstance(text, str) and text),
+    )
+
+
+def _model_templates(vocab: Vocab) -> tuple[str, ...]:
+    """Every chat template the model file holds: its default and any named one (tool_use)."""
+    return tuple(
+        value
+        for key, value in vocab.metadata.items()
+        if key.startswith("tokenizer.chat_template") and isinstance(value, str) and value
+    )
 
 
 def record_url(base_url: str) -> str:
@@ -136,6 +194,7 @@ def run_probe(
     channel_table: tuple[Channel, ...] = CHANNELS,
     runner_key: str | None = None,
     never_send: tuple[str, ...] = (),
+    other_template: str | None = None,
 ) -> dict[str, Any]:
     """Probe the channels of `channel_table` named in `channel_ids`; build the run record.
 
@@ -143,11 +202,14 @@ def run_probe(
     slot. With `runner_key` they go under that key of the engine block (for
     Ollama, whose runner is a child of the engine); otherwise at its top.
     `never_send` adds the engine's own media spellings to what no request
-    may carry.
+    may carry. `other_template` is a template the engine renders instead of
+    the model's (Ollama's Go template): a numbered spelling it writes out
+    joins no family, as one the model's or the server's templates write does.
     """
     channels = select(channel_ids, channel_table)
     started = _now()
-    server_info, media_marker = _server_info(prober.runner_client())
+    facts = _server_info(prober.runner_client())
+    server_info, media_marker = facts.info, facts.media_marker
     if server_info.get("total_slots") != 1:
         raise RuntimeError(
             f"the server has {server_info.get('total_slots')} slots; start it with -np 1, so "
@@ -160,10 +222,16 @@ def run_probe(
         served = {**engine.get(runner_key, {}), **server_info}
         engine = {**engine, runner_key: served}
     # A server can run a template other than the model's (--chat-template, or
-    # the same option set through the environment). The record says which.
-    engine["chat_template_is_models"] = served.get("chat_template_sha256") == model_info.get(
-        "chat_template_sha256"
-    )
+    # the same option set through the environment). The record says which. It
+    # compares template text: a server started with --no-jinja reports the
+    # model's template but renders with llama.cpp's built-in chat formats.
+    served_sha = served.get("chat_template_sha256")
+    engine["chat_template_is_models"] = served_sha == model_info.get("chat_template_sha256")
+    loaded = _loaded_template(vocab.chat_template)
+    if not engine["chat_template_is_models"] and loaded != vocab.chat_template:
+        if served_sha is not None and served_sha == _sha256_text(loaded):
+            engine["chat_template_is_models"] = True
+            engine["chat_template_note"] = LOADED_TEMPLATE_NOTE
     if require_model_template and not engine["chat_template_is_models"]:
         raise RuntimeError("the server is not using the model's own chat template")
 
@@ -186,6 +254,13 @@ def run_probe(
     ]
     literals, held_back = select_literals(typed + at_load, never_send)
     prober.special_ids = frozenset(t.id for t in typed + at_load)
+    # A large family of numbered spellings goes through the channels as two of
+    # its members; every other member is tokenized on the server first. A
+    # member any template the server may render writes out goes on its own.
+    templates = (*_model_templates(vocab), *facts.templates, other_template)
+    families, _ = check_families(prober, group_families(literals, templates=templates)[1])
+    represented = {m.id for fam in families for m in fam.represented}
+    literals = [lit for lit in literals if lit.id is None or lit.id not in represented]
 
     tokens = tokenizer_table(prober, literals)
     check_same_model(tokens)
@@ -229,6 +304,7 @@ def run_probe(
             {"text": t.text, "id": t.id, "type": t.type, "reason": hold_back_reason(t, never_send)}
             for t in held_back
         ],
+        "families": [family_record(fam) for fam in families],
         "tokenizer": tokens,
         "channels": results,
         "summary": overall(results),
@@ -248,13 +324,26 @@ def _write(result: dict[str, Any], out: Path | None) -> None:
 def cmd_vocab(args: argparse.Namespace) -> int:
     vocab = read_vocab(args.gguf)
     literals, held_back = select_literals(vocab.special_tokens())
+    probed, families = group_families(literals, templates=_model_templates(vocab))
+    represented = sum(len(fam.represented) for fam in families)
     print(
-        f"{len(vocab.tokens)} tokens; {len(literals) - 1} special literals sent, "
+        f"{len(vocab.tokens)} tokens; {len(probed) - 1} special literals sent, "
         f"{len(held_back)} held back"
+        + (
+            f"; {represented} more are judged through two members of their family"
+            if represented
+            else ""
+        )
     )
-    for lit in literals:
+    for lit in probed:
         tag = "" if lit.id is not None else "  (negative control, in no vocabulary)"
         print(f"  send  {lit.id if lit.id is not None else '-':>7}  {lit.type:<16} {lit.text}{tag}")
+    for fam in families:
+        first, last = fam.probed
+        print(
+            f"  family  {fam.type:<16} {fam.pattern}: {len(fam.members)} members, sent as "
+            f"{first.text} ({first.id}) and {last.text} ({last.id})"
+        )
     for tok in held_back:
         print(f"  hold  {tok.id:>7}  {tok.type:<16} {tok.text}  ({hold_back_reason(tok)})")
     print(
@@ -367,6 +456,8 @@ def cmd_ollama_lab(args: argparse.Namespace) -> int:
             channel_table=OLLAMA_CHANNELS,
             runner_key="runner",
             never_send=OLLAMA_NEVER_SEND,
+            # The Go template's text as start() checked it and gave it to Ollama.
+            other_template=server.model.template_text if server.model is not None else None,
         )
         engine = result["engine"]
         ollama_lab.update_runner_record(engine, server)

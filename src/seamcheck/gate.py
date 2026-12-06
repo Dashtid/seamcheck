@@ -2,12 +2,15 @@
 
 The gate only reads records, and every verdict it counts comes from the token
 IDs a record holds. Each channel is gated except the raw prompt APIs, which
-take special tokens by design, and the channels an operator accepts with
---allow. A gated channel is a finding when a special-token spelling arrived
-there as its token ID and the channel's verdicts can be trusted: its negative
-control came back neither as a control token nor as an error, and its control
-request succeeded and tokenized the same before and after the probes. A gated
-channel that probed no spelling judged nothing, so it leaves the check
+take special tokens by design, the channels an operator accepts with --allow,
+and the /infill channels the server does not serve for its model: llama-server
+refused their control because the model has no fill-in-the-middle tokens
+(HTTP 501, "Infill is not supported by this model"), so no text reaches the
+model through them. A gated channel is a finding when a special-token spelling
+arrived there as its token ID and the channel's verdicts can be trusted: its
+negative control came back neither as a control token nor as an error, and its
+control request succeeded and tokenized the same before and after the probes.
+A gated channel that probed no spelling judged nothing, so it leaves the check
 incomplete.
 
 Spellings come from a model's vocabulary and are untrusted text, so whatever a
@@ -26,7 +29,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from .markers import NEGATIVE_CONTROL
-from .probe import ALTERED, CONTROL_TOKEN, ERROR, VERDICTS
+from .probe import ALTERED, CONTROL_TOKEN, ERROR, NOT_SUPPORTED_STATUS, VERDICTS, not_served
 
 CLEAN, FINDINGS, INCOMPLETE = "clean", "findings", "incomplete"
 # As diff and ruff have it: 0 clean, 1 found something, 2 could not judge.
@@ -46,6 +49,11 @@ CONTROL_CHANGED = "its control, sent again after the probes, failed or did not t
 NEGATIVE_CONTROL_FAILED = "its negative control could not be judged"
 # Why a channel whose verdicts are trusted is still not judged.
 NO_SPELLINGS = "no spelling was probed"
+# The note on channels whose endpoint refused the control as not supported.
+NOT_SERVED_LEAD = (
+    f"not served for this model (HTTP {NOT_SUPPORTED_STATUS}), "
+    "so no text reaches the model through them"
+)
 
 # GitHub drops a step's job summary over 1 MiB, with an error annotation; the
 # Markdown stays well below.
@@ -94,7 +102,9 @@ class ChannelResult:
     Real spellings are every probe but the negative control. as_ids holds the
     text and token ID of each real spelling that arrived as its ID, altered the
     text of each one judged altered. unreliable says why the channel's verdicts
-    are not trusted, or is None when they are.
+    are not trusted, or is None when they are. served is False for an /infill
+    channel whose control llama-server refused for want of fill-in-the-middle
+    tokens (probe.not_served).
     """
 
     id: str
@@ -107,11 +117,12 @@ class ChannelResult:
     errors: int
     spellings: int
     unreliable: str | None
+    served: bool = True
 
     @property
     def gated(self) -> bool:
-        """Not a raw prompt API and not accepted with --allow: a finding here fails the gate."""
-        return not self.raw_prompt and not self.allowed
+        """Served, not a raw prompt API and not accepted with --allow: a finding here fails."""
+        return self.served and not self.raw_prompt and not self.allowed
 
     @property
     def trusted(self) -> bool:
@@ -194,6 +205,11 @@ class Evaluation:
     def unjudged(self) -> tuple[ChannelResult, ...]:
         """Gated channels not trusted, with a spelling judged error, or with none probed."""
         return tuple(c for c in self.channels if c.is_unjudged)
+
+    @property
+    def not_served(self) -> tuple[ChannelResult, ...]:
+        """/infill channels llama-server refused for want of fill-in-the-middle tokens."""
+        return tuple(c for c in self.channels if not c.served)
 
     @property
     def complete(self) -> bool:
@@ -306,6 +322,7 @@ def _channel(item: Any, number: int, allow: frozenset[str]) -> ChannelResult:
         errors=errors,
         spellings=spellings,
         unreliable=_unreliable(negatives, control),
+        served=not not_served(item),
     )
 
 
@@ -405,6 +422,8 @@ def _text_block(ev: Evaluation) -> list[str]:
         lines.append(f"    [i] {_raw_lead(len(ev.raw))} special tokens by design: {_ids(ev.raw)}")
     if ev.accepted:
         lines.append(f"    [i] accepted with --allow: {_ids(ev.accepted)}")
+    if ev.not_served:
+        lines.append(f"    [i] {NOT_SERVED_LEAD}: {_ids(ev.not_served)}")
     lines += [f"    [!] not judged: {safe(c.id)} ({c.why_unjudged})" for c in ev.unjudged]
     if ev.aborted is not None:
         lines.append(f"    [!] the run stopped early: {safe(ev.aborted)}")
@@ -415,7 +434,10 @@ def _summary(ev: Evaluation) -> str:
     """How many gated channels turn special-token text into control tokens."""
     total = len(ev.gated)
     if not total:
-        return "no channel is gated; each one is a raw prompt API or accepted with --allow"
+        return (
+            "no channel is gated; each one is a raw prompt API, accepted with --allow, "
+            "or not served for this model"
+        )
     what = "special-token text into control tokens"
     found = len(ev.findings)
     if found:
@@ -477,6 +499,9 @@ def _markdown_blocks(ev: Evaluation) -> list[str]:
         blocks.append(f"{_raw_lead(len(ev.raw))} special tokens by design: {_codes(ev.raw)}.")
     if ev.accepted:
         blocks.append(f"Accepted with `--allow`: {_codes(ev.accepted)}.")
+    if ev.not_served:
+        lead = NOT_SERVED_LEAD[0].upper() + NOT_SERVED_LEAD[1:]
+        blocks.append(f"{lead}: {_codes(ev.not_served)}.")
     if ev.unjudged:
         items = [f"- {_code(c.id)}: {c.why_unjudged}" for c in ev.unjudged]
         blocks.append("Not judged:\n\n" + "\n".join(items))

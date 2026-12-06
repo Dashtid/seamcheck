@@ -490,6 +490,11 @@ def test_import_model_keeps_the_probed_models_capabilities(tmp_path, monkeypatch
     assert [body for _, body in client.requests] == [{"model": name} for name in shown]
     creates = [body for method, path, body in sent if path == "/api/create"]
     assert [body["model"] for body in creates] == shown
+    # The run gets the Go template's text exactly as Ollama got it, and only in that mode.
+    if mode == GO_TEMPLATE:
+        assert setup.template_text == creates[-1]["template"] == "{{ .Prompt }}"
+    else:
+        assert setup.template_text is None
 
 
 def test_template_source_check():

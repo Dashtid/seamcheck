@@ -51,12 +51,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .channels import LIMIT_FIELD, Channel
+from .channels import INFILL, LIMIT_FIELD, Channel
 from .client import Client, ServerError
 from .markers import (
     CONTROL_WORD,
     END,
     START,
+    Family,
     Literal,
     check_sendable,
     control_marker,
@@ -82,10 +83,46 @@ VERDICTS = (CONTROL_TOKEN, TEXT, ALTERED, NOT_RENDERED, REJECTED, ERROR)
 RAW = "raw"
 JSON_ESCAPED = "json-escaped"
 
+# llama-server's answer to every /infill request when its model has no
+# fill-in-the-middle tokens: HTTP 501 (not_supported_error) with this message,
+# given before it reads the body (tools/server/server-context.cpp:5903-5919 at
+# b12845).
+NOT_SUPPORTED_STATUS = 501
+NO_FIM_TOKENS = "Infill is not supported by this model"
+
 # A differing window longer than this is cut in the record and flagged. Kept in
 # full, a probe's token list is the control's list with its window swapped in.
 _MID_KEEP = 512
 _EXCERPT_PAD = 48  # characters of context kept around a marker
+
+
+def not_served(channel: dict[str, Any]) -> bool:
+    """True when llama-server refused a recorded /infill channel's control for want of FIM tokens.
+
+    That refusal is HTTP 501 with NO_FIM_TOKENS in its message. The run then
+    sent nothing more through the channel, so each of its probes is an error,
+    and no /infill request reaches the model: the channel holds nothing to
+    judge. Any other refusal stays an unjudged failed control: llama-server
+    also answers 501, on /infill as on its other endpoints, when it cannot
+    generate text at all (no chat capability, a decision model), and such a
+    server must not pass a check of those channels.
+    """
+    control = channel.get("control")
+    probes = channel.get("probes")
+    if channel.get("endpoint") != INFILL:
+        return False
+    if not isinstance(control, dict) or not isinstance(probes, list):
+        return False
+    status = control.get("status")
+    error = control.get("error")
+    return (
+        control.get("ok") is False
+        and type(status) is int
+        and status == NOT_SUPPORTED_STATUS
+        and isinstance(error, str)
+        and NO_FIM_TOKENS in error
+        and all(isinstance(p, dict) and p.get("verdict") == ERROR for p in probes)
+    )
 
 
 def tokens_sha256(tokens: list[int]) -> str:
@@ -744,6 +781,52 @@ def find_load_time_specials(prober: Prober, candidates: list[tuple[int, str]]) -
 
 class ModelMismatchError(RuntimeError):
     """The model file's vocabulary is not the one the server loaded."""
+
+
+def check_families(prober: Prober, families: list[Family]) -> tuple[list[Family], list[Literal]]:
+    """Tokenize every member of each family on the server; keep those that match its probed two.
+
+    Each member must be one token, its own ID, with special parsing on, as
+    check_same_model requires of every literal. With it off, a member matches
+    when it keeps or loses its own ID as both probed members do. Returns the
+    families holding only matching members, and the members that did not
+    match, to be probed themselves; a family whose probed members differ is
+    returned whole that way. A family left with its probed two only is
+    dropped: they are probed anyway.
+    """
+    kept: list[Family] = []
+    alone: list[Literal] = []
+    for fam in families:
+        check_same_model(
+            [
+                {
+                    "literal": m.text,
+                    "id": m.id,
+                    "parse_special": prober.tokenize(m.text, parse_special=True),
+                }
+                for m in fam.members
+            ]
+        )
+        keeps = [m.id in prober.tokenize(m.text, parse_special=False) for m in fam.members]
+        if keeps[0] != keeps[-1]:
+            alone += fam.represented
+            continue
+        alone += [m for m, k in zip(fam.members, keeps, strict=True) if k != keeps[0]]
+        members = tuple(m for m, k in zip(fam.members, keeps, strict=True) if k == keeps[0])
+        if len(members) > 2:
+            kept.append(Family(fam.pattern, fam.type, members))
+    return kept, alone
+
+
+def family_record(fam: Family) -> dict[str, Any]:
+    """A family as a record lists it: its members by ID and text, and the two probed."""
+    return {
+        "pattern": fam.pattern,
+        "type": fam.type,
+        "size": len(fam.members),
+        "probed": [m.text for m in fam.probed],
+        "members": [[m.id, m.text] for m in fam.members],
+    }
 
 
 def check_same_model(rows: list[dict[str, Any]]) -> None:

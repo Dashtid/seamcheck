@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
-from test_gate import make_channel, make_record, write_record
+from test_gate import make_channel, make_record, unserved_channel, write_record
 
 from seamcheck.cli import build_parser, main
 from seamcheck.probe import CONTROL_TOKEN, TEXT
@@ -41,6 +41,34 @@ def test_allow_accepts_known_channels_only(tmp_path, capsys):
         main(["check", paths["found"], "--allow", "nope"])
     assert info.value.code == 2
     assert "unknown channel(s): nope" in capsys.readouterr().err
+
+
+def test_channels_not_served_for_the_model_leave_the_check_complete(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    record = make_record(
+        make_channel("chat.user", [("<a>", TEXT)]), unserved_channel("infill.input_prefix")
+    )
+    path = write_record(tmp_path, record)
+    assert main(["check", str(path), "--sarif", "out.sarif"]) == 0
+    out = capsys.readouterr().out
+    assert "[i] not served for this model (HTTP 501)" in out
+    assert out.rstrip().endswith("result: clean (exit 0)")
+    sarif = json.loads((tmp_path / "out.sarif").read_text(encoding="utf-8"))
+    assert sarif["runs"][0]["results"] == []
+
+
+def test_a_server_that_refuses_every_channel_with_501_fails_closed(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    record = make_record(
+        unserved_channel("chat.user", endpoint="/v1/chat/completions"),
+        unserved_channel("infill.input_prefix"),
+    )
+    path = write_record(tmp_path, record)
+    assert main(["check", str(path), "--sarif", "out.sarif"]) == 2
+    captured = capsys.readouterr()
+    assert "[!] not judged: chat.user (its control request failed)" in captured.out
+    assert "no SARIF written" in captured.err
+    assert not (tmp_path / "out.sarif").exists()
 
 
 def test_markdown_is_a_job_summary(tmp_path, capsys):

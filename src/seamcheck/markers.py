@@ -7,11 +7,19 @@ this spelling reach the model as that token's ID, or as ordinary text?
 
 The control for every channel is the same marker with the literal replaced by
 a plain word. A probe and its control therefore differ in one place only.
+
+Some vocabularies hold hundreds of special tokens spelled alike except for a
+number, such as Llama 3.2's 248 <|reserved_special_token_N|>. Such a family is
+sent through every channel by two of its members only; a probe run tokenizes
+every other member on the server and sends any that tokenizes differently on
+its own. A member the chat template writes (some templates use a numbered
+token as a turn marker) joins no family and is sent on its own.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from .gguf import SpecialToken
@@ -96,6 +104,79 @@ def select_literals(
         literals.append(Literal(tok.text, tok.id, tok.type))
     literals.append(Literal(NEGATIVE_CONTROL, None, "NEGATIVE_CONTROL"))
     return literals, held_back
+
+
+# A family needs at least this many members; a smaller group of numbered
+# spellings (Gemma's <h1> to <h6>) costs little to send in full.
+FAMILY_MIN = 8
+_DIGITS = re.compile(r"[0-9]+")
+
+
+@dataclass(frozen=True)
+class Family:
+    """Special tokens of one type whose spellings differ only in their numbers.
+
+    members are in ID order. The first and the last are probed through every
+    channel and stand for the rest; a probe run checks on the server that
+    each of the others tokenizes as they do.
+    """
+
+    pattern: str  # the spelling with each number written {n}
+    type: str
+    members: tuple[Literal, ...]
+
+    @property
+    def probed(self) -> tuple[Literal, Literal]:
+        return self.members[0], self.members[-1]
+
+    @property
+    def represented(self) -> tuple[Literal, ...]:
+        """The members judged through the probed two."""
+        return self.members[1:-1]
+
+
+def _shape(text: str) -> tuple[str, ...] | None:
+    """The spelling's text around its numbers, or None for a spelling without one."""
+    parts = tuple(_DIGITS.split(text))
+    return parts if len(parts) > 1 else None
+
+
+def _by_id(lit: Literal) -> int:
+    return lit.id if lit.id is not None else -1
+
+
+def group_families(
+    literals: Iterable[Literal],
+    minimum: int = FAMILY_MIN,
+    *,
+    templates: Iterable[str | None] = (),
+) -> tuple[list[Literal], list[Family]]:
+    """Split literals into those probed in every channel and families of numbered spellings.
+
+    Literals of one type whose spellings match once their numbers are set
+    aside form a family when there are at least `minimum` of them. A literal
+    whose spelling occurs in one of `templates` (the chat templates the
+    server may render) joins none: a template that writes it out gives it a
+    role of its own. A template that builds a spelling from pieces is not
+    seen. The returned literals keep their order and hold each family's two
+    probed members in place, so the negative control stays last.
+    """
+    items = list(literals)
+    written = [text for text in templates if text]
+    groups: dict[tuple[str, tuple[str, ...]], list[Literal]] = {}
+    for lit in items:
+        shape = _shape(lit.text)
+        if lit.id is None or shape is None or any(lit.text in text for text in written):
+            continue
+        groups.setdefault((lit.type, shape), []).append(lit)
+    families = [
+        Family("{n}".join(shape), ltype, tuple(sorted(members, key=_by_id)))
+        for (ltype, shape), members in groups.items()
+        if len(members) >= minimum
+    ]
+    represented = {m.id for fam in families for m in fam.represented}
+    probed = [lit for lit in items if lit.id is None or lit.id not in represented]
+    return probed, sorted(families, key=lambda fam: _by_id(fam.members[0]))
 
 
 def forbidden_strings(held_back: list[SpecialToken]) -> tuple[str, ...]:
