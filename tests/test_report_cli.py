@@ -3,12 +3,12 @@ import json
 import pytest
 from _build import FakeServer, tiny_model
 
-from seamcheck import __version__, lab
-from seamcheck.cli import _dump, build_parser, main, record_url, run_probe
+from seamcheck import __version__, cli, lab
+from seamcheck.cli import _dump, build_parser, main, record_url, run_probe, summary_labels
 from seamcheck.gguf import read_vocab
 from seamcheck.markers import CONTROL_AT_LOAD, NEGATIVE_CONTROL
 from seamcheck.probe import ModelMismatchError, Prober
-from seamcheck.report import channel_summary, overall, table
+from seamcheck.report import channel_summary, compare, overall, record_label, table
 
 # </s> is typed ordinary (1) in the file; the fake server treats it as special.
 TOKENS = ["a", "<|im_start|>", "<|im_end|>", "<think>", "<|image_pad|>", "</s>", "<div>"]
@@ -136,6 +136,126 @@ def test_overall_checks():
     assert overall([_channel("text", repeat_same=False)])["controls_stable"] is False
 
 
+def _row(channel_id, verdicts, endpoint="/api/chat", raw=False):
+    probes = [{"literal": lit, "verdict": v} for lit, v in verdicts]
+    probes.append({"literal": NEGATIVE_CONTROL, "verdict": "text"})
+    return {
+        "id": channel_id,
+        "endpoint": endpoint,
+        "raw_prompt": raw,
+        "control": {"ok": True, "repeat_same": True},
+        "probes": probes,
+    }
+
+
+IDS = [("<a>", "control-token"), ("<b>", "control-token")]
+NATIVE = {
+    "engine": {"name": "Ollama", "mode": "native"},
+    "channels": [
+        _row("api.chat.user", IDS),
+        _row("api.generate.raw", IDS, "/api/generate", raw=True),
+        _row("api.chat.developer", IDS),
+    ],
+}
+GO = {
+    "engine": {"name": "Ollama", "mode": "go-template"},
+    "channels": [
+        _row("api.chat.developer", [("<a>", "not-rendered"), ("<b>", "not-rendered")]),
+        _row("api.chat.user", [("<a>", "control-token"), ("<b>", "text")]),
+        _row("api.chat.tools.parameter", [("<a>", "text"), ("<b>", "text")]),
+    ],
+}
+
+
+def test_compare_puts_records_side_by_side():
+    lines = compare([NATIVE, GO]).splitlines()
+    assert lines[0].split() == ["channel", "endpoint", "native", "go-template"]
+    assert set(lines[1]) == {"-", " "}
+    # The first record's order, then what only a later record holds.
+    assert [line.split()[0] for line in lines[2:]] == [
+        "api.chat.user",
+        "api.generate.raw",
+        "api.chat.developer",
+        "api.chat.tools.parameter",
+    ]
+    assert "1/2 as IDs, 1/2 as text" in lines[2]
+    assert lines[3].startswith("api.generate.raw (raw prompt API)")
+    assert lines[4].rstrip().endswith("2/2 as IDs  not rendered")
+    # A record without the channel shows a dash.
+    assert lines[5].split()[2] == "-"
+    assert lines[5].split()[-3:] == ["2/2", "as", "text"]
+
+
+def test_compare_in_markdown_keeps_the_table_cells():
+    md = compare([NATIVE, GO], markdown=True).splitlines()
+    assert md[0] == "| channel | endpoint | native | go-template |"
+    assert md[1] == "| --- | --- | --- | --- |"
+    assert md[2] == "| `api.chat.user` | `/api/chat` | 2/2 as IDs | 1/2 as IDs, 1/2 as text |"
+    assert md[3] == "| `api.generate.raw` (raw prompt API) | `/api/generate` | 2/2 as IDs | - |"
+    # The cells are table()'s own words.
+    single = table(NATIVE, markdown=True).splitlines()
+    assert single[2].startswith("| `api.chat.user` | `/api/chat` | 2/2 as IDs |")
+
+
+def test_compare_labels():
+    server = {"engine": {"name": "llama.cpp llama-server"}, "channels": [_row("chat.user", IDS)]}
+    assert compare([server, NATIVE]).splitlines()[0].split()[2:] == [
+        "llama.cpp",
+        "llama-server",
+        "native",
+    ]
+    assert record_label({"channels": []}) == "?"
+    head = compare([NATIVE, GO], labels=["run 1", "run 2"]).splitlines()[0]
+    assert "run 1" in head and "run 2" in head
+    with pytest.raises(ValueError, match="2 labels for 1 records"):
+        compare([NATIVE], labels=["a", "b"])
+    with pytest.raises(ValueError, match="at least one"):
+        compare([])
+
+
+def test_cli_summary_compares_several_records(tmp_path, capsys):
+    paths = []
+    for name, record in (("native.json", NATIVE), ("go.json", GO)):
+        path = tmp_path / name
+        path.write_text(json.dumps(record), encoding="utf-8")
+        paths.append(str(path))
+    assert main(["summary", *paths, "--markdown"]) == 0
+    head = capsys.readouterr().out.splitlines()[0]
+    assert head == "| channel | endpoint | native | go-template |"
+    assert main(["summary", paths[0]]) == 0
+    assert "special-token literals" in capsys.readouterr().out.splitlines()[0]
+
+
+def _server(build):
+    engine = {"name": "llama.cpp llama-server", "build_info": build}
+    return {"engine": engine, "channels": [_row("chat.user", IDS)]}
+
+
+def test_a_llama_server_record_is_labelled_by_its_build():
+    assert record_label(_server("b12845-b80ec40d0")) == "llama.cpp llama-server b12845-b80ec40d0"
+    assert record_label(NATIVE) == "native"
+
+
+def test_summary_labels_fall_back_to_the_file_names_when_two_labels_clash():
+    builds = [_server("b12845-b80ec40d0"), _server("b12910-0a1b2c3d4")]
+    assert summary_labels(builds, ["a.json", "b.json"]) == [record_label(r) for r in builds]
+    same = [_server("b12845-b80ec40d0"), _server("b12845-b80ec40d0")]
+    assert summary_labels(same, ["run/qwen3.json", "run/gemma3.json"]) == ["qwen3", "gemma3"]
+    # Files of the same name in two folders keep their paths.
+    assert summary_labels(same, ["a/run.json", "b/run.json"]) == ["a/run.json", "b/run.json"]
+
+
+def test_cli_summary_names_clashing_columns_by_file(tmp_path, capsys):
+    paths = []
+    for name in ("qwen3.json", "gemma3.json"):
+        path = tmp_path / name
+        path.write_text(json.dumps(_server("b12845-b80ec40d0")), encoding="utf-8")
+        paths.append(str(path))
+    assert main(["summary", *paths, "--markdown"]) == 0
+    head = capsys.readouterr().out.splitlines()[0]
+    assert head == "| channel | endpoint | qwen3 | gemma3 |"
+
+
 @pytest.mark.parametrize(
     "url, expected",
     [
@@ -154,6 +274,29 @@ def test_dump_keeps_number_lists_on_one_line():
     text = _dump({"a": [1, 2, 3], "b": {"c": [{"d": 1}]}, "e": {}})
     assert '"a": [1, 2, 3]' in text
     assert json.loads(text) == {"a": [1, 2, 3], "b": {"c": [{"d": 1}]}, "e": {}}
+
+
+def test_dump_writes_an_object_of_plain_values_on_one_line():
+    # One probe per line keeps a record under the commit hook's size limit.
+    value = {"run": {"a": 1, "b": {"c": [2, 3]}}, "probes": [{"literal": "<x>", "ids": [4]}]}
+    text = _dump(value)
+    assert json.loads(text) == value
+    lines = text.splitlines()
+    assert '  "run": {' in lines
+    assert '    "b": {"c": [2, 3]}' in lines
+    assert '    {"literal": "<x>", "ids": [4]}' in lines
+
+
+def test_a_record_names_the_source_it_loaded_and_aborts_if_the_files_change(tmp_path, monkeypatch):
+    result, _ = _result(tmp_path)
+    assert result["tool"]["source_sha256"] == cli.LOADED_SOURCE_SHA256
+    assert "aborted" not in result["run"]
+    edited = tmp_path / "edited"
+    edited.mkdir()
+    monkeypatch.setattr(cli, "source_sha256", lambda: "0" * 64)
+    result, _ = _result(edited)
+    assert result["tool"]["source_sha256"] == cli.LOADED_SOURCE_SHA256
+    assert "source files changed during the run" in result["run"]["aborted"]
 
 
 def test_cli_vocab_and_summary(tmp_path, capsys):

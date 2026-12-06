@@ -1,4 +1,4 @@
-"""Builders for synthetic GGUF headers, slot save files and a fake llama-server."""
+"""Builders for synthetic GGUF headers, slot save files, a fake llama-server and Ollama."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 from typing import Any
 
-from seamcheck.channels import CHAT, MESSAGES, RESPONSES
+from seamcheck.channels import CHAT, MESSAGES, OAI_COMPLETIONS, RESPONSES
 from seamcheck.client import ServerError
 
 # GGUF value types used by the builders.
@@ -76,13 +76,41 @@ def slot_bytes(
     return head + struct.pack(f"<{len(words)}i", *words) + b"\x00" * 32  # stand-in KV state
 
 
+def reused_prefix(slot: list[int], prompt: list[int]) -> int:
+    """The prompt tokens llama-server reports as cached for `prompt` on a slot holding `slot`.
+
+    The prefix the two share, one token less when the slot holds the whole
+    prompt: llama-server always evaluates at least one prompt token.
+    """
+    n = 0
+    while n < min(len(slot), len(prompt)) and slot[n] == prompt[n]:
+        n += 1
+    return n - 1 if n == len(prompt) and n > 0 else n
+
+
+def token_counts(path: str, n: int, cached: int) -> dict[str, Any]:
+    """A response's prompt and cached token counts, under the names each API uses."""
+    if path.startswith("/api/"):
+        return {"done": True, "prompt_eval_count": n, "prompt_eval_cached_count": cached}
+    if path in (CHAT, OAI_COMPLETIONS):
+        return {"usage": {"prompt_tokens": n, "prompt_tokens_details": {"cached_tokens": cached}}}
+    if path == RESPONSES:
+        return {"usage": {"input_tokens": n, "input_tokens_details": {"cached_tokens": cached}}}
+    if path == MESSAGES:
+        return {"usage": {"input_tokens": n - cached, "cache_read_input_tokens": cached}}
+    return {"tokens_evaluated": n, "timings": {"cache_n": cached}}  # /completion, /infill
+
+
 class FakeServer:
     """Stands in for llama-server.
 
     Chat-like bodies are rendered to a ChatML-ish string from message contents,
     then 'tokenized' one character per token, except that the spellings in
     SPECIAL become one ID each when parse_special is on. Slot saves write the
-    last request's tokens in the real file format.
+    last request's tokens in the real file format. Each answer reports the
+    prompt tokens reused from the slot as llama-server does; with
+    `elsewhere_after`, requests after that many are served by a second slot
+    that is never saved, so the saved slot goes stale.
     """
 
     SPECIAL = {"<|im_start|>": 1000, "<|im_end|>": 1001, "<think>": 1002}
@@ -97,8 +125,10 @@ class FakeServer:
         special: dict[str, int] | None = None,
         n_saved_offset: int = 0,
         fail_save: bool = False,
+        fail_save_at: int | None = None,
         drop_after: int | None = None,
         drift_after: int | None = None,
+        elsewhere_after: int | None = None,
         total_slots: int = 1,
         template: str = "{{ x }}",
     ) -> None:
@@ -110,14 +140,27 @@ class FakeServer:
         self.reject = reject  # refuse any request containing this text
         self.strip = strip  # silently delete this text from contents
         self.fail_save = fail_save  # every slot save answers HTTP 500
+        self.fail_save_at = fail_save_at  # so do the saves after endpoint request number N
         self.drop_after = drop_after  # endpoint requests after this many drop the connection
         self.drift_after = drift_after  # after this many, the template renders differently
+        self.elsewhere_after = elsewhere_after  # after this many, a slot never saved serves
         self.total_slots = total_slots
         self.template = template
         self.base_url = "http://127.0.0.1:1"
         self.requests: list[tuple[str, Any]] = []
         self.last_tokens: list[int] = []
+        self.other_slot: list[int] = []
         self.served = 0
+
+    def run_prompt(self, tokens: list[int]) -> int:
+        """Process a prompt in a slot; return the count of its tokens reused from that slot."""
+        if self.elsewhere_after is not None and self.served > self.elsewhere_after:
+            cached = reused_prefix(self.other_slot, tokens)
+            self.other_slot = tokens
+            return cached
+        cached = reused_prefix(self.last_tokens, tokens)
+        self.last_tokens = tokens
+        return cached
 
     @staticmethod
     def _content(value: Any) -> str:
@@ -176,7 +219,7 @@ class FakeServer:
     def post(self, path: str, body: Any) -> Any:
         self.requests.append((path, body))
         if path.startswith("/slots/"):
-            if self.fail_save:
+            if self.fail_save or self.served == self.fail_save_at:
                 raise ServerError(500, path, json.dumps({"error": {"message": "Unable to save"}}))
             data = slot_bytes(self.last_tokens)
             (self.slot_dir / body["filename"]).write_bytes(data)
@@ -193,5 +236,58 @@ class FakeServer:
             raise ConnectionResetError(10054, "An existing connection was forcibly closed")
         if self.reject and self.reject in json.dumps(body):
             raise ServerError(400, path, json.dumps({"error": {"message": "refused"}}))
-        self.last_tokens = self.tokenize(self.render(path, body), self.parse_special)
-        return {"usage": {"prompt_tokens": len(self.last_tokens)}}
+        tokens = self.tokenize(self.render(path, body), self.parse_special)
+        cached = self.run_prompt(tokens)
+        return token_counts(path, len(tokens), cached)
+
+
+class FakeOllama:
+    """Stands in for Ollama's API in front of a FakeServer, its runner.
+
+    A request is rendered the way FakeServer renders chat bodies and becomes
+    the runner's last prompt, as Ollama hands its prompt to the runner. A body
+    with _debug_render_only gets the rendered text back instead, with
+    `render_extra` appended (a render that differs from what ran); with
+    `debug_fails` it is refused.
+    """
+
+    def __init__(
+        self, runner: FakeServer, *, render_extra: str = "", debug_fails: bool = False
+    ) -> None:
+        self.runner = runner
+        self.render_extra = render_extra
+        self.debug_fails = debug_fails
+        self.base_url = "http://127.0.0.1:11500"
+        self.requests: list[tuple[str, Any]] = []
+
+    def _render(self, path: str, body: dict[str, Any]) -> str:
+        if "messages" in body:
+            return self.runner.render(MESSAGES if path == MESSAGES else CHAT, body)
+        return self.runner.render(path, body)
+
+    def get(self, path: str) -> Any:
+        raise AssertionError(f"GET {path} belongs to the runner, not to Ollama's API")
+
+    def post(self, path: str, body: Any) -> Any:
+        self.requests.append((path, body))
+        text = self._render(path, body)
+        if body.get("_debug_render_only"):
+            if self.debug_fails:
+                raise ServerError(400, path, json.dumps({"error": "no render"}))
+            return {"_debug_info": {"rendered_template": text + self.render_extra}}
+        tokens = self.runner.tokenize(text, self.runner.parse_special)
+        cached = self.runner.run_prompt(tokens)
+        return token_counts(path, len(tokens), cached)
+
+
+def go_quote(text: str) -> str:
+    """Quote a string the way Go's strconv.Quote does for plain text."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def runner_line(cmd: str) -> str:
+    """A serve-log line as Ollama writes it when it starts a runner."""
+    return (
+        "time=t level=INFO source=llama_server.go:494 "
+        f'msg="starting llama-server" cmd={go_quote(cmd)}'
+    )

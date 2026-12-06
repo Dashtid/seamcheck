@@ -160,8 +160,9 @@ class Channel:
     # completion endpoints): special-token parsing there is the documented
     # contract, recorded for completeness, not a finding.
     raw_prompt: bool = False
-    # True where /apply-template renders the same body, so the observed tokens
-    # can be cross-checked against a re-tokenization of the rendered string.
+    # True where the engine renders the same body without running the model
+    # (llama-server's /apply-template, Ollama's _debug_render_only), so the
+    # observed tokens can be cross-checked against a re-tokenization of it.
     templated_chat: bool = False
 
 
@@ -600,12 +601,12 @@ LIMIT_FIELD = {
 }
 
 
-def select(ids: list[str] | None) -> tuple[Channel, ...]:
-    """The channels named in `ids` (all of them for None), in table order."""
+def select(ids: list[str] | None, table: tuple[Channel, ...] = CHANNELS) -> tuple[Channel, ...]:
+    """The channels of `table` named in `ids` (all of them for None), in table order."""
     if not ids:
-        return CHANNELS
-    unknown = sorted(set(ids) - set(CHANNEL_IDS))
+        return table
+    unknown = sorted(set(ids) - {c.id for c in table})
     if unknown:
         raise ValueError(f"unknown channel(s): {', '.join(unknown)}")
     wanted = set(ids)
-    return tuple(c for c in CHANNELS if c.id in wanted)
+    return tuple(c for c in table if c.id in wanted)

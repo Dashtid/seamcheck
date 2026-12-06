@@ -1,5 +1,12 @@
 import pytest
 from _build import FakeServer
+from test_results import (
+    check_negative_control,
+    check_slot_walk,
+    expected_cached,
+    negative_control_allowed,
+    walk_premises_missing,
+)
 
 from seamcheck.channels import select
 from seamcheck.markers import NEGATIVE_CONTROL, Literal
@@ -8,6 +15,7 @@ from seamcheck.probe import (
     CONTROL_TOKEN,
     ERROR,
     NOT_RENDERED,
+    RAW,
     REJECTED,
     TEXT,
     Prober,
@@ -15,12 +23,15 @@ from seamcheck.probe import (
     diff_region,
     excerpt,
     find_load_time_specials,
+    judge,
     rebuild_probe_tokens,
+    reported_cached_tokens,
     reported_prompt_tokens,
     tokenizer_table,
     tokens_sha256,
 )
 
+IM_START = Literal("<|im_start|>", 1000, "CONTROL")
 IM_END = Literal("<|im_end|>", 1001, "CONTROL")
 THINK = Literal("<think>", 1002, "USER_DEFINED")
 NEG = Literal(NEGATIVE_CONTROL, None, "NEGATIVE_CONTROL")
@@ -108,6 +119,31 @@ def test_reported_prompt_tokens_shapes():
     assert reported_prompt_tokens([]) is None
 
 
+@pytest.mark.parametrize(
+    "resp, cached",
+    [
+        # /v1/chat/completions and /v1/completions, on llama-server and Ollama
+        ({"usage": {"prompt_tokens": 17, "prompt_tokens_details": {"cached_tokens": 11}}}, 11),
+        # /v1/responses
+        ({"usage": {"input_tokens": 9, "input_tokens_details": {"cached_tokens": 0}}}, 0),
+        # /v1/messages: input_tokens leaves the cached ones out
+        ({"usage": {"input_tokens": 6, "cache_read_input_tokens": 3}}, 3),
+        # llama-server's /completion and /infill
+        ({"tokens_evaluated": 14, "tokens_cached": 15, "timings": {"cache_n": 7}}, 7),
+        # Ollama's /api/chat and /api/generate
+        ({"done": True, "prompt_eval_count": 16, "prompt_eval_cached_count": 15}, 15),
+        # Reported nowhere, or not as a count
+        ({"usage": {"prompt_tokens": 17}}, None),
+        ({"usage": {"prompt_tokens_details": {"cached_tokens": "3"}}}, None),
+        ({"prompt_eval_cached_count": True}, None),
+        ({"timings": [1]}, None),
+        ([], None),
+    ],
+)
+def test_reported_cached_tokens_shapes(resp, cached):
+    assert reported_cached_tokens(resp) == cached
+
+
 def test_excerpt():
     text = "x" * 100 + "seamcheck-start <a> seamcheck-end" + "y" * 100
     out = excerpt(text)
@@ -151,6 +187,144 @@ def test_run_channel_escaping_server(tmp_path):
     _, prober = _prober(tmp_path, parse_special=False)
     record = prober.run_channel(select(["chat.user"])[0], [IM_END, NEG])
     assert _verdicts(record) == {"<|im_end|>": TEXT, NEG.text: TEXT}
+    # llama-server writes a field as sent: a text window holds the raw spelling.
+    assert {p["spelling"] for p in record["probes"]} == {RAW}
+
+
+def test_only_text_verdicts_name_a_spelling(tmp_path):
+    _, prober = _prober(tmp_path, strip="<|im_end|>")
+    record = prober.run_channel(select(["chat.user"])[0], [IM_END, THINK, NEG])
+    assert _verdicts(record) == {"<|im_end|>": ALTERED, "<think>": CONTROL_TOKEN, NEG.text: TEXT}
+    assert {p["literal"]: p.get("spelling") for p in record["probes"]} == {
+        "<|im_end|>": None,
+        "<think>": None,
+        NEG.text: RAW,
+    }
+
+
+def test_judge_names_the_spelling_classify_leaves_out():
+    control = _chars("a plain b")
+    probe = _chars("a <|im_end|> b")
+    assert judge(probe, control, IM_END, _detok, SPECIAL_IDS) == (TEXT, 0, RAW)
+    assert classify(probe, control, IM_END, _detok, SPECIAL_IDS) == (TEXT, 0)
+    token = _chars("a ") + [1001] + _chars(" b")
+    assert judge(token, control, IM_END, _detok, SPECIAL_IDS) == (CONTROL_TOKEN, 1, None)
+    assert judge(control, control, IM_END, _detok, SPECIAL_IDS) == (NOT_RENDERED, 0, None)
+
+
+def test_every_observation_keeps_its_cached_count(tmp_path):
+    _, prober = _prober(tmp_path)
+    record = prober.run_channel(select(["chat.user"])[0], [IM_END, THINK])
+    control = record["control"]
+    # The slot was empty; then each probe shares the control's tokens up to its window.
+    assert control["reported_cached_tokens"] == 0
+    for probe in record["probes"]:
+        assert probe["reported_cached_tokens"] == probe["diff_at"]
+    # The control again finds the last probe in the slot.
+    last = rebuild_probe_tokens(control["tokens"], record["probes"][-1])
+    assert control["repeat_reported_cached_tokens"] == expected_cached(last, control["tokens"])
+
+
+def test_a_whole_prompt_in_the_slot_still_evaluates_its_last_token():
+    assert expected_cached([1, 2, 3], [1, 2, 3]) == 2
+    assert expected_cached([1, 2, 3, 4], [1, 2, 3]) == 2  # the slot holds it and more
+    assert expected_cached([1, 2], [1, 2, 3]) == 2
+    assert expected_cached([1, 9, 3], [1, 2, 3]) == 1
+    assert expected_cached([], [1, 2, 3]) == 0
+
+
+def test_a_run_of_several_channels_walks_the_slot_cleanly(tmp_path):
+    # A not-rendered probe fills the slot whole. A refused one may have reached
+    # the slot for all the record shows, so the request after it is not compared.
+    _, prober = _prober(tmp_path, reject="<think>")
+    channels = [
+        prober.run_channel(select([cid])[0], [IM_END, THINK, NEG])
+        for cid in ("chat.user", "chat.user.name", "completion.prompt", "messages.user")
+    ]
+    assert _verdicts(channels[1]) == {
+        "<|im_end|>": NOT_RENDERED,
+        "<think>": REJECTED,
+        NEG.text: NOT_RENDERED,
+    }
+    # Per channel: the control, the probe before the refused one, the control again.
+    assert check_slot_walk({"channels": channels}) == 4 * 3
+    # A refused literal says nothing about the field: chat.user.name's other
+    # literals show it never reaches the prompt, so the negative control may not.
+    check_negative_control({"channels": channels})
+
+
+def test_a_probe_the_server_ran_but_could_not_save_leaves_the_slot_unknown(tmp_path):
+    # Request 2, the first probe, runs; then both of its slot saves fail.
+    _, prober = _prober(tmp_path, parse_special=False, fail_save_at=2)
+    record = prober.run_channel(select(["chat.user"])[0], [IM_START, IM_END, NEG])
+    assert _verdicts(record) == {"<|im_start|>": ERROR, "<|im_end|>": TEXT, NEG.text: TEXT}
+    assert "prompt_ids_sha256" not in record["probes"][0]
+    # The slot held that probe's prompt, which shares "<|im_" with the next one:
+    # the next count is not what a slot holding the control would reuse.
+    control, after = record["control"]["tokens"], record["probes"][1]
+    assert after["reported_cached_tokens"] > expected_cached(
+        control, rebuild_probe_tokens(control, after)
+    )
+    # So the walk does not compare it: the control, NEG, the control again.
+    assert check_slot_walk({"channels": [record]}) == 3
+
+
+@pytest.mark.parametrize(
+    "verdicts, allowed",
+    [
+        ([CONTROL_TOKEN, REJECTED], {TEXT}),
+        ([NOT_RENDERED, ALTERED], {TEXT}),
+        ([NOT_RENDERED, REJECTED, ERROR], {NOT_RENDERED}),
+        ([REJECTED, ERROR], {TEXT, NOT_RENDERED}),
+    ],
+)
+def test_the_negative_control_follows_the_literals_that_reached_the_slot(verdicts, allowed):
+    assert negative_control_allowed(verdicts) == allowed
+
+
+def _engine_record(engine, architecture="qwen3"):
+    return {"engine": engine, "model": {"general.architecture": architecture}}
+
+
+LAB = {"started_by": "seamcheck lab", "args": ["llama-server", "-np", "1", "--cache-ram", "0"]}
+OLLAMA_LAB = {
+    "started_by": "seamcheck ollama-lab",
+    "runner": {"args": ["llama-server.exe", "-np", "1"]},
+    "env": {"LLAMA_ARG_CACHE_RAM": "0"},
+}
+
+
+def test_the_walk_premises_come_from_the_record():
+    assert walk_premises_missing(_engine_record(LAB)) is None
+    assert walk_premises_missing(_engine_record(OLLAMA_LAB)) is None
+    # A server someone else started: its slot and prompt cache are unknown.
+    user = {"started_by": "user", "args": LAB["args"]}
+    assert "not started by a lab" in walk_premises_missing(_engine_record(user))
+    # llama-server's default prompt cache, or one set on the runner's command line.
+    for engine in (
+        {**LAB, "args": ["llama-server", "-np", "1"]},
+        {**LAB, "args": [*LAB["args"], "-cram", "8192"]},
+        {**OLLAMA_LAB, "runner": {"args": ["llama-server.exe", "--cache-ram=256"]}},
+        {**OLLAMA_LAB, "env": {}},
+    ):
+        assert "prompt cache" in walk_premises_missing(_engine_record(engine)), engine
+    reuse = {**OLLAMA_LAB, "env": {"LLAMA_ARG_CACHE_RAM": "0", "LLAMA_ARG_CACHE_REUSE": "256"}}
+    assert "--cache-reuse" in walk_premises_missing(_engine_record(reuse))
+    # A model llama.cpp may cut the reused prefix of, or one nobody checked.
+    assert "gemma3" in walk_premises_missing(_engine_record(LAB, "gemma3"))
+
+
+def test_a_stale_slot_is_caught_by_the_cached_counts_alone(tmp_path):
+    # From the first probe on, another slot serves: the saved one keeps the control.
+    _, prober = _prober(tmp_path, elsewhere_after=1)
+    record = prober.run_channel(select(["chat.user.name"])[0], [IM_END, THINK])
+    # Every other check passes: the field reads as not rendered, the control as stable...
+    assert set(_verdicts(record).values()) == {NOT_RENDERED}
+    assert record["control"]["repeat_same"] is True
+    assert all(p["reported_prompt_tokens"] == p["prompt_tokens"] for p in record["probes"])
+    # ...but the slot that served the first probe was empty, not the control's.
+    with pytest.raises(AssertionError, match="reused 0 tokens"):
+        check_slot_walk({"channels": [record]})
 
 
 def test_field_the_template_ignores_is_not_rendered(tmp_path):

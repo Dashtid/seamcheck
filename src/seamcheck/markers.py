@@ -59,25 +59,38 @@ def is_media_placeholder(text: str) -> bool:
     return text in NEVER_SEND or bool(_MEDIA_NAME.search(text))
 
 
-def hold_back_reason(tok: SpecialToken) -> str:
+def _engine_media(text: str, never_send: tuple[str, ...]) -> bool:
+    return any(bad in text for bad in never_send)
+
+
+def hold_back_reason(tok: SpecialToken, never_send: tuple[str, ...] = ()) -> str:
     if not tok.text or tok.text.isspace():
         return "empty or whitespace spelling"
+    if not is_media_placeholder(tok.text) and _engine_media(tok.text, never_send):
+        return "contains a media spelling of the engine (never sent)"
     return "name marks it as media (multimodal placeholder)"
 
 
 def select_literals(
     special: list[SpecialToken],
+    never_send: tuple[str, ...] = (),
 ) -> tuple[list[Literal], list[SpecialToken]]:
     """Split special tokens into literals to send and ones held back.
 
     Every control and user-defined token is sent except those whose name marks
-    them as media and those with an empty spelling, plus the negative control.
+    them as media, those with an empty spelling and those containing one of
+    the engine's own media spellings (`never_send`), plus the negative control.
     Returns (literals, held_back).
     """
     literals: list[Literal] = []
     held_back: list[SpecialToken] = []
     for tok in special:
-        if not tok.text or tok.text.isspace() or is_media_placeholder(tok.text):
+        if (
+            not tok.text
+            or tok.text.isspace()
+            or is_media_placeholder(tok.text)
+            or _engine_media(tok.text, never_send)
+        ):
             held_back.append(tok)
             continue
         literals.append(Literal(tok.text, tok.id, tok.type))

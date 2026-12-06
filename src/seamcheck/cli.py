@@ -1,4 +1,4 @@
-"""Command line: list a model's special tokens, probe a server, or run the lab."""
+"""Command line: list a model's special tokens, probe a server, run a lab, or summarise records."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import __version__, lab
-from .channels import CHANNEL_IDS, select
+from . import __version__, lab, ollama_lab
+from .channels import CHANNEL_IDS, CHANNELS, Channel, select
 from .client import Client, is_loopback_host
 from .gguf import SpecialToken, Vocab, read_vocab
 from .markers import (
@@ -23,8 +23,9 @@ from .markers import (
     is_media_placeholder,
     select_literals,
 )
-from .probe import Prober, check_same_model, find_load_time_specials, tokenizer_table
-from .report import overall, table
+from .ollama_channels import OLLAMA_CHANNEL_IDS, OLLAMA_CHANNELS, OLLAMA_NEVER_SEND
+from .probe import OLLAMA, Prober, check_same_model, find_load_time_specials, tokenizer_table
+from .report import compare, overall, record_label, table
 
 SCHEMA = 1
 
@@ -49,17 +50,31 @@ def source_sha256() -> str:
     return digest.hexdigest()
 
 
+# The sources as this process loaded them, which is the code a record comes
+# from; run_probe marks a run aborted if the files change before it ends.
+LOADED_SOURCE_SHA256 = source_sha256()
+
+
+def _plain(value: Any) -> bool:
+    """A number, string, bool or null, or a list holding only those."""
+    if isinstance(value, list):
+        return all(not isinstance(v, (dict, list)) for v in value)
+    return not isinstance(value, dict)
+
+
 def _dump(value: Any, indent: int = 0) -> str:
-    """JSON with one key per line and lists of numbers or strings kept on one line."""
+    """JSON with one key per line, except that a list of plain values, and an
+    object holding only plain values and such lists (a probe), stay on one line.
+    """
     pad = "  " * indent
     inner = "  " * (indent + 1)
     if isinstance(value, dict):
-        if not value:
-            return "{}"
+        if all(_plain(v) for v in value.values()):
+            return json.dumps(value, ensure_ascii=False)
         items = [f"{inner}{json.dumps(k)}: {_dump(v, indent + 1)}" for k, v in value.items()]
         return "{\n" + ",\n".join(items) + "\n" + pad + "}"
     if isinstance(value, list):
-        if all(not isinstance(v, (dict, list)) for v in value):
+        if _plain(value):
             return json.dumps(value, ensure_ascii=False)
         items = [f"{inner}{_dump(v, indent + 1)}" for v in value]
         return "[\n" + ",\n".join(items) + "\n" + pad + "]"
@@ -116,26 +131,43 @@ def run_probe(
     channel_ids: list[str] | None,
     *,
     require_model_template: bool = False,
+    channel_table: tuple[Channel, ...] = CHANNELS,
+    runner_key: str | None = None,
+    never_send: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    channels = select(channel_ids)
+    """Probe the channels of `channel_table` named in `channel_ids`; build the run record.
+
+    The build facts come from /props of the llama-server that holds the
+    slot. With `runner_key` they go under that key of the engine block (for
+    Ollama, whose runner is a child of the engine); otherwise at its top.
+    `never_send` adds the engine's own media spellings to what no request
+    may carry.
+    """
+    channels = select(channel_ids, channel_table)
     started = _now()
-    server_info, media_marker = _server_info(prober.client)
+    server_info, media_marker = _server_info(prober.runner_client())
     if server_info.get("total_slots") != 1:
         raise RuntimeError(
             f"the server has {server_info.get('total_slots')} slots; start it with -np 1, so "
             "that the slot seamcheck saves is the one that served its request"
         )
-    engine = {**engine, **server_info}
+    if runner_key is None:
+        engine = {**engine, **server_info}
+        served = engine
+    else:
+        served = {**engine.get(runner_key, {}), **server_info}
+        engine = {**engine, runner_key: served}
     # A server can run a template other than the model's (--chat-template, or
     # the same option set through the environment). The record says which.
-    engine["chat_template_is_models"] = engine.get("chat_template_sha256") == model_info.get(
+    engine["chat_template_is_models"] = served.get("chat_template_sha256") == model_info.get(
         "chat_template_sha256"
     )
     if require_model_template and not engine["chat_template_is_models"]:
         raise RuntimeError("the server is not using the model's own chat template")
 
     typed = vocab.special_tokens()
-    forbidden = forbidden_strings(select_literals(typed)[1])
+    forbidden = forbidden_strings(select_literals(typed, never_send)[1])
+    forbidden += tuple(s for s in never_send if s not in forbidden)
     if media_marker and media_marker not in forbidden:
         forbidden += (media_marker,)
     prober.forbidden = forbidden
@@ -150,7 +182,7 @@ def run_probe(
         SpecialToken(i, vocab.tokens[i], CONTROL_AT_LOAD)
         for i in find_load_time_specials(prober, candidates)
     ]
-    literals, held_back = select_literals(typed + at_load)
+    literals, held_back = select_literals(typed + at_load, never_send)
     prober.special_ids = frozenset(t.id for t in typed + at_load)
 
     tokens = tokenizer_table(prober, literals)
@@ -165,6 +197,11 @@ def run_probe(
         # Keep what was measured and say why the run stopped.
         aborted = f"{type(err).__name__} in channel {len(results) + 1} of {len(channels)}"
         print(f"[-] run stopped: {aborted}: {err}", file=sys.stderr)
+    if source_sha256() != LOADED_SOURCE_SHA256:
+        # The record could not name the code that made it.
+        changed = "seamcheck's source files changed during the run"
+        print(f"[-] {changed}: the record is marked aborted", file=sys.stderr)
+        aborted = "; ".join(filter(None, (aborted, changed)))
     run: dict[str, Any] = {
         "started": started,
         "finished": _now(),
@@ -176,14 +213,18 @@ def run_probe(
     if aborted:
         run["aborted"] = aborted
     return {
-        "tool": {"name": "seamcheck", "version": __version__, "source_sha256": source_sha256()},
+        "tool": {
+            "name": "seamcheck",
+            "version": __version__,
+            "source_sha256": LOADED_SOURCE_SHA256,
+        },
         "schema": SCHEMA,
         "run": run,
         "engine": engine,
         "model": model_info,
         "literals": [{"text": x.text, "id": x.id, "type": x.type} for x in literals],
         "held_back": [
-            {"text": t.text, "id": t.id, "type": t.type, "reason": hold_back_reason(t)}
+            {"text": t.text, "id": t.id, "type": t.type, "reason": hold_back_reason(t, never_send)}
             for t in held_back
         ],
         "tokenizer": tokens,
@@ -235,7 +276,8 @@ def cmd_probe(args: argparse.Namespace) -> int:
     engine = {"name": "llama.cpp llama-server", "started_by": "user"}
     result = run_probe(prober, vocab, _model_info(vocab, Path(args.gguf)), engine, args.channels)
     _write(result, Path(args.out) if args.out else None)
-    print(table(result))
+    # Without --out the record itself goes to stdout, so the table goes beside it.
+    print(table(result), file=sys.stdout if args.out else sys.stderr)
     return 0
 
 
@@ -268,24 +310,126 @@ def cmd_lab(args: argparse.Namespace) -> int:
     finally:
         lab.stop(server)
     _write(result, Path(args.out) if args.out else None)
-    print(table(result))
+    # Without --out the record itself goes to stdout, so the table goes beside it.
+    print(table(result), file=sys.stdout if args.out else sys.stderr)
     return 0
+
+
+# Recorded for a go-template run, where the GGUF's template renders nothing.
+GO_TEMPLATE_NOTE = (
+    "go-template mode: Ollama renders every chat-style prompt with the model's Go template "
+    "(raw and caller-template /api/generate requests excepted) and posts it to the runner, "
+    "which runs without Jinja (a chatml placeholder); the GGUF's own chat template is not "
+    "used, by design"
+)
+
+
+def cmd_ollama_lab(args: argparse.Namespace) -> int:
+    if (args.mode == ollama_lab.GO_TEMPLATE) != (args.template is not None):
+        print("[-] --template goes with --mode go-template, and only there", file=sys.stderr)
+        return 2
+    # Absolute paths: the server runs with a folder of the work directory as its cwd.
+    exe, model, work = (Path(p).resolve() for p in (args.ollama, args.model, args.work_dir))
+    template = Path(args.template).resolve() if args.template else None
+    vocab = read_vocab(model)
+    # Ollama renders the template file into every prompt it sends the runner, so
+    # the file may not hold the model's media spellings either.
+    held = forbidden_strings(select_literals(vocab.special_tokens(), OLLAMA_NEVER_SEND)[1])
+    server = ollama_lab.start(
+        exe,
+        model,
+        work,
+        args.mode,
+        template_file=template,
+        port=args.port,
+        ctx=args.ctx,
+        forbidden=held,
+    )
+    try:
+        starts = server.watch.starts  # runner starts before the first probe
+        prober = Prober(
+            Client(server.base_url),
+            server.slot_dir,
+            generation_limit=1,
+            engine=OLLAMA,
+            model=server.model_name,
+            runner=server.watch.client,
+        )
+        result = run_probe(
+            prober,
+            vocab,
+            _model_info(vocab, model),
+            ollama_lab.engine_record(server),
+            args.channels,
+            require_model_template=args.mode == ollama_lab.NATIVE,
+            channel_table=OLLAMA_CHANNELS,
+            runner_key="runner",
+            never_send=OLLAMA_NEVER_SEND,
+        )
+        engine = result["engine"]
+        ollama_lab.update_runner_record(engine, server)
+        if server.watch.starts != starts:
+            # A runner that crashed or ran out of memory makes Ollama answer HTTP
+            # 500, which reads as the endpoint refusing the probe, and start a new
+            # runner on the next request, after which the run goes on unharmed.
+            restarted = (
+                f"Ollama started {server.watch.starts - starts} new runner(s) during the run"
+            )
+            print(f"[-] {restarted}: the record is marked aborted", file=sys.stderr)
+            run = result["run"]
+            run["aborted"] = "; ".join(filter(None, (run.get("aborted"), restarted)))
+        if args.mode == ollama_lab.GO_TEMPLATE:
+            engine["chat_template_is_models"] = False
+            engine["chat_template_note"] = GO_TEMPLATE_NOTE
+        # Ollama's error messages can name files in the work directory.
+        result = ollama_lab.scrub(result, ollama_lab.path_roots(server))
+    finally:
+        ollama_lab.stop(server)
+    _write(result, Path(args.out) if args.out else None)
+    # Without --out the record itself goes to stdout, so the table goes beside it.
+    print(table(result), file=sys.stdout if args.out else sys.stderr)
+    return 0
+
+
+def summary_labels(results: list[dict[str, Any]], paths: list[str]) -> list[str]:
+    """Column names for compare(): each record's own label, unless two are the same.
+
+    Then every column is named by its file, without the extension where that
+    keeps the names apart.
+    """
+    labels = [record_label(r) for r in results]
+    if len(set(labels)) == len(labels):
+        return labels
+    stems = [Path(p).stem for p in paths]
+    return stems if len(set(stems)) == len(stems) else list(paths)
 
 
 def cmd_summary(args: argparse.Namespace) -> int:
-    result = json.loads(Path(args.results).read_text(encoding="utf-8"))
-    print(table(result, markdown=args.markdown))
+    results = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.results]
+    if len(results) == 1:
+        print(table(results[0], markdown=args.markdown))
+    else:
+        labels = summary_labels(results, args.results)
+        print(compare(results, labels=labels, markdown=args.markdown))
     return 0
 
 
-def _channels_arg(value: str) -> list[str]:
+def _channel_ids(value: str, known: tuple[str, ...]) -> list[str]:
     ids = [v.strip() for v in value.split(",") if v.strip()]
     if not ids:
         raise argparse.ArgumentTypeError("no channel ids given")
-    unknown = sorted(set(ids) - set(CHANNEL_IDS))
+    unknown = sorted(set(ids) - set(known))
     if unknown:
         raise argparse.ArgumentTypeError(f"unknown channel(s): {', '.join(unknown)}")
     return ids
+
+
+def _channels_arg(value: str) -> list[str]:
+    return _channel_ids(value, CHANNEL_IDS)
+
+
+def _ollama_channels_arg(value: str) -> list[str]:
+    return _channel_ids(value, OLLAMA_CHANNEL_IDS)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -342,8 +486,42 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--threads", type=int)
     p.set_defaults(func=cmd_lab)
 
-    p = sub.add_parser("summary", help="print the table for a saved JSON record")
-    p.add_argument("results")
+    p = sub.add_parser(
+        "ollama-lab",
+        help="start Ollama on 127.0.0.1 with a CPU-only runner, probe it, stop it (Windows only)",
+    )
+    p.add_argument(
+        "--ollama",
+        required=True,
+        help="path to ollama.exe of Ollama's Windows release, with lib/ollama beside it",
+    )
+    p.add_argument("--model", required=True, help="path to the .gguf model")
+    p.add_argument(
+        "--work-dir",
+        required=True,
+        help="scratch directory: Ollama's home, models, slots and logs",
+    )
+    p.add_argument(
+        "--mode",
+        choices=ollama_lab.MODES,
+        default=ollama_lab.NATIVE,
+        help="native: llama.cpp renders the GGUF's template; go-template: Ollama renders "
+        "--template (default: native)",
+    )
+    p.add_argument("--template", help="the Go template file, for --mode go-template")
+    p.add_argument("--port", type=int, default=ollama_lab.DEFAULT_PORT)
+    p.add_argument("--ctx", type=int, default=4096)
+    p.add_argument(
+        "--channels", type=_ollama_channels_arg, help="comma-separated Ollama channel ids"
+    )
+    p.add_argument("--out", help="write the JSON record here (default: stdout)")
+    p.set_defaults(func=cmd_ollama_lab)
+
+    p = sub.add_parser(
+        "summary",
+        help="print the table for a saved JSON record, or compare several side by side",
+    )
+    p.add_argument("results", nargs="+", help="one or more JSON records")
     p.add_argument("--markdown", action="store_true")
     p.set_defaults(func=cmd_summary)
     return parser

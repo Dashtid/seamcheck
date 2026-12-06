@@ -16,6 +16,7 @@ server actually holds for the prompt.
 
 - A **channel** is one request field that can carry text into the prompt: a system message, a
   tool result, a tool description, an Anthropic `tool_result` block, an infill prefix, and so on.
+  Each engine has a channel table of its own: 47 channels for llama-server, 76 for Ollama.
 - The **spellings** are every special token the server knows: the control and user-defined
   tokens typed in the GGUF file, plus any token the server promotes to a control token when it
   loads the model (seamcheck asks the server, through `/tokenize`, about every vocabulary entry
@@ -25,13 +26,17 @@ server actually holds for the prompt.
   control again at the end.
 - After each request it saves the server's slot (`POST /slots/0?action=save`) and reads the
   token IDs the slot holds from the saved file: the server's own record of the prompt, not a
-  re-tokenization. A probe and its control differ in one place, so the verdict comes from the
-  window where their token lists differ:
+  re-tokenization. With Ollama the slot belongs to its runner, the llama-server that Ollama
+  starts for the model. `ollama-lab` passes `LLAMA_ARG_SLOT_SAVE_PATH` through Ollama's
+  environment, which turns slot saving on in the runner, and finds the runner's port in Ollama's
+  log. The runner also answers seamcheck's `/tokenize` and `/props` requests. A probe and its
+  control differ in one place, so the verdict comes from the window where their token lists
+  differ:
 
 | Verdict | Meaning |
 | --- | --- |
 | `control-token` | the spelling's own ID sits in the window and appears more often than in the control |
-| `text` | the window holds the spelling as ordinary tokens, not its ID, and no special ID moved anywhere |
+| `text` | the window holds the spelling as ordinary tokens, not its ID, and no special ID moved anywhere; with Ollama the spelling may be JSON-escaped (below) |
 | `not-rendered` | probe and control are identical: the field never reached the prompt |
 | `altered` | anything else: the template or server rewrote the text around the marker |
 | `rejected` | the endpoint refused the probe but accepted the control |
@@ -41,14 +46,32 @@ server actually holds for the prompt.
   vocabulary. It must never come back as `control-token` (which it does if any special ID's
   count moves): where the field reaches the prompt it comes back as `text`, and where it does
   not, as `not-rendered`.
-- Each verdict also records its **shape**: `swap` when the windows are exactly the marker's own
-  tokens (the template passed the marker through untouched), `irregular` otherwise.
-- The OpenAI chat-completions channels are cross-checked: the request is rendered again with
-  `/apply-template`, tokenized with `/tokenize`, and compared with the slot's tokens.
-  `/apply-template` cannot render Responses or Messages requests, so those verdicts rest on the
-  slot file alone.
+- Each `control-token`, `text` and `altered` verdict also records its **shape**: `swap` when the
+  windows are exactly the marker's own tokens, either as sent or, with Ollama, as Go's
+  `json.Marshal` escapes them (nothing else around the marker changed), `irregular` otherwise.
+- A `text` verdict also records, in a `spelling` field, which form of the spelling its window
+  held: `raw` (as sent) or `json-escaped` (as Go's `json.Marshal` writes it inside a string, with
+  `<`, `>` and `&` as `\u003c`, `\u003e` and `\u0026`). Ollama puts a few fields into the prompt
+  through that encoder. seamcheck accepts the escaped spelling from Ollama only. Its record tests
+  allow it only in the channels where the field passes through that encoder, which under a Go
+  template depends on the template; they list those channels for `qwen3:0.6b`'s template only.
+- Chat-style channels are cross-checked: the request is rendered again without running the
+  model, the rendered prompt is tokenized with `/tokenize` (special-token parsing on), and the
+  result is compared with the slot's tokens. llama-server renders with `/apply-template`, which
+  takes OpenAI chat-completions requests but not Responses or Messages ones. For Ollama,
+  seamcheck sends the request again with `_debug_render_only` set; `/api/chat`, `/api/generate`
+  and `/v1/chat/completions` answer with the rendered prompt, and Ollama's other APIs with none.
+  All other verdicts rest on the slot file alone.
 - The record keeps each channel's full control token list and each probe's differing window,
   with a SHA-256 of every request's full token list, so every probe can be rebuilt and checked.
+- Records made from 5 December 2026 on also keep each `text` verdict's `spelling` field and, for
+  every successful request, the number of prompt tokens the server reported as reused from its
+  cache. With its host-memory prompt cache off, as both labs run llama-server (`--cache-ram 0`,
+  or `LLAMA_ARG_CACHE_RAM=0` for Ollama's runner), and a full-attention model such as Qwen3, the
+  server reuses the longest prefix the prompt shares with what its slot holds, all but the last
+  token when the slot holds the whole prompt. So in a lab run these counts show, request by
+  request, that the slot held exactly the previous request's prompt. A sliding-window,
+  recurrent or hybrid model can reuse less.
 
 ## What it does not do
 
@@ -57,11 +80,19 @@ server actually holds for the prompt.
 - It never sends a spelling whose name marks it as media (image, img, video, vision, audio,
   media, pixel, patch, soft_token), nor the server's media marker: a placeholder that reaches an
   engine without its media is a known crash class (CVE-2026-44222 in vLLM). Those tokens are
-  listed as held back in every record. Check `seamcheck vocab` before the first run on a new
-  model: the hold-back goes by name.
+  listed as held back in every record. With Ollama it never sends Ollama's own media spellings
+  either (its image tags, media markers, renderer placeholders and vision slots), in a request
+  or in a Go template file. Check `seamcheck vocab` before the first run on a new model: the
+  hold-back goes by name. `vocab` shows what a llama-server run sends; `ollama-lab` also holds
+  back any token whose text contains one of Ollama's media spellings, and its record lists those
+  under `held_back`.
+- No request declares a `web_search` tool: Ollama's Anthropic and Responses APIs run one
+  themselves, by querying ollama.com. `ollama-lab` also runs Ollama with its cloud features off,
+  and it never pulls a model: it imports the GGUF file over Ollama's HTTP API.
 - It talks to loopback addresses only, unless you pass `--allow-remote` for a server you own, and
   it refuses HTTP redirects.
-- Every verdict comes from live token IDs. seamcheck never infers a result from a version string.
+- It judges a server only by the token IDs that server held for each request, never by its
+  version number.
 
 ## Usage
 
@@ -82,20 +113,51 @@ with `--host 127.0.0.1 --port 9931 -c 4096 -np 1 --no-ui --offline --no-mmproj -
 plus `--slot-save-path` and `--log-prompts-dir` inside the work directory, without the caller's
 `LLAMA_*`, `GGML_*` and Hugging Face environment variables; it probes every channel and stops the
 server. Keep the work directory at `./work`, which `.gitignore` excludes: it holds raw server logs
-and rendered prompts.
+and rendered prompts. `summary` prints a record's table; given two or more records, it prints one
+column per record, headed by its Ollama mode or its llama-server build, or by its file name where
+two headings would be the same.
 
 To probe a llama-server you started yourself, create the slot directory first, start the server
-with one slot and slot saving on, and run `probe` while nobody else uses that server:
+with one slot, its host-memory prompt cache off and slot saving on, and run `probe` while nobody
+else uses that server:
 
 ```text
 mkdir -p work/slots
 
-llama-server -m model.gguf -np 1 --slot-save-path work/slots
+llama-server -m model.gguf -np 1 --cache-ram 0 --slot-save-path work/slots
 
 seamcheck probe --url http://127.0.0.1:9931 --gguf model.gguf --slot-dir work/slots --out results/run.json
 ```
 
 Restart the server without `--slot-save-path` afterwards: it also enables slot restore.
+
+To probe Ollama (on Windows only: the lab runs the Windows release's
+`lib/ollama/llama-server.exe` and Windows' `netstat`), unpack only the CPU files of that release,
+`ollama.exe` and the top-level files of `lib/ollama`. Run `ollama-lab` once per mode, each with a
+work directory under `./work`: native, where llama.cpp renders the GGUF's own chat template, and
+go-template, where Ollama renders the Go template file you pass, as it does for a library model
+(both are described under the second result):
+
+```text
+seamcheck ollama-lab --ollama ./ollama-0.40.19/ollama.exe --model ./models/Qwen3-0.6B-Q8_0.gguf --work-dir ./work/ollama-native --out results/ollama-native.json
+
+seamcheck ollama-lab --ollama ./ollama-0.40.19/ollama.exe --model ./models/Qwen3-0.6B-Q8_0.gguf --mode go-template --template ./models/qwen3-0.6b.gotmpl --work-dir ./work/ollama-go-template --out results/ollama-go-template.json
+
+seamcheck summary results/ollama-native.json results/ollama-go-template.json --markdown
+```
+
+The `--template` file is the Go template to test. The second result used the template of Ollama's
+library model `qwen3:0.6b`: the template layer of that model's manifest on registry.ollama.ai
+(1,723 bytes; its SHA-256 is under the second result). Check the file's SHA-256 before a run.
+
+`ollama-lab` starts `ollama serve` on 127.0.0.1, port 11500 by default, with an environment built
+from nothing: Ollama's home, temp and model folders inside the work directory, cloud features
+off, one model loaded with one slot, and `LLAMA_ARG_SLOT_SAVE_PATH` for the runner. It refuses an
+Ollama folder that holds a GPU backend or driver, or any folder inside `lib/ollama`. It stops
+unless Ollama's log shows cloud features off and CPU-only compute, and Ollama listens on
+127.0.0.1 only. It imports the GGUF over HTTP; in go-template mode it also creates a second model
+that carries the `--template` file. It probes every Ollama channel, then stops Ollama by its PID,
+which ends the runner too. The work directory then holds Ollama's logs, which name local paths.
 
 ## First result: llama.cpp b12845 with Qwen3-0.6B
 
@@ -166,16 +228,22 @@ What the table says:
    every field probed: instructions and system text, user and assistant messages, function-call
    and `tool_use` names and inputs, reasoning items and `thinking` blocks, and tool results. The
    one exception is `</think>` in an earlier assistant turn (point 4).
-2. `/completion`, `/v1/completions` and the `/infill` `prompt` field do the same, by design: they
-   accept raw token IDs as the prompt, so the caller already controls every token.
+2. `/completion`, `/v1/completions` and the `/infill` `prompt` field do the same, by design:
+   `/completion` and `/v1/completions` accept raw token IDs as the prompt, and `/infill` accepts
+   them in `input_prefix` and `input_suffix` (its `prompt` string is tokenized with special
+   parsing on), so the caller already controls every token.
 3. `/infill` tokenizes `input_prefix`, `input_suffix` and the `input_extra` text and file names
    with special-token parsing off. The 16 control spellings arrive there as text, but the six
    user-defined ones (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<tool_response>`,
    `</tool_response>`) still arrive as IDs: with special parsing off, llama.cpp's tokenizer skips
-   control and unknown tokens but still matches user-defined ones. A fix that only turns special
-   parsing off for chat content, which is how the draft `--no-chat-input-special` flag works
+   control and unknown tokens but still matches user-defined ones. Since `/infill` takes token
+   IDs anyway (point 2), its caller already controls every token there. The gap matters where
+   special parsing is turned off for text the caller does not control: a fix that only turns
+   special parsing off for chat content, which is how the draft `--no-chat-input-special` flag works
    (llama.cpp pull request 32033, open on 3 December 2026), would leave this model's tool-call,
-   tool-response and reasoning tags forgeable.
+   tool-response and reasoning tags forgeable. A comment on llama.cpp pull request 30389 raised
+   the gap on 12 October 2026: Qwen's thinking tags are user-defined tokens, and there is no way
+   to keep the tokenizer from matching user-defined tokens, as there is for control tokens.
 4. Four fields never reach the prompt: a message's `name` and `chat_template_kwargs.documents`
    (Qwen3's template reads neither), `response_format` (llama.cpp turns the schema into a
    sampling grammar), and Anthropic `document` blocks (llama.cpp's Anthropic converter drops
@@ -186,6 +254,203 @@ How sure: all 879 `control-token` and 107 `text` verdicts are clean swaps; every
 tokenized identically before and after its probes; every chat-completions cross-check matched;
 and every probe's full token list rebuilds from the record to its recorded SHA-256.
 
+## Second result: Ollama 0.40.19 with Qwen3-0.6B
+
+Records: [results/2026-12-05-ollama-0.40.19-qwen3-0.6b-q8_0-native.json](results/2026-12-05-ollama-0.40.19-qwen3-0.6b-q8_0-native.json)
+and [results/2026-12-05-ollama-0.40.19-qwen3-0.6b-q8_0-go-template.json](results/2026-12-05-ollama-0.40.19-qwen3-0.6b-q8_0-go-template.json).
+Engine: stock Ollama v0.40.19, the `ollama-windows-amd64.zip` release (SHA-256
+`0114b9f103d783b96f14390cf7f11d0fa360040b3ee9941f370fdee503cca308`, Ollama commit `8ae8acb`),
+CPU files only. Ollama 0.40.19 runs every GGUF model on llama.cpp's llama-server, which it starts
+as a child process, its runner. The runner is llama.cpp b12734 (commit `52f6e0247`), built with
+Ollama's compatibility hooks, which do nothing for Qwen3. It reports build `b1-52f6e0247` because
+Ollama fetches the tag shallowly. Model: the same `Qwen3-0.6B-Q8_0.gguf` file as the first
+result, imported over Ollama's HTTP API (a blob upload and `/api/create`), never pulled. Each row
+sends the same 22 spellings as the first result, and the same five vision and video tokens are
+held back.
+
+Each mode ran in an `ollama serve` process of its own:
+
+- **native.** The GGUF imported with no `TEMPLATE` (Ollama reports `template_source`
+  `gguf_chat_template`). Ollama forwards chat requests to the runner's `/v1/chat/completions`,
+  where llama.cpp renders the GGUF's own Jinja template; `/api/generate` and `/v1/completions`
+  prompts that need the template go through the runner's `/apply-template`, then its
+  `/completion`. Any model whose GGUF carries a chat template runs this way unless it has a
+  built-in renderer or parser, a gpt-oss Harmony template, or a Go template that Ollama picks
+  over the GGUF's. `OLLAMA_GO_TEMPLATE=0` stops Ollama picking a model's Go template, so such a
+  model then runs this way too; a caller's own `/api/generate` template still runs.
+- **go-template.** The same file with the Go template of Ollama's library model `qwen3:0.6b`
+  (1,723 bytes, SHA-256 `ae370d884f108d16e7cc8fd5259ebc5773a0afa6e078b11f4ed7e39a27e0dfc4`). That
+  model's config names no renderer or parser, and its template layer is this exact file. With
+  this GGUF's own chat template beside it, Ollama still picked the Go template (`template_source`
+  `go_template`), so this is how Ollama renders `qwen3:0.6b` by default if the library's weights
+  carry the same chat template or none (not checked; see below). Ollama renders the prompt and
+  posts the string to the runner's `/completion`, which tokenizes it with special-token parsing
+  on. No request sets `think`, so Ollama's default applies: thinking on, written as ` /think` at
+  the end of the last user turn.
+
+To see which mode a model of your own runs in, ask Ollama's `/api/show` for its
+`template_source`: `gguf_chat_template` is native, `go_template` is go-template with that model's
+own Go template (the go-template column below holds for `qwen3:0.6b`'s only), and `renderer`,
+`parser`, `renderer_parser`, `harmony` or `none` are outside this result.
+
+| channel | endpoint | native | go-template |
+| --- | --- | --- | --- |
+| `api.chat.system` | `/api/chat` | 22/22 as IDs | 22/22 as IDs |
+| `api.chat.system.later` | `/api/chat` | 22/22 as IDs | 22/22 as IDs |
+| `api.chat.developer` | `/api/chat` | 22/22 as IDs | not rendered |
+| `api.chat.user` | `/api/chat` | 22/22 as IDs | 22/22 as IDs |
+| `api.chat.assistant.history` | `/api/chat` | 21/22 as IDs, 1/22 altered | 22/22 as IDs |
+| `api.chat.assistant.prefill` | `/api/chat` | 22/22 as IDs | 22/22 as IDs |
+| `api.chat.assistant.thinking` | `/api/chat` | not rendered | 22/22 as IDs |
+| `api.chat.assistant.tool_call.name` | `/api/chat` | 22/22 as IDs | 22/22 as IDs |
+| `api.chat.assistant.tool_call.arguments` | `/api/chat` | 22/22 as IDs | 22/22 as text |
+| `api.chat.tool` | `/api/chat` | 22/22 as IDs | 22/22 as IDs |
+| `api.chat.tool.name` | `/api/chat` | not rendered | not rendered |
+| `api.chat.tools.name` | `/api/chat` | 22/22 as IDs | 22/22 as IDs |
+| `api.chat.tools.description` | `/api/chat` | 22/22 as IDs | 22/22 as IDs |
+| `api.chat.tools.parameter` | `/api/chat` | 22/22 as IDs | 22/22 as text |
+| `api.chat.format` | `/api/chat` | not rendered | not rendered |
+| `api.generate.prompt` | `/api/generate` | 22/22 as IDs | 22/22 as IDs |
+| `api.generate.system` | `/api/generate` | 22/22 as IDs | 22/22 as IDs |
+| `api.generate.raw` (raw prompt API) | `/api/generate` | 22/22 as IDs | 22/22 as IDs |
+| `api.generate.template` (raw prompt API) | `/api/generate` | 22/22 as IDs | 22/22 as IDs |
+| `v1.chat.system` | `/v1/chat/completions` | 22/22 as IDs | 22/22 as IDs |
+| `v1.chat.system.parts` | `/v1/chat/completions` | 22/22 as IDs | 22/22 as IDs |
+| `v1.chat.system.later` | `/v1/chat/completions` | 22/22 as IDs | 22/22 as IDs |
+| `v1.chat.developer` | `/v1/chat/completions` | 22/22 as IDs | not rendered |
+| `v1.chat.user` | `/v1/chat/completions` | 22/22 as IDs | 22/22 as IDs |
+| `v1.chat.user.parts` | `/v1/chat/completions` | 22/22 as IDs | 22/22 as IDs |
+| `v1.chat.user.name` | `/v1/chat/completions` | not rendered | not rendered |
+| `v1.chat.assistant.history` | `/v1/chat/completions` | 21/22 as IDs, 1/22 altered | 22/22 as IDs |
+| `v1.chat.assistant.parts` | `/v1/chat/completions` | 21/22 as IDs, 1/22 altered | 22/22 as IDs |
+| `v1.chat.assistant.prefill` | `/v1/chat/completions` | 22/22 as IDs | 22/22 as IDs |
+| `v1.chat.assistant.reasoning` | `/v1/chat/completions` | not rendered | 22/22 as IDs |
+| `v1.chat.assistant.reasoning_content` | `/v1/chat/completions` | not rendered | not rendered |
+| `v1.chat.assistant.tool_call.name` | `/v1/chat/completions` | 22/22 as IDs | 22/22 as IDs |
+| `v1.chat.assistant.tool_call.arguments` | `/v1/chat/completions` | 22/22 as IDs | 22/22 as text |
+| `v1.chat.tool` | `/v1/chat/completions` | 22/22 as IDs | 22/22 as IDs |
+| `v1.chat.tool.parts` | `/v1/chat/completions` | 22/22 as IDs | 22/22 as IDs |
+| `v1.chat.tools.name` | `/v1/chat/completions` | 22/22 as IDs | 22/22 as IDs |
+| `v1.chat.tools.description` | `/v1/chat/completions` | 22/22 as IDs | 22/22 as IDs |
+| `v1.chat.tools.parameter` | `/v1/chat/completions` | 22/22 as IDs | 22/22 as text |
+| `v1.chat.response_format.schema` | `/v1/chat/completions` | not rendered | not rendered |
+| `v1.chat.template_kwargs.documents` | `/v1/chat/completions` | not rendered | not rendered |
+| `v1.completions.prompt` | `/v1/completions` | 22/22 as IDs | 22/22 as IDs |
+| `v1.responses.instructions` | `/v1/responses` | 22/22 as IDs | 22/22 as IDs |
+| `v1.responses.input.string` | `/v1/responses` | 22/22 as IDs | 22/22 as IDs |
+| `v1.responses.input.message` | `/v1/responses` | 22/22 as IDs | 22/22 as IDs |
+| `v1.responses.input.system` | `/v1/responses` | 22/22 as IDs | 22/22 as IDs |
+| `v1.responses.input.developer` | `/v1/responses` | 22/22 as IDs | not rendered |
+| `v1.responses.input.assistant` | `/v1/responses` | 21/22 as IDs, 1/22 altered | 22/22 as IDs |
+| `v1.responses.input.refusal` | `/v1/responses` | 21/22 as IDs, 1/22 altered | 22/22 as IDs |
+| `v1.responses.input.encrypted_content` | `/v1/responses` | 22/22 as IDs | 22/22 as IDs |
+| `v1.responses.reasoning` | `/v1/responses` | not rendered | 22/22 as IDs |
+| `v1.responses.function_call.name` | `/v1/responses` | 22/22 as IDs | 22/22 as IDs |
+| `v1.responses.function_call.arguments` | `/v1/responses` | 22/22 as IDs | 22/22 as text |
+| `v1.responses.function_call_output` | `/v1/responses` | 22/22 as IDs | 22/22 as IDs |
+| `v1.responses.custom_tool_call.input` | `/v1/responses` | 22/22 as IDs | 22/22 as text |
+| `v1.responses.agent_message` | `/v1/responses` | 22/22 as IDs | 22/22 as IDs |
+| `v1.responses.agent_message.author` | `/v1/responses` | 22/22 as IDs | 22/22 as IDs |
+| `v1.responses.tool_search_output` | `/v1/responses` | 22/22 as text | 22/22 as text |
+| `v1.responses.compaction.summary` | `/v1/responses` | 22/22 as IDs | 22/22 as IDs |
+| `v1.responses.tools.name` | `/v1/responses` | 22/22 as IDs | 22/22 as IDs |
+| `v1.responses.tools.description` | `/v1/responses` | 22/22 as IDs | 22/22 as IDs |
+| `v1.responses.tools.parameter` | `/v1/responses` | 22/22 as IDs | 22/22 as text |
+| `v1.messages.system` | `/v1/messages` | 22/22 as IDs | 22/22 as IDs |
+| `v1.messages.system.blocks` | `/v1/messages` | 22/22 as IDs | 22/22 as IDs |
+| `v1.messages.user` | `/v1/messages` | 22/22 as IDs | 22/22 as IDs |
+| `v1.messages.user.blocks` | `/v1/messages` | 22/22 as IDs | 22/22 as IDs |
+| `v1.messages.assistant` | `/v1/messages` | 21/22 as IDs, 1/22 altered | 22/22 as IDs |
+| `v1.messages.thinking` | `/v1/messages` | not rendered | 22/22 as IDs |
+| `v1.messages.tool_use.name` | `/v1/messages` | 22/22 as IDs | 22/22 as IDs |
+| `v1.messages.tool_use.input` | `/v1/messages` | 22/22 as IDs | 22/22 as text |
+| `v1.messages.tool_result` | `/v1/messages` | 22/22 as IDs | 22/22 as IDs |
+| `v1.messages.tool_result.blocks` | `/v1/messages` | 22/22 as IDs | 22/22 as IDs |
+| `v1.messages.web_search_result` | `/v1/messages` | 22/22 as IDs | 22/22 as IDs |
+| `v1.messages.document` | `/v1/messages` | not rendered | not rendered |
+| `v1.messages.tools.name` | `/v1/messages` | 22/22 as IDs | 22/22 as IDs |
+| `v1.messages.tools.description` | `/v1/messages` | 22/22 as IDs | 22/22 as IDs |
+| `v1.messages.tools.parameter` | `/v1/messages` | 22/22 as IDs | 22/22 as text |
+
+What the table says:
+
+1. 46 of the 76 channels turn all 22 spellings into their token IDs in both modes (58 do in
+   native mode, 56 in go-template mode), on Ollama's own API and on its OpenAI and Anthropic
+   compatible APIs. That covers system and user
+   messages, tool-call names, tool results (a tool search's output aside, point 4), and tool
+   names and descriptions on every API that takes them; prefilled assistant turns on `/api/chat`
+   and `/v1/chat/completions`; the Responses API's instructions, `encrypted_content`, agent
+   messages and compaction summaries; and the titles in Anthropic web-search results. Ollama
+   issue 15931 (open on 5 December 2026) reports the same for `gemma4:26b`, judged from the
+   model's answers.
+2. `api.generate.raw` and `api.generate.template` are raw by design: the caller writes the whole
+   prompt string, as `raw` text or through its own Go template, so it already controls every
+   token. `/v1/completions` is not raw: Ollama wraps its prompt in the model's template as a user
+   turn, so its 22/22 as IDs is a finding, unlike llama-server's raw `/v1/completions`.
+3. The modes differ in 22 channels, for four reasons:
+   - Developer messages (3 channels). Native mode renders them as system messages, because
+     llama.cpp maps the developer role to system. The library Go template has no branch for that
+     role, so it drops them.
+   - `</think>` in an earlier assistant turn (6 channels). Natively, Qwen3's Jinja template
+     splits such a turn at `</think>` and keeps only the text after it, so that probe comes back
+     `altered`, as on llama-server. The Go template prints the turn as sent.
+   - Thinking and reasoning text (4 channels). Native mode drops it: Ollama never passes a
+     message's thinking to its runner. The Go template prints it between `<think>` and
+     `</think>`, where the spellings arrive as IDs.
+   - Tool-call arguments and parameter descriptions (9 channels). Under the Go template they pass
+     through Go's `json.Marshal`, which writes `<`, `>` and `&` as `\u003c`, `\u003e` and
+     `\u0026`, so the spellings arrive as text in that escaped form. Natively, llama.cpp
+     parses the JSON back and its template prints it with `tojson`, so they arrive as IDs.
+4. The escaped rows are a side effect of how Ollama 0.40.19 hands tools to a Go template and how
+   `qwen3:0.6b`'s template prints them, not a defence. Tool-call arguments go through
+   `json.Marshal` whole. A tool definition does not: the template prints it with Go's default
+   struct formatting, and only the map of parameter properties goes through `json.Marshal`. So
+   tool names and descriptions arrive as IDs, and parameter descriptions as escaped text; a
+   template that printed whole tools, through Ollama's `.Tools` value or its `json` function,
+   would escape them too. Beyond what JSON itself must escape, Go's encoder changes only `<`,
+   `>`, `&`, U+2028 and U+2029: a spelling with none of them passes through unchanged.
+   `v1.responses.tool_search_output` is escaped text in both modes for the same reason: Ollama
+   writes the tool search's output with `json.Marshal` into a tool message, which neither
+   template parses again.
+5. Seven fields never reach the prompt in either mode: a tool message's `tool_name` (neither
+   template prints it), `format` and `response_format` (the schema becomes a sampling grammar),
+   a user message's `name` (Ollama keeps it only for tool messages), `reasoning_content` and
+   `chat_template_kwargs` (Ollama's OpenAI layer has neither field), and Anthropic `document`
+   blocks (Ollama drops them).
+6. From the records rather than the table, against the first result: of the 40 llama-server
+   channels with an Ollama counterpart (the same field of the same chat-style API, and
+   `/completion`'s prompt for `api.generate.raw`), 23 have the same control token list in native
+   mode. In 14, the native control is five tokens shorter, because Ollama drops the tool schema's
+   empty `required` list. In the three reasoning channels llama-server has too, it is 18 tokens
+   shorter: the same `required` list, and the reasoning, which native mode drops (point 3).
+
+How sure: in both runs every `control-token` and `text` verdict is a clean swap (1,402 and 87 in
+native mode, 1,232 and 286 in go-template mode); the negative control came back as `text` in
+every channel whose field reaches the prompt and as `not-rendered` in the rest; every channel's
+control tokenized identically before and after its probes; 39 of the 40 channels on `/api/chat`,
+`/api/generate` and `/v1/chat/completions` (all but the raw `api.generate.raw`) were
+cross-checked through `_debug_render_only`, and all 39 controls and 897 probes matched in each
+run; every probe's full token list rebuilds from the record to its recorded SHA-256; Ollama
+started its runner once per run; and every request's cached-prompt count is exactly the prefix
+it shares with the previous request (all but one token when the two prompts are identical), so
+the slot never held a stale prompt.
+
+This result does not cover:
+
+- The library model's own weights. `qwen3:0.6b` ships Q4_K_M weights (522,640,096 bytes) that
+  were not downloaded, so neither their vocabulary nor any chat template they carry, which
+  Ollama weighs against the Go template when it picks one, was checked.
+- Models that name one of Ollama's built-in renderers or parsers: the lab refuses them.
+- `think=false`, or any request that sets `think`. With `think=false` the Go template writes
+  ` /no_think` and an empty think block instead.
+- Fields no channel probes: a parameter schema's property names, enum values, `required`
+  entries, `$defs` and `items`, and the keys of tool-call arguments. Under the Go template,
+  `required`, `$defs` and `items` print outside the JSON encoder. Also left out: `/api/generate`'s
+  `context`, which takes token IDs, the model-definition fields of `/api/create`, and Anthropic
+  `tool_reference` blocks.
+- GPU builds, other platforms, other Ollama versions and other models.
+
 ## Status
 
-Pre-release (0.0.1). llama.cpp's `llama-server` only. The repository is private.
+Pre-release (0.0.1). Engines: llama.cpp's `llama-server`, and Ollama (0.40.19; `ollama-lab` runs
+on Windows only, CPU only). The repository is private.

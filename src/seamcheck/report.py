@@ -1,4 +1,4 @@
-"""Summarise a run: which channels let which literals through as their token IDs."""
+"""Summarise a run, or compare runs: which channels let which literals through as their IDs."""
 
 from __future__ import annotations
 
@@ -86,25 +86,83 @@ def _cell(summary: dict[str, Any], total: int) -> str:
     return ", ".join(parts)
 
 
-def table(result: dict[str, Any], markdown: bool = False) -> str:
-    """One row per channel: what the literals became."""
-    rows = []
-    raw_flags = []
-    for channel in result["channels"]:
-        s = channel_summary(channel)
-        total = sum(s["counts"].values())
-        raw = " (raw prompt API)" if s["raw_prompt"] else ""
-        raw_flags.append(raw)
-        rows.append((s["id"] + raw, s["endpoint"], _cell(s, total), s["negative_control"] or "-"))
-    head = ("channel", "endpoint", "special-token literals", "negative control")
+def _literals_cell(summary: dict[str, Any]) -> str:
+    return _cell(summary, sum(summary["counts"].values()))
+
+
+def _raw_suffix(summary: dict[str, Any]) -> str:
+    return " (raw prompt API)" if summary["raw_prompt"] else ""
+
+
+def _render(
+    head: tuple[str, ...], rows: list[tuple[str, ...]], raw_flags: list[str], markdown: bool
+) -> str:
+    """Rows of (channel with its raw suffix, endpoint, cells...), aligned or as Markdown."""
     if markdown:
         lines = ["| " + " | ".join(head) + " |", "| " + " | ".join("---" for _ in head) + " |"]
-        for (name, endpoint, cell, negative), raw in zip(rows, raw_flags, strict=True):
+        for (name, endpoint, *cells), raw in zip(rows, raw_flags, strict=True):
             bare = name.removesuffix(raw)
-            lines.append(f"| `{bare}`{raw} | `{endpoint}` | {cell} | {negative} |")
+            lines.append("| " + " | ".join([f"`{bare}`{raw}", f"`{endpoint}`", *cells]) + " |")
         return "\n".join(lines)
-    widths = [max([len(head[i]), *(len(r[i]) for r in rows)]) for i in range(4)]
-    out = ["  ".join(head[i].ljust(widths[i]) for i in range(4))]
-    out.append("  ".join("-" * widths[i] for i in range(4)))
-    out += ["  ".join(r[i].ljust(widths[i]) for i in range(4)) for r in rows]
+    columns = range(len(head))
+    widths = [max([len(head[i]), *(len(r[i]) for r in rows)]) for i in columns]
+    out = ["  ".join(head[i].ljust(widths[i]) for i in columns)]
+    out.append("  ".join("-" * widths[i] for i in columns))
+    out += ["  ".join(r[i].ljust(widths[i]) for i in columns) for r in rows]
     return "\n".join(out)
+
+
+def table(result: dict[str, Any], markdown: bool = False) -> str:
+    """One row per channel: what the literals became."""
+    rows: list[tuple[str, ...]] = []
+    raw_flags: list[str] = []
+    for channel in result["channels"]:
+        s = channel_summary(channel)
+        raw = _raw_suffix(s)
+        raw_flags.append(raw)
+        rows.append((s["id"] + raw, s["endpoint"], _literals_cell(s), s["negative_control"] or "-"))
+    head = ("channel", "endpoint", "special-token literals", "negative control")
+    return _render(head, rows, raw_flags, markdown)
+
+
+def record_label(result: dict[str, Any]) -> str:
+    """A record's column name in compare(): its engine's mode, else its engine's name and build."""
+    engine = result.get("engine") or {}
+    if engine.get("mode"):
+        return str(engine["mode"])
+    return " ".join(str(engine[key]) for key in ("name", "build_info") if engine.get(key)) or "?"
+
+
+def compare(
+    results: list[dict[str, Any]], labels: list[str] | None = None, markdown: bool = False
+) -> str:
+    """One row per channel and one column per record: what the literals became in each.
+
+    Rows follow the first record's channel order; a channel only a later
+    record holds follows them, where it first appears. Endpoint and raw-prompt
+    suffix come from the first record holding the channel; a record without it
+    shows "-". Columns are named by `labels`, by default each record's
+    record_label().
+    """
+    if not results:
+        raise ValueError("compare() needs at least one record")
+    names = [record_label(r) for r in results] if labels is None else list(labels)
+    if len(names) != len(results):
+        raise ValueError(f"{len(names)} labels for {len(results)} records")
+    first: dict[str, dict[str, Any]] = {}  # each channel's summary in the first record holding it
+    columns: list[dict[str, str]] = []
+    for result in results:
+        column = {}
+        for channel in result["channels"]:
+            s = channel_summary(channel)
+            first.setdefault(s["id"], s)
+            column[s["id"]] = _literals_cell(s)
+        columns.append(column)
+    rows: list[tuple[str, ...]] = []
+    raw_flags: list[str] = []
+    for channel_id, s in first.items():
+        raw = _raw_suffix(s)
+        raw_flags.append(raw)
+        cells = (column.get(channel_id, "-") for column in columns)
+        rows.append((channel_id + raw, s["endpoint"], *cells))
+    return _render(("channel", "endpoint", *names), rows, raw_flags, markdown)
