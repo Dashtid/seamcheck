@@ -115,7 +115,9 @@ server actually holds for the prompt.
 
 ## Usage
 
-Python 3.11 or later, standard library only. Each command is one line, for any shell.
+Python 3.11 or later, standard library only. seamcheck is not on PyPI: install it from a clone,
+as below, or from a release tag with `pip install git+https://github.com/Dashtid/seamcheck@v0.1.0`.
+Each command is one line, for any shell.
 
 ```text
 pip install -e .
@@ -320,7 +322,7 @@ jobs:
           curl --silent --fail --retry 60 --retry-delay 2 --retry-connrefused http://127.0.0.1:9931/health
 
       - id: seamcheck
-        uses: <owner>/seamcheck@<commit SHA>
+        uses: Dashtid/seamcheck@<commit SHA> # v0.1.0
         with:
           gguf: models/model.gguf
           slot-dir: work/slots
@@ -333,7 +335,12 @@ jobs:
 ```
 
 The upload runs when the check has failed the step too, but only when there is a file to upload.
-Pin the action by a full commit SHA, as every action above is pinned.
+Pin the action by a full commit SHA, the commit a release tag points to, as every action above is
+pinned.
+
+This repository's own CI, [.github/workflows/ci.yml](.github/workflows/ci.yml), runs the action
+this way on Linux, macOS and Windows, against the stock llama-server b12845 release and the model
+of the first result below, and checks that every probe's verdict matches that result's record.
 
 ## First result: llama.cpp b12845 with Qwen3-0.6B
 
@@ -728,9 +735,12 @@ tokens and verdicts in every request.
 
 ## Status
 
-Pre-release (0.0.1). Engines: llama.cpp's `llama-server`, and Ollama (0.40.19; `ollama-lab` runs
-on Windows only, CPU only). Models probed: Qwen3-0.6B and Llama 3.2 1B Instruct. The repository is
-private.
+0.1.0. Engines: llama.cpp's `llama-server`, and Ollama (0.40.19; `ollama-lab` runs on Windows
+only, CPU only). Models probed: Qwen3-0.6B and Llama 3.2 1B Instruct.
 
-`check` and the GitHub Action exist. The Action's script has run under Git for Windows' bash
-against a local llama-server, but not yet on a GitHub runner (the repository is private).
+`check` and the GitHub Action exist. The CI runs the tests on Linux, macOS and Windows with Python
+3.11 and 3.14, and runs the Action on all three against a stock llama-server.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

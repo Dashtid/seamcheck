@@ -1,0 +1,32 @@
+# Dependabot keeps the workflow's action pins current. A pin to a full commit
+# SHA never moves by itself, so without an updater it only freezes an action at
+# the day it was pasted. Low-noise on purpose: at most one grouped pull request
+# a month, seven days after a release; security updates come outside both.
+#
+# github-actions only. seamcheck has no run-time dependencies, its dev extra
+# holds floors only, and the CI's tool lock (.github/ci-requirements.txt) moves
+# by re-running the uv command in its header, never by a one-package bump.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7
+    groups:
+      actions-minor:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        # Majors arrive one at a time: an action major is a real change.
+        update-types:
+          - "minor"
+          - "patch"
+    # Pins the subject to "ci(deps): ..."; by default Dependabot guesses a prefix
+    # from recent commits. Its own "dependencies" label stays: a labels key would
+    # replace it with labels that must already exist.
+    commit-message:
+      prefix: "ci"
+      include: "scope"

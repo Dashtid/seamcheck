@@ -1,0 +1,264 @@
+# The tests on Linux, macOS and Windows, and the composite action end to end
+# against a stock llama-server on each. Every action is pinned to a full commit
+# SHA (the tag in the comment is for humans). The two files this workflow
+# fetches itself, the llama.cpp release and the model, are checked against a
+# SHA-256 before they are used.
+name: CI
+
+# Making the repository public starts a run, as do a push to main, a pull
+# request and a manual run.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  public:
+  workflow_dispatch:
+    inputs:
+      upload-sarif:
+        description: Upload the Linux run's SARIF file to code scanning, when all three action runs pass
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# A superseded push's result is worthless: stop paying for it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tests:
+    name: tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    # GitHub-hosted runners only, and only once the repository is public.
+    if: ${{ !github.event.repository.private }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      # pytest and mypy come by hash from the lock beside this workflow, wheels
+      # only, so no build step runs code that no hash covers. Quoted, because
+      # YAML reads the ": " in ":all: -r" as a key.
+      - run: 'python -m pip install --require-hashes --only-binary :all: -r .github/ci-requirements.txt'
+      - run: python -m mypy
+      # seamcheck runs from its source, as the action runs it.
+      - run: python -m pytest -q
+        env:
+          PYTHONPATH: src
+
+  action:
+    name: action (${{ matrix.os }})
+    if: ${{ !github.event.repository.private }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: llama-b12845-bin-ubuntu-x64.tar.gz
+            asset-sha256: aa5efce2c045895d4df5ce053874aaffe2e3bbba93e75d0f8ba4306b87fcaffe
+          - os: macos-latest
+            asset: llama-b12845-bin-macos-arm64.tar.gz
+            asset-sha256: 41f9f5656f4db0757558dc5bdbeadca86f5bbbffa22bbb267e7ebab16a4ffe08
+          - os: windows-latest
+            asset: llama-b12845-bin-win-cpu-x64.zip
+            asset-sha256: 0e6d18f59279131ba101d7ec8d6000cdf7bd8700a448874659a1808ed0b9c6a0
+    env:
+      # The engine release and the model of the first result in README.md, whose
+      # record the run's verdicts must match.
+      RELEASE_URL: https://github.com/ggml-org/llama.cpp/releases/download/b12845
+      MODEL_URL: https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf
+      MODEL_SHA256: 9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031
+      FIRST_RESULT: results/2026-12-03-llama.cpp-b12845-qwen3-0.6b-q8_0.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      # The model is 610 MiB. A restored copy is checked against its SHA-256 like
+      # a downloaded one. Only this workflow's runs on main write the entry that
+      # main restores: there are no restore-keys, and a pull request's run writes
+      # to the pull request's own scope. Keep it that way.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: models
+          key: qwen3-0.6b-q8_0-${{ env.MODEL_SHA256 }}
+
+      - name: Fetch llama-server and the model, and check their SHA-256
+        env:
+          ASSET: ${{ matrix.asset }}
+          ASSET_SHA256: ${{ matrix.asset-sha256 }}
+        run: |
+          verify() {
+            actual="$(python -I -c 'import hashlib, sys; print(hashlib.file_digest(open(sys.argv[1], "rb"), "sha256").hexdigest())' "$1")"
+            if [ "$actual" != "$2" ]; then
+              echo "::error::$1 does not have the SHA-256 this workflow pins"
+              exit 1
+            fi
+          }
+          mkdir -p models engine work/slots
+          if [ ! -f models/model.gguf ]; then
+            curl --fail --location --silent --show-error --retry 3 --output models/model.gguf.partial "$MODEL_URL"
+            mv models/model.gguf.partial models/model.gguf
+          fi
+          verify models/model.gguf "$MODEL_SHA256"
+          curl --fail --location --silent --show-error --retry 3 --output "engine/$ASSET" "$RELEASE_URL/$ASSET"
+          verify "engine/$ASSET" "$ASSET_SHA256"
+          case "$ASSET" in
+            *.zip) python -I -m zipfile -e "engine/$ASSET" engine/llama-b12845 ;;
+            *) tar -xzf "engine/$ASSET" -C engine ;;
+          esac
+
+      # The server runs as the README's job runs it: one slot, its host-memory
+      # prompt cache off, slot saving on. --device none keeps the macOS build off
+      # the GPU; the other two builds are CPU-only. The server logs to a file and
+      # holds none of the step's output, so the step ends while it runs on.
+      - name: Start llama-server
+        if: runner.os != 'Windows'
+        timeout-minutes: 5
+        run: |
+          nohup engine/llama-b12845/llama-server -m models/model.gguf -c 4096 -np 1 --cache-ram 0 \
+            --slot-save-path work/slots --host 127.0.0.1 --port 9931 --no-ui --offline --device none \
+            --log-file work/llama-server.log > /dev/null 2>&1 < /dev/null &
+      # Started through the shell, with no handle of this step's to inherit.
+      - name: Start llama-server (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $server = (Resolve-Path engine/llama-b12845/llama-server.exe).Path
+          $arguments = @(
+            '-m', 'models/model.gguf', '-c', '4096', '-np', '1', '--cache-ram', '0',
+            '--slot-save-path', 'work/slots', '--host', '127.0.0.1', '--port', '9931',
+            '--no-ui', '--offline', '--device', 'none', '--log-file', 'work/llama-server.log'
+          )
+          Start-Process -FilePath $server -ArgumentList $arguments -WorkingDirectory $PWD.Path -WindowStyle Hidden
+      - name: Wait for llama-server
+        timeout-minutes: 5
+        run: curl --silent --show-error --fail --retry 60 --retry-delay 2 --retry-connrefused --output /dev/null http://127.0.0.1:9931/health
+
+      # The action below loads from this checkout: fail when a step above changed
+      # or added a file under action.yml, action or src. A crafted cache archive
+      # could also rewrite .git or files outside the checkout; the cache scope
+      # above, not this check, is what keeps one out.
+      - name: Check that the action's files are the commit's
+        run: |
+          git diff --exit-code HEAD -- action.yml action src
+          changed="$(git status --porcelain --untracked-files=all --ignored -- action.yml action src)"
+          if [ -n "$changed" ]; then
+            echo "::error::files under action.yml, action or src differ from the commit"
+            printf '%s\n' "$changed"
+            exit 1
+          fi
+
+      # A stock server turns special-token text into control tokens, so the check
+      # finds channels: fail false leaves the verdict to the step below.
+      # actionlint does not accept the "$/" self-repository form yet, so the
+      # workspace-relative form stays, behind the check above.
+      - name: Run the action
+        id: seamcheck
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          gguf: models/model.gguf
+          slot-dir: work/slots
+          fail: "false"
+
+      # The summary diff shows a difference as tables; the comparison after it
+      # also catches the same counts made of different spellings.
+      - name: Check the outputs, and every verdict against the first result
+        env:
+          RESULT: ${{ steps.seamcheck.outputs.result }}
+          EXIT_CODE: ${{ steps.seamcheck.outputs.exit-code }}
+          RECORD: ${{ steps.seamcheck.outputs.record }}
+          SARIF: ${{ steps.seamcheck.outputs.sarif }}
+        run: |
+          if [ "$RESULT" != findings ] || [ "$EXIT_CODE" != 1 ]; then
+            echo "::error::the action did not report findings with exit code 1"
+            exit 1
+          fi
+          if [ ! -f "$RECORD" ] || [ ! -f "$SARIF" ]; then
+            echo "::error::the action did not name a record and a SARIF file it wrote"
+            exit 1
+          fi
+          export PYTHONPATH="$GITHUB_WORKSPACE/src"
+          python -P -m seamcheck summary "$FIRST_RESULT" > work/expected.txt
+          python -P -m seamcheck summary "$RECORD" > work/actual.txt
+          diff -u work/expected.txt work/actual.txt
+          python -I - "$FIRST_RESULT" "$RECORD" <<'EOF'
+          import json
+          import sys
+
+          def verdicts(path):
+              with open(path, encoding="utf-8") as fh:
+                  channels = json.load(fh)["channels"]
+              return {(c["id"], p["literal"]): p["verdict"] for c in channels for p in c["probes"]}
+
+          expected, actual = verdicts(sys.argv[1]), verdicts(sys.argv[2])
+          keys = expected.keys() | actual.keys()
+          differ = sorted({key[0] for key in keys if expected.get(key) != actual.get(key)})
+          print(f"{len(expected)} probes in the first result, {len(actual)} in this run")
+          if differ:
+              print("channels with a different verdict: " + ", ".join(differ))
+              sys.exit(1)
+          EOF
+
+      # Only a manual run that asks for it hands the SARIF file on: the upload
+      # job holds the one token that can write to code scanning, and runs no
+      # downloaded binary.
+      - name: Keep the SARIF file for the upload job
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.upload-sarif
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: seamcheck-sarif
+          path: ${{ steps.seamcheck.outputs.sarif }}
+          retention-days: 1
+          if-no-files-found: error
+
+      # The log can quote spellings from the model's vocabulary: the runner runs
+      # no workflow command in it until it sees the random token again.
+      - name: Show the end of the llama-server log
+        if: failure()
+        run: |
+          token="$(python -I -c 'import secrets; print(secrets.token_hex(16))')"
+          echo "::stop-commands::$token"
+          tail -n 80 work/llama-server.log || true
+          echo "::$token::"
+
+  upload-sarif:
+    name: upload SARIF
+    needs: action
+    if: ${{ !github.event.repository.private && github.event_name == 'workflow_dispatch' && inputs.upload-sarif }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write # upload-sarif uploads the SARIF file
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: seamcheck-sarif
+          path: sarif
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: sarif
+          category: seamcheck-ci

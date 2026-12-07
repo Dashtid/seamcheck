@@ -7,6 +7,7 @@ from test_results import ROOT
 ACTION = ROOT / "action.yml"
 SCRIPT = ROOT / "action" / "run.sh"
 README = ROOT / "README.md"
+CI = ROOT / ".github" / "workflows" / "ci.yml"
 RUN_LINE = 'run: bash "$GITHUB_ACTION_PATH/action/run.sh"'
 
 
@@ -205,7 +206,12 @@ def _default(lines, name):
 
 def test_the_readme_job_pins_its_actions_and_grants_what_the_upload_needs():
     section = _readme_action_section()
-    uses = [use for use in re.findall(r"uses: (\S+)", section) if not use.startswith("<owner>/")]
+    found = re.findall(r"uses: (\S+)", section)
+    # The action itself: a full commit SHA, or the placeholder for one, never a tag or branch.
+    own = [use for use in found if use.startswith("Dashtid/seamcheck@")]
+    assert len(own) == 1, own
+    assert re.fullmatch(r"Dashtid/seamcheck@(<commit|[0-9a-f]{40})", own[0]), own
+    uses = [use for use in found if not use.startswith("Dashtid/seamcheck@")]
     # Third-party actions are pinned by full commit SHA.
     assert [use.split("@", 1)[0] for use in uses] == [
         "actions/checkout",
@@ -218,6 +224,22 @@ def test_the_readme_job_pins_its_actions_and_grants_what_the_upload_needs():
     block = job.split("    permissions:\n", 1)[1].split("    steps:\n", 1)[0]
     granted = [line.split("#", 1)[0].strip() for line in block.splitlines()]
     assert granted == ["actions: read", "contents: read", "security-events: write"]
+
+
+def test_the_readme_job_pins_each_action_where_the_ci_pins_it():
+    # Dependabot moves the pins in the workflows only: a pull request that moves
+    # one fails here until the README job's copy moves with it.
+    ci = {}
+    for use in re.findall(r"uses: (\S+)", CI.read_text(encoding="utf-8")):
+        if "@" in use:
+            name, ref = use.split("@", 1)
+            ci.setdefault(name, set()).add(ref)
+    section = _readme_action_section()
+    for use in re.findall(r"uses: (\S+)", section):
+        if use.startswith("Dashtid/seamcheck@"):
+            continue
+        name, ref = use.split("@", 1)
+        assert ci.get(name) == {ref}, name
 
 
 def test_the_script_takes_no_expression_and_runs_seamcheck_from_its_source():

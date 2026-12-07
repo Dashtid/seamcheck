@@ -51,7 +51,7 @@ def _win(*parts):
     return PureWindowsPath(DRIVE + "\\", *parts)
 
 
-WORK = _win("labs", "seamcheck", "ollama-0.40.19")
+WORK = _win("lab", "ollama-0.40.19")
 OLLAMA_DIR = WORK / "bin"
 ROOTS = [(str(WORK), "<work>"), (str(OLLAMA_DIR), "<ollama>")]
 RUNNER_EXE = OLLAMA_DIR / "lib" / "ollama" / "llama-server.exe"

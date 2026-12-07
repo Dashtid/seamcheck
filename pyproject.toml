@@ -4,14 +4,16 @@ build-backend = "hatchling.build"
 
 [project]
 name = "seamcheck"
-version = "0.0.1"
+version = "0.1.0"
 description = "Check, by token ID, whether text in a chat request reaches your own LLM server as its control tokens."
 readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "David Dashti" }]
 keywords = ["llm-security", "llama.cpp", "special-tokens", "prompt-injection", "tokenizer"]
 classifiers = [
-  "Development Status :: 2 - Pre-Alpha",
+  "Development Status :: 3 - Alpha",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
@@ -29,6 +31,10 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.17", "mypy>=1.13"]
+
+[project.urls]
+Homepage = "https://github.com/Dashtid/seamcheck"
+Issues = "https://github.com/Dashtid/seamcheck/issues"
 
 [project.scripts]
 seamcheck = "seamcheck.cli:main"
