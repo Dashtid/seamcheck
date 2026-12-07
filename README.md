@@ -322,7 +322,7 @@ jobs:
           curl --silent --fail --retry 60 --retry-delay 2 --retry-connrefused http://127.0.0.1:9931/health
 
       - id: seamcheck
-        uses: Dashtid/seamcheck@<commit SHA> # v0.1.0
+        uses: Dashtid/seamcheck@625b58ed1c746a5f780b28331d17b478c6a37280 # v0.1.0
         with:
           gguf: models/model.gguf
           slot-dir: work/slots
