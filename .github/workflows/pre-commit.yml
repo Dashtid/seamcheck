@@ -1,0 +1,104 @@
+# Generated file: change the standard's source, not this copy. A hand edit is
+# lost when the file is regenerated.
+#
+# WHY THIS EXISTS. The git hooks are advisory: --no-verify walks past them and
+# a fresh clone does not have them at all. This job re-runs them over the whole
+# tree on every push, so local hooks make the feedback fast and this makes it
+# hard to walk past.
+#
+# [!] It is NOT the same gate run the same way. Two hooks here cannot behave as
+# they do locally, and a gate that claims otherwise can pass green over nothing:
+#   * the secret scan. Upstream's entry scans STAGED content; CI stages nothing,
+#     so `--all-files` scans 0 commits and reports no leaks. The separate
+#     full-history step below is the real check, and it needs fetch-depth: 0.
+#   * the commit-message hook, which has no message to read in an --all-files
+#     run. That one stays local-only by nature.
+#
+# Action steps are pinned to full commit SHAs (the tag in the comment is for
+# humans) - a moved tag on a compromised action then changes nothing here.
+name: pre-commit
+
+# Pushes to main, and every pull request. A feature branch is gated when it is
+# proposed, not on each of its pushes - the same answer, half the runs.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A superseded push's gate result is worthless - stop paying for it.
+concurrency:
+  group: pre-commit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    # A cold hook cache is the slow case, at a few minutes. Anything near this
+    # is a hang, and a hung job should fail rather than hold a runner for six hours.
+    timeout-minutes: 15
+    steps:
+      # fetch-depth: 0 is required by the full-history secret scan below. A
+      # shallow clone gives it one commit to look at, which is how a scan that
+      # inspects almost nothing still reports "no leaks found".
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          # The gate only reads the tree. It needs no token left behind in
+          # .git/config for a later step - or a compromised hook - to find.
+          persist-credentials: false
+
+      # The same Python a workstation runs the hooks on. check-latest takes the
+      # newest 3.14 patch instead of whichever one the runner has cached, so no
+      # gate stays behind on an old patch and its bugs.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: py
+        with:
+          python-version: '3.14'
+          check-latest: true
+
+      # Hook environments are rebuilt only when the hook config or the Python
+      # under them changes - a venv built for one interpreter breaks on another.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-py${{ steps.py.outputs.python-version }}-${{ hashFiles('.pre-commit-config.yaml') }}
+
+
+      # pre-commit, installed by hash: a bare == pin fixes the version, not the
+      # bytes or anything under it. The version and the hashes, for it and every
+      # dependency, come from the hash lock in .github/
+      # (pre-commit-requirements.txt), which is copied with this workflow.
+      # --only-binary: pip takes only the locked wheels and never falls back to
+      # building an sdist, whose build dependencies no hash covers. Quoted,
+      # because YAML reads the ": " in ":all: -r" as a key. Run the same
+      # pre-commit version on a workstation, or its hooks and this gate can
+      # disagree.
+      - run: 'python -m pip install --require-hashes --only-binary :all: -r .github/pre-commit-requirements.txt'
+
+      # A node hook's environment is built with `npm install -g` from the hook's
+      # git checkout, which resolves the hook's dependencies afresh within their
+      # ranges: the tag fixes the hook, not the tree under it. npm's `before`
+      # setting, a full UTC timestamp seven days back, holds that resolution to
+      # versions at least seven days old - the wait the hook pins keep, so a pin
+      # that has waited it still resolves. It acts only when an environment is
+      # built. A build that needs anything younger - an exact pin, or a minimum
+      # that a new hook release raises - fails with ETARGET ("No matching version
+      # found ... with a date before"). A security fix that cannot wait sets this
+      # cutoff, in the standard's source, to a fixed time no earlier than the
+      # fixed release, until that release is seven days old. The date gets a line
+      # of its own so that a failing `date` fails the step: npm ignores an empty
+      # value and would build unheld.
+      - name: Hold npm to releases at least seven days old
+        run: |
+          before=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          echo "npm_config_before=$before" >> "$GITHUB_ENV"
+
+      - run: pre-commit run --all-files --show-diff-on-failure --color=always
+
+      # The secret scan that actually scans something - see the header. Its log
+      # must show a commit count; if it ever reads 0, this step is lying.
+      - name: Secret scan (full history)
+        run: pre-commit run --hook-stage manual --all-files --verbose gitleaks-history

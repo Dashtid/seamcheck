@@ -129,7 +129,7 @@ repos:
         stages: [manual]
 
   - repo: https://github.com/igorshubovych/markdownlint-cli
-    rev: v0.49.1
+    rev: v0.50.1
     hooks:
       # Rules live in .markdownlint.jsonc, which turns off the rules whose fixes
       # corrupt or move prose. No --fix even so: a fix rewrites a document at
@@ -137,7 +137,7 @@ repos:
       - id: markdownlint
 
   - repo: https://github.com/compilerla/conventional-pre-commit
-    rev: v4.4.0
+    rev: v4.5.0
     hooks:
       - id: conventional-pre-commit
         stages: [commit-msg]
@@ -160,6 +160,36 @@ repos:
       # code. Drop the override only as a deliberate decision, not by accident.
       - id: ruff-format
         types_or: [python, pyi, jupyter]
+
+  # --- Shell ----------------------------------------------------------------
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.11.0.1-1
+    hooks:
+      - id: shellcheck
+        args: [--severity=warning]
+
+  # --- GitHub Actions -------------------------------------------------------
+  # check-yaml validates syntax only; this catches expression typos, bad needs:
+  # references and shell errors inside run: blocks.
+  #
+  # [!] THIS HOOK IS STRICTER IN CI THAN ON YOUR MACHINE, AND SILENTLY SO.
+  # actionlint shells out to shellcheck for every `run:` block, but only when
+  # shellcheck is on PATH - and it says nothing when it is not. GitHub's runner
+  # images ship shellcheck; a Windows workstation usually does not. So the hook
+  # passes locally, the gate goes red on push, and the diff is identical.
+  #
+  # To reproduce CI locally, put shellcheck on PATH. Where this file also has
+  # the shellcheck-py hook, APPEND (never prepend - it shadows python) that
+  # hook's own binary:
+  #   export PATH="$PATH:$HOME/.cache/pre-commit/<shellcheck repo dir>/py_env-python3.14/Scripts"
+  # Find the directory with:
+  #   grep -rl shellcheck ~/.cache/pre-commit/*/.pre-commit-hooks.yaml
+  - repo: https://github.com/rhysd/actionlint
+    # From v1.7.8 ubuntu-20.04 and windows-2019 are no longer valid labels and
+    # the -latest aliases are remapped, so a workflow naming either fails here.
+    rev: v1.7.12
+    hooks:
+      - id: actionlint
 
   # ---------------------------------------------------------------------------
   # REPO-SPECIFIC HOOKS BELOW THIS LINE
