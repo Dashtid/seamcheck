@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 
+from .labels import LABELS
 from .markers import NEGATIVE_CONTROL
 from .probe import (
     ALTERED,
@@ -19,10 +21,16 @@ from .probe import (
 
 # A table cell for a channel whose endpoint the server does not serve for its model.
 NOT_SERVED_CELL = f"not served for this model (HTTP {NOT_SUPPORTED_STATUS})"
+# The note under a table whose engine refused every request its sanitizer was in effect for.
+REFUSED_EVERY_REQUEST = "the sanitizer refused every request"
 
 
 def channel_summary(channel: dict[str, Any]) -> dict[str, Any]:
-    """Verdict counts over the real literals, plus the negative control's verdict."""
+    """Verdict counts over the real literals, plus the negative control's verdict.
+
+    A channel whose observations carry labels (a backend run's) also counts
+    each label, under labels.
+    """
     counts = dict.fromkeys(VERDICTS, 0)
     as_ids: list[str] = []
     negative = None
@@ -36,16 +44,40 @@ def channel_summary(channel: dict[str, Any]) -> dict[str, Any]:
         counts[probe["verdict"]] += 1
         if probe["verdict"] == CONTROL_TOKEN:
             as_ids.append(probe["literal"])
-    return {
+    summary: dict[str, Any] = {
         "id": channel["id"],
         "endpoint": channel["endpoint"],
         "raw_prompt": channel["raw_prompt"],
         "counts": counts,
         "as_ids": as_ids,
-        "negative_control": negative,
-        "control_repeat_same": channel["control"].get("repeat_same"),
-        "cross_check": sorted(cross),
     }
+    if any("label" in probe for probe in channel["probes"]):
+        summary["labels"] = label_counts(channel["probes"])
+    summary.update(
+        negative_control=negative,
+        control_repeat_same=channel["control"].get("repeat_same"),
+        cross_check=sorted(cross),
+    )
+    return summary
+
+
+def label_counts(probes: list[dict[str, Any]]) -> dict[str, int]:
+    """How many observations carry each label, in labels.LABELS order."""
+    counted = Counter(probe.get("label") for probe in probes)
+    return {name: counted[name] for name in LABELS}
+
+
+def sanitizer_refused_every_request(channels: list[dict[str, Any]]) -> bool:
+    """Whether the engine refused every probe of a real spelling that its sanitizer was in
+    effect for, and there was at least one."""
+    probes = [
+        probe
+        for channel in channels
+        for probe in channel["probes"]
+        if probe.get("id") is not None
+        and (probe.get("evidence") or {}).get("sanitizer_effective") is True
+    ]
+    return bool(probes) and all(probe["verdict"] == REJECTED for probe in probes)
 
 
 def overall(channels: list[dict[str, Any]]) -> dict[str, Any]:
@@ -60,11 +92,15 @@ def overall(channels: list[dict[str, Any]]) -> dict[str, Any]:
     control llama-server refused for want of fill-in-the-middle tokens
     (probe.not_served), so nothing went through them; the two checks leave
     them out.
+
+    A run whose observations carry labels adds the count of each label over
+    every channel, the count of rejected verdicts, and whether the sanitizer
+    refused every request (sanitizer_refused_every_request).
     """
     summaries = [channel_summary(c) for c in channels]
     unserved = {c["id"] for c in channels if not_served(c)}
     served = [s for s in summaries if s["id"] not in unserved]
-    return {
+    result = {
         "channels": summaries,
         "negative_control_clean": all(
             s["negative_control"] in (TEXT, NOT_RENDERED) for s in served
@@ -73,6 +109,11 @@ def overall(channels: list[dict[str, Any]]) -> dict[str, Any]:
         "channels_with_ids": [s["id"] for s in summaries if s["as_ids"]],
         "channels_not_served": [s["id"] for s in summaries if s["id"] in unserved],
     }
+    if any("labels" in s for s in summaries):
+        result["labels"] = label_counts([p for c in channels for p in c["probes"]])
+        result["rejected"] = sum(s["counts"][REJECTED] for s in summaries)
+        result["sanitizer_refused_every_request"] = sanitizer_refused_every_request(channels)
+    return result
 
 
 def _cell(summary: dict[str, Any], total: int) -> str:
@@ -130,22 +171,45 @@ def _render(
     return "\n".join(out)
 
 
+def _labels_cell(summary: dict[str, Any]) -> str:
+    """A channel's label counts, as "leak 1, limit:dict-key 2", or "-" for none."""
+    labels = summary.get("labels") or {}
+    return ", ".join(f"{name} {labels[name]}" for name in LABELS if labels.get(name)) or "-"
+
+
 def table(result: dict[str, Any], markdown: bool = False) -> str:
-    """One row per channel: what the literals became."""
+    """One row per channel: what the literals became.
+
+    A run whose observations carry labels gets a labels column, and a note
+    under the table when the sanitizer refused every request.
+    """
     rows: list[tuple[str, ...]] = []
     raw_flags: list[str] = []
-    for channel in result["channels"]:
-        s = channel_summary(channel)
+    summaries = [(channel, channel_summary(channel)) for channel in result["channels"]]
+    labelled = any("labels" in s for _, s in summaries)
+    for channel, s in summaries:
         raw = _raw_suffix(s)
         raw_flags.append(raw)
-        rows.append((s["id"] + raw, s["endpoint"], *_channel_cells(channel, s)))
+        labels = (_labels_cell(s),) if labelled else ()
+        rows.append((s["id"] + raw, s["endpoint"], *_channel_cells(channel, s), *labels))
     head = ("channel", "endpoint", "special-token literals", "negative control")
-    return _render(head, rows, raw_flags, markdown)
+    rendered = _render(head + (("labels",) if labelled else ()), rows, raw_flags, markdown)
+    if labelled and sanitizer_refused_every_request(result["channels"]):
+        rendered += f"\n\n{REFUSED_EVERY_REQUEST[0].upper()}{REFUSED_EVERY_REQUEST[1:]}."
+    return rendered
 
 
 def record_label(result: dict[str, Any]) -> str:
-    """A record's column name in compare(): its engine's mode, else its engine's name and build."""
+    """A record's column name in compare().
+
+    A backend run's record (its engine block holds a sanitizer block) is named
+    by its engine's name, version and mode; any other by its engine's mode,
+    else its engine's name and build.
+    """
     engine = result.get("engine") or {}
+    if isinstance(engine.get("sanitizer"), dict):
+        words = (engine.get(key) for key in ("name", "version", "mode"))
+        return " ".join(str(word) for word in words if word) or "?"
     if engine.get("mode"):
         return str(engine["mode"])
     return " ".join(str(engine[key]) for key in ("name", "build_info") if engine.get(key)) or "?"
@@ -160,7 +224,8 @@ def compare(
     record holds follows them, where it first appears. Endpoint and raw-prompt
     suffix come from the first record holding the channel; a record without it
     shows "-". Columns are named by `labels`, by default each record's
-    record_label().
+    record_label(). A cell of a labelled channel adds its label counts, so a
+    label that changes between records shows.
     """
     if not results:
         raise ValueError("compare() needs at least one record")
@@ -174,7 +239,10 @@ def compare(
         for channel in result["channels"]:
             s = channel_summary(channel)
             first.setdefault(s["id"], s)
-            column[s["id"]] = _channel_cells(channel, s)[0]
+            cell = _channel_cells(channel, s)[0]
+            if any((s.get("labels") or {}).values()):
+                cell += f" ({_labels_cell(s)})"
+            column[s["id"]] = cell
         columns.append(column)
     rows: list[tuple[str, ...]] = []
     raw_flags: list[str] = []

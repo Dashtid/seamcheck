@@ -36,6 +36,16 @@ Two engines are probed the same way. llama-server answers the channel
 requests and holds the slot itself. Ollama answers them on its own API and
 passes the prompt to a llama-server it started, the runner: there the slot
 is saved, and there /tokenize, /detokenize and /props are asked.
+
+The transformers engines have no slot. They are probed through a backend
+(backend.py), the library through the lab's helper and `transformers serve`
+with each prompt captured, and judged the same way from the IDs it reports.
+A run that asks for transformers' sanitizer of control tokens in chat input
+first shows it at work on each endpoint it covers (a positive control), and
+labels each control-token verdict (labels.py). There a text window that is
+the sanitizer's own encoding of a marked literal has the shape
+swap-sanitized, and a control-token window that holds the sanitizer's
+markers escaped as text the shape residue.
 """
 
 from __future__ import annotations
@@ -51,11 +61,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .channels import INFILL, LIMIT_FIELD, Channel
+from .backend import (
+    COUNT,
+    CROSS_CHECKS,
+    SKIPPED_NO_COUNT,
+    Backend,
+    CrossCheckError,
+    NotSendableError,
+    Sent,
+    has_residue,
+)
+from .channels import CHANNELS, CHAT, INFILL, LIMIT_FIELD, RESPONSES, Channel
 from .client import Client, ServerError
+from .labels import label_for
 from .markers import (
+    ADDED,
     CONTROL_WORD,
     END,
+    SPECIAL,
     START,
     Family,
     Literal,
@@ -82,6 +105,28 @@ VERDICTS = (CONTROL_TOKEN, TEXT, ALTERED, NOT_RENDERED, REJECTED, ERROR)
 # Which spelling of the literal a text verdict's window held.
 RAW = "raw"
 JSON_ESCAPED = "json-escaped"
+
+# Engines without a slot, probed through a backend (backend.py).
+TRANSFORMERS = "transformers"
+TRANSFORMERS_SERVE = "transformers-serve"
+BACKEND_ENGINES = (TRANSFORMERS, TRANSFORMERS_SERVE)
+
+# The window shapes the sanitizer brings, beside swap and irregular (Prober.shape).
+SWAP_SANITIZED = "swap-sanitized"
+RESIDUE = "residue"
+
+# The channel whose positive control shows the sanitizer at work on each endpoint
+# it covers: a user's text that spells the model's end-of-turn control token.
+LIVENESS_CHANNELS = {CHAT: "chat.user", RESPONSES: "responses.input.string"}
+_CHANNELS_BY_ID = {c.id: c for c in CHANNELS}
+
+# What a backend's cross-check records when it would have sent a held-back text.
+SKIPPED_NOT_SENDABLE = (
+    "skipped: a text to send back holds a held-back spelling or a sanitizer marker"
+)
+
+# A refusal's or a failure's message as a record keeps it: its first line, at most this long.
+MESSAGE_LIMIT = 200
 
 # llama-server's answer to every /infill request when its model has no
 # fill-in-the-middle tokens: HTTP 501 (not_supported_error) with this message,
@@ -152,6 +197,11 @@ class Observation:
     status: int | None = None
     error: str | None = None
     refused: bool = False  # the endpoint itself answered with an HTTP error
+    # Set through a backend only: the HTTP status beside the IDs (None for the
+    # library), and why the engine refused the request or its template failed.
+    http_status: int | None = None
+    rejected: dict[str, Any] | None = None
+    failed: dict[str, Any] | None = None
 
 
 def reported_prompt_tokens(resp: Any) -> int | None:
@@ -355,6 +405,91 @@ def excerpt(rendered: str | None) -> str | None:
     return rendered[max(0, lo - _EXCERPT_PAD) : hi + _EXCERPT_PAD]
 
 
+class SanitizerNotAppliedError(RuntimeError):
+    """The run asked for the sanitizer, and its positive control did not come back sanitized."""
+
+
+class ControlDriftError(RuntimeError):
+    """A channel's control changed during a backend run, which stops the run.
+
+    `record` is the channel's record, each probe marked error as a slot run marks it.
+    """
+
+    def __init__(self, message: str, record: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.record = record
+
+
+def _is_id(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _cut(text: str) -> str:
+    """A message's first line, at most MESSAGE_LIMIT characters."""
+    lines = text.splitlines()
+    return lines[0][:MESSAGE_LIMIT] if lines else ""
+
+
+def _from_sent(sent: Sent) -> Observation:
+    """An observation from what a backend reported for a request, by backend.py's rules.
+
+    A prompt length the engine reported that is not the count of the IDs it
+    recorded stops the run.
+    """
+    status = sent.http_status
+    if sent.ids is not None:
+        if not sent.ids:
+            error = "the engine recorded an empty prompt"
+            return Observation(ok=False, status=status, error=error, http_status=status)
+        if sent.reported_count is not None and sent.reported_count != len(sent.ids):
+            raise CrossCheckError(
+                f"the engine reported {sent.reported_count} prompt tokens; its record of the "
+                f"prompt holds {len(sent.ids)}"
+            )
+        return Observation(
+            ok=True,
+            tokens=list(sent.ids),
+            reported_prompt_tokens=sent.reported_count,
+            http_status=status,
+        )
+    if sent.rejected is not None or (status is not None and 400 <= status < 500):
+        kind = None if sent.rejected is None else _cut(sent.rejected["kind"])
+        message = None if sent.rejected is None else _cut(sent.rejected["message"])
+        return Observation(
+            ok=False,
+            status=status,
+            error=f"HTTP {status}" if kind is None else f"{kind}: {message}",
+            refused=True,
+            http_status=status,
+            rejected={"status": status, "kind": kind, "message": message},
+        )
+    if sent.failed is not None:
+        kind, message = _cut(sent.failed["kind"]), _cut(sent.failed["message"])
+        return Observation(
+            ok=False,
+            status=status,
+            error=f"{kind}: {message}",
+            http_status=status,
+            failed={"kind": kind, "message": message},
+        )
+    where = "the engine" if status is None else f"HTTP {status}, and the engine"
+    return Observation(
+        ok=False, status=status, error=f"{where} recorded no prompt", http_status=status
+    )
+
+
+def _end_of_turn(facts: dict[str, Any]) -> Literal | None:
+    """The model's end-of-turn token as a literal, from a backend's facts; None if unnamed."""
+    text = facts.get("eos_token")
+    tokens = facts.get("added_tokens")
+    if not isinstance(text, str) or not text or not isinstance(tokens, list):
+        return None
+    for token in tokens:
+        if isinstance(token, dict) and token.get("content") == text and _is_id(token.get("id")):
+            return Literal(text, token["id"], SPECIAL if token.get("special") is True else ADDED)
+    return None
+
+
 class Prober:
     """Runs channel requests and reads back the tokens of the slot that served them.
 
@@ -363,12 +498,16 @@ class Prober:
     For Ollama it is the runner, and `runner` returns a client for it; it is
     called again before every slot save, because the runner's port moves
     whenever Ollama restarts it.
+
+    The transformers engines (BACKEND_ENGINES) have no slot: their requests,
+    tokenizing and detokenizing go to `backend` (backend.py), and such a
+    prober has neither a client nor a slot folder.
     """
 
     def __init__(
         self,
-        client: Client,
-        slot_dir: Path,
+        client: Client | None = None,
+        slot_dir: Path | None = None,
         *,
         prompts_dir: Path | None = None,
         slot_id: int = 0,
@@ -378,8 +517,14 @@ class Prober:
         engine: str = LLAMA_SERVER,
         model: str | None = None,
         runner: Callable[[], Client] | None = None,
+        backend: Backend | None = None,
     ) -> None:
-        if engine == OLLAMA:
+        if engine in BACKEND_ENGINES:
+            if backend is None:
+                raise ValueError(f"a {engine} prober needs a backend")
+            if backend.name != engine:
+                raise ValueError(f"the backend is for {backend.name!r}, not {engine!r}")
+        elif engine == OLLAMA:
             if generation_limit != 1:
                 # Ollama drops a limit of 0 and the runner then generates
                 # without limit; more than 1 would mix generated tokens in.
@@ -392,8 +537,12 @@ class Prober:
             # Generated tokens beyond the first enter the slot and would be
             # compared as if they were prompt tokens.
             raise ValueError("generation_limit must be 0 or 1")
-        self.client = client
-        self.slot_dir = slot_dir
+        if backend is not None and engine not in BACKEND_ENGINES:
+            raise ValueError(f"a {engine} prober reads a slot and takes no backend")
+        if backend is None and (client is None or slot_dir is None):
+            raise ValueError(f"a {engine} prober needs a client and a slot folder")
+        self._client = client
+        self._slot_dir = slot_dir
         self.prompts_dir = prompts_dir
         self.slot_id = slot_id
         self.generation_limit = generation_limit
@@ -406,6 +555,34 @@ class Prober:
         self._detok_cache: dict[tuple[int, ...], str] = {}
         self._text_forms: dict[str, list[int] | None] = {}
         self._forms: dict[tuple[str, bool], list[int]] = {}
+        self.backend = backend
+        self._facts: dict[str, Any] | None = None
+        self._sanitized: dict[str, list[int] | None] = {}
+        # Per endpoint: the sanitizer's positive control, and the cross-checks run.
+        self.liveness: dict[str, dict[str, Any]] = {}
+        self.cross_checks: dict[str, list[str]] = {}
+
+    @property
+    def client(self) -> Client:
+        """Where the requests go; a prober with a backend has no client."""
+        if self._client is None:
+            raise RuntimeError(f"a {self.engine} prober sends its requests through its backend")
+        return self._client
+
+    @client.setter
+    def client(self, value: Client) -> None:
+        self._client = value
+
+    @property
+    def slot_dir(self) -> Path:
+        """Where the server saves its slot; a prober with a backend has no slot."""
+        if self._slot_dir is None:
+            raise RuntimeError(f"a {self.engine} prober has no slot to read")
+        return self._slot_dir
+
+    @slot_dir.setter
+    def slot_dir(self, value: Path) -> None:
+        self._slot_dir = value
 
     # -- the server that holds the slot -------------------------------------
 
@@ -428,6 +605,8 @@ class Prober:
 
     def finish(self, endpoint: str, body: dict[str, Any]) -> dict[str, Any]:
         """Add the settings every request of an endpoint shares."""
+        if self.backend is not None:
+            return self.backend.finish(endpoint, body)
         if self.engine == OLLAMA:
             return finish_ollama(endpoint, body, self.model or "", self.generation_limit)
         out = dict(body)
@@ -507,6 +686,8 @@ class Prober:
         return None, reason
 
     def observe(self, channel: Channel, marker: str) -> Observation:
+        if self.backend is not None:
+            return self._observe_backend(channel, marker)
         body = self.finish(channel.endpoint, channel.build(marker))
         check_sendable(json.dumps(body, ensure_ascii=False), self.forbidden)
         before = self._prompt_files()
@@ -541,12 +722,19 @@ class Prober:
 
     def detokenize(self, tokens: list[int]) -> str:
         key = tuple(tokens)
+        if self.backend is not None and key not in self._detok_cache:
+            self._detok_cache[key] = self.backend.detokenize(list(tokens))
         if key not in self._detok_cache:
             resp = self.runner_client().post("/detokenize", {"tokens": list(tokens)})
             self._detok_cache[key] = str(resp.get("content", "")) if isinstance(resp, dict) else ""
         return self._detok_cache[key]
 
     def tokenize(self, text: str, *, parse_special: bool, add_special: bool = False) -> list[int]:
+        if self.backend is not None:
+            if add_special:
+                raise ValueError("a backend encodes as chat templates do, adding no special tokens")
+            self._sendable(text)
+            return list(self.backend.tokenize(text, parse_special))
         resp = self.runner_client().post(
             "/tokenize",
             {"content": text, "add_special": add_special, "parse_special": parse_special},
@@ -571,7 +759,15 @@ class Prober:
             self._forms[key] = self.tokenize(text, parse_special=parse_special)
         return self._forms[key]
 
-    def shape(self, probe: list[int], control: list[int], literal: Literal) -> str:
+    def shape(
+        self,
+        probe: list[int],
+        control: list[int],
+        literal: Literal,
+        *,
+        verdict: str | None = None,
+        sanitized: bool = False,
+    ) -> str:
         """'swap' when the windows are exactly the marker's own tokens, else 'irregular'.
 
         A clean swap means the template passed the marker through untouched: the
@@ -580,7 +776,26 @@ class Prober:
         the text around the marker, and the verdict deserves a closer look.
         For Ollama the literal's json_escaped spelling, as text pieces, is a
         clean swap too: Go's JSON encoder wrote the marker as it does any text.
+
+        With `sanitized`, the sanitizer in effect for the request, two shapes
+        come first for the `verdict` given. A control-token window that holds a
+        sanitizer marker escaped as text is 'residue': a template printed the
+        marked value through repr() or ASCII-only JSON, which left the token
+        between the markers a token. A text window of a literal in the control
+        set that is the sanitizer's own encoding of the marker is
+        'swap-sanitized': the sanitizer encodes a marked token apart from the
+        text around it, so unlike plain text it does not merge with the space
+        before it. Any other literal the sanitizer leaves as it is.
         """
+        if sanitized and verdict == CONTROL_TOKEN and self._residue(probe, control):
+            return RESIDUE
+        if (
+            sanitized
+            and verdict == TEXT
+            and self._in_control_set(literal)
+            and self._swap_sanitized(probe, control, literal)
+        ):
+            return SWAP_SANITIZED
         prefix, p_end, c_end = diff_region(probe, control)
         control_form = self._form(" " + CONTROL_WORD, False)
         forms = [self._form(" " + literal.text, True), self._form(" " + literal.text, False)]
@@ -597,14 +812,29 @@ class Prober:
             return self.client.post(endpoint, body)["_debug_info"]["rendered_template"]
         return self.client.post("/apply-template", body)["prompt"]
 
-    def cross_check(self, channel: Channel, marker: str, observed: list[int]) -> str:
+    def cross_check(
+        self,
+        channel: Channel,
+        marker: str,
+        observed: list[int],
+        *,
+        reported: int | None = None,
+        status: int | None = None,
+    ) -> str:
         """Re-render the request, re-tokenize it, and compare with the slot.
 
         llama-server renders with /apply-template. Ollama renders the same
         body sent again with _debug_render_only, which returns the prompt
         without running the model; its runner tokenizes it as /completion
         does, with special-token parsing on.
+
+        A prober with a backend has the backend check the IDs instead
+        (_backend_cross_check); `reported` is the prompt length the engine
+        reported for them, which a count check needs, and `status` the HTTP
+        status of the answer that reported it (None for the library).
         """
+        if self.backend is not None:
+            return self._backend_cross_check(channel, marker, observed, reported, status)
         body = self.finish(channel.endpoint, channel.build(marker))
         if self.engine == OLLAMA:
             body["_debug_render_only"] = True
@@ -628,6 +858,8 @@ class Prober:
     # -- the matrix -------------------------------------------------------
 
     def run_channel(self, channel: Channel, literals: list[Literal]) -> dict[str, Any]:
+        if self.backend is not None:
+            return self._run_channel_backend(channel, literals)
         control = self.observe(channel, control_marker())
         record: dict[str, Any] = {
             "id": channel.id,
@@ -663,6 +895,8 @@ class Prober:
         return record
 
     def _probe(self, channel: Channel, literal: Literal, control: Observation) -> dict[str, Any]:
+        if self.backend is not None:
+            return self._probe_backend(channel, literal, control)
         marker = make_marker(literal.text)
         entry: dict[str, Any] = {"literal": literal.text, "id": literal.id, "type": literal.type}
         if not control.ok:
@@ -720,10 +954,396 @@ class Prober:
             entry["cross_check"] = self.cross_check(channel, marker, probe.tokens)
         return entry
 
+    # -- engines probed through a backend -----------------------------------
+
+    def _need_backend(self) -> Backend:
+        if self.backend is None:
+            raise RuntimeError(f"a {self.engine} prober has no backend")
+        return self.backend
+
+    def _sendable(self, text: str) -> None:
+        """Raise NotSendableError if `text` holds a held-back spelling or a sanitizer marker."""
+        try:
+            check_sendable(text, self.forbidden)
+        except ValueError as err:
+            raise NotSendableError(str(err)) from err
+
+    def _backend_facts(self) -> dict[str, Any]:
+        """The backend's facts, asked once."""
+        if self._facts is None:
+            self._facts = dict(self._need_backend().facts())
+        return self._facts
+
+    def _control_set(self) -> frozenset[int] | None:
+        """The engine's control set, from its backend's facts; None where it reports none."""
+        value = self._backend_facts().get("control_set")
+        if value is None:
+            return None
+        if not isinstance(value, list) or not all(_is_id(i) for i in value):
+            raise ValueError("the backend's control_set is not a list of token IDs")
+        return frozenset(value)
+
+    def sanitized_form(self, text: str) -> list[int] | None:
+        """`text` as the engine's sanitizer encodes chat input that holds it.
+
+        None where the engine refuses to sanitize the text. Like every text sent
+        through a backend, it is checked first and never sent if it holds a
+        held-back spelling or a sanitizer marker.
+        """
+        if text not in self._sanitized:
+            self._sendable(text)
+            form = self._need_backend().sanitized_form(text)
+            self._sanitized[text] = None if form is None else list(form)
+        return self._sanitized[text]
+
+    def _observe_backend(self, channel: Channel, marker: str) -> Observation:
+        backend = self._need_backend()
+        body = backend.finish(channel.endpoint, channel.build(marker))
+        self._sendable(json.dumps(body, ensure_ascii=False))
+        return _from_sent(backend.observe(channel, body))
+
+    def _backend_cross_check(
+        self,
+        channel: Channel,
+        marker: str,
+        observed: list[int],
+        reported: int | None,
+        status: int | None,
+    ) -> str:
+        """The name of the backend's check of one observation's IDs.
+
+        A disagreement stops the run: the backend raises. A check that would
+        send the engine a held-back spelling or a sanitizer marker is skipped
+        instead, as llama-server's cross-check is. A count check needs a
+        reported prompt length, which the observation compared with its IDs:
+        an HTTP answer other than 200 reports none, and its count check is
+        skipped; any other answer without one stops the run.
+        """
+        backend = self._need_backend()
+        body = backend.finish(channel.endpoint, channel.build(marker))
+        self._sendable(json.dumps(body, ensure_ascii=False))
+        try:
+            name = backend.cross_check(channel, body, list(observed), sendable=self._sendable)
+        except NotSendableError:
+            return SKIPPED_NOT_SENDABLE
+        if name not in CROSS_CHECKS:
+            raise ValueError(f"the backend names an unknown cross-check {name!r}")
+        if name == COUNT and reported is None:
+            if status is not None and status != 200:
+                return SKIPPED_NO_COUNT
+            raise CrossCheckError(f"{channel.endpoint} reported no prompt length to compare")
+        names = self.cross_checks.setdefault(channel.endpoint, [])
+        if name not in names:
+            names.append(name)
+        return name
+
+    def _residue(self, probe: list[int], control: list[int]) -> bool:
+        """Whether the probe's window, not the control's, holds an escaped sanitizer marker."""
+        prefix, p_end, c_end = diff_region(probe, control)
+        ahead = max(0, prefix - 1)
+        probe_text = self.detokenize(probe[ahead : p_end + 1])
+        return has_residue(probe_text) and not has_residue(
+            self.detokenize(control[ahead : c_end + 1])
+        )
+
+    def _swap_sanitized(self, probe: list[int], control: list[int], literal: Literal) -> bool:
+        """Whether the two windows are those of the sanitizer's encodings of the two markers."""
+        marked = self.sanitized_form(make_marker(literal.text))
+        plain = self.sanitized_form(control_marker())
+        if marked is None or plain is None:
+            return False
+        prefix, p_end, c_end = diff_region(probe, control)
+        start, marked_end, plain_end = diff_region(marked, plain)
+        return (
+            probe[prefix:p_end] == marked[start:marked_end]
+            and control[prefix:c_end] == plain[start:plain_end]
+        )
+
+    def _check_liveness(self, endpoint: str) -> None:
+        """Show the sanitizer at work on `endpoint` before any verdict there relies on it.
+
+        Only where the run asks for the sanitizer and the endpoint is one it
+        covers, and once per endpoint. The positive control is the endpoint's
+        user text (LIVENESS_CHANNELS) spelling the model's end-of-turn token, a
+        member of the engine's control set: it must come back as text, in the
+        sanitizer's own encoding (swap-sanitized). Anything else stops the run.
+        """
+        backend = self._need_backend()
+        if not backend.sanitizer_requested or not backend.endpoint_covered(endpoint):
+            return
+        if endpoint not in self.liveness:
+            self.liveness[endpoint] = self._positive_control(endpoint)
+        result = self.liveness[endpoint]
+        if not result["passed"]:
+            raise SanitizerNotAppliedError(
+                f"sanitizer not applied on {endpoint}: {result['reason']}"
+            )
+
+    def _positive_control(self, endpoint: str) -> dict[str, Any]:
+        """The positive control's result on `endpoint`; passed says the sanitizer applied.
+
+        cross_check names the check of its control and of its probe, as far as each got,
+        as a channel's entries name theirs: the engine's list counts these checks too.
+        """
+        channel_id = LIVENESS_CHANNELS.get(endpoint)
+        literal = _end_of_turn(self._backend_facts())
+        control_set = self._control_set()
+        checks: dict[str, str] = {}
+        result: dict[str, Any] = {
+            "channel": channel_id,
+            "literal": None if literal is None else literal.text,
+            "id": None if literal is None else literal.id,
+            "verdict": None,
+            "shape": None,
+            "passed": False,
+            "cross_check": checks,
+        }
+        if channel_id is None:
+            return {**result, "reason": "seamcheck has no positive control for this endpoint"}
+        if control_set is None:
+            return {**result, "reason": "the engine reports no control set"}
+        if literal is None or literal.id not in control_set:
+            reason = "the engine names no end-of-turn token in its control set"
+            return {**result, "reason": reason}
+        channel = _CHANNELS_BY_ID[channel_id]
+        marker = make_marker(literal.text)
+        control = self.observe(channel, control_marker())
+        if not control.ok:
+            return {**result, "verdict": ERROR, "reason": f"its control failed: {control.error}"}
+        checks["control"] = self.cross_check(
+            channel,
+            control_marker(),
+            control.tokens,
+            reported=control.reported_prompt_tokens,
+            status=control.http_status,
+        )
+        probe = self.observe(channel, marker)
+        if not probe.ok:
+            verdict = REJECTED if probe.refused else ERROR
+            return {
+                **result,
+                "verdict": verdict,
+                "reason": f"it came back {verdict}: {probe.error}",
+            }
+        checks["probe"] = self.cross_check(
+            channel,
+            marker,
+            probe.tokens,
+            reported=probe.reported_prompt_tokens,
+            status=probe.http_status,
+        )
+        verdict, _, _ = judge(
+            probe.tokens, control.tokens, literal, self.detokenize, self.special_ids
+        )
+        shape = None
+        if verdict != NOT_RENDERED:
+            shape = self.shape(
+                probe.tokens, control.tokens, literal, verdict=verdict, sanitized=True
+            )
+        passed = verdict == TEXT and shape == SWAP_SANITIZED
+        result.update(verdict=verdict, shape=shape, passed=passed)
+        if not passed:
+            result["reason"] = f"{literal.text} came back {verdict}, shape {shape}"
+        return result
+
+    def _sanitizer_effective(self, endpoint: str) -> bool:
+        """Asked for, covering the endpoint, and shown at work there by its positive control."""
+        backend = self.backend
+        if backend is None or not backend.sanitizer_requested:
+            return False
+        if not backend.endpoint_covered(endpoint):
+            return False
+        result = self.liveness.get(endpoint)
+        return result is not None and result.get("passed") is True
+
+    def _in_control_set(self, literal: Literal) -> bool | None:
+        """Whether the literal is in the engine's control set; None where that is unknown."""
+        if literal.id is None:
+            return False  # the negative control is in no vocabulary
+        control_set = self._control_set()
+        return None if control_set is None else literal.id in control_set
+
+    def _label(self, entry: dict[str, Any], channel: Channel, literal: Literal) -> None:
+        """Add an observation's label (labels.py) and the evidence it rests on.
+
+        The negative control is never labelled: a control-token verdict there
+        means the method is broken, which no label explains.
+        """
+        sanitized = self._sanitizer_effective(channel.endpoint)
+        in_control_set = self._in_control_set(literal)
+        entry["label"] = (
+            None
+            if literal.id is None
+            else label_for(
+                entry["verdict"],
+                sanitizer_effective=sanitized,
+                raw_prompt=channel.raw_prompt,
+                placement=channel.placement,
+                in_control_set=in_control_set,
+            )
+        )
+        entry["evidence"] = {
+            "placement": channel.placement,
+            "in_control_set": in_control_set,
+            "sanitizer_effective": sanitized,
+        }
+
+    def _run_channel_backend(self, channel: Channel, literals: list[Literal]) -> dict[str, Any]:
+        """run_channel through the backend: every observation is cross-checked and labelled.
+
+        Unlike a slot run, a control that drifts stops the run (ControlDriftError):
+        the engine renders the same body the same way, unless its template reads
+        the clock.
+        """
+        self._check_liveness(channel.endpoint)
+        control = self.observe(channel, control_marker())
+        record: dict[str, Any] = {
+            "id": channel.id,
+            "endpoint": channel.endpoint,
+            "field": channel.field,
+            "raw_prompt": channel.raw_prompt,
+            "control": _observation_record(control),
+            "probes": [],
+        }
+        if control.ok:
+            record["control"]["cross_check"] = self.cross_check(
+                channel,
+                control_marker(),
+                control.tokens,
+                reported=control.reported_prompt_tokens,
+                status=control.http_status,
+            )
+        for literal in literals:
+            record["probes"].append(self._probe(channel, literal, control))
+        if control.ok:
+            again = self.observe(channel, control_marker())
+            same = again.ok and again.tokens == control.tokens
+            record["control"]["repeat_same"] = same
+            record["control"]["repeat_reported_cached_tokens"] = again.reported_cached_tokens
+            if not same:
+                why = (
+                    "the control changed during the run"
+                    if again.ok
+                    else f"the repeated control failed: {again.error}"
+                )
+                for entry in record["probes"]:
+                    # An error verdict takes no label. The label it had stays beside
+                    # the verdict it had, and its evidence still embargoes a leak.
+                    entry["verdict_before_drift"] = entry["verdict"]
+                    entry["label_before_drift"] = entry["label"]
+                    entry["verdict"] = ERROR
+                    entry["error"] = why
+                    entry["label"] = None
+                raise ControlDriftError(f"channel {channel.id}: {why}", record)
+        return record
+
+    def _probe_backend(
+        self, channel: Channel, literal: Literal, control: Observation
+    ) -> dict[str, Any]:
+        marker = make_marker(literal.text)
+        entry: dict[str, Any] = {"literal": literal.text, "id": literal.id, "type": literal.type}
+        if not control.ok:
+            entry.update(verdict=ERROR, error="control request failed")
+        else:
+            probe = self.observe(channel, marker)
+            if probe.ok:
+                self._judge_backend(entry, channel, literal, probe, control)
+            else:
+                entry.update(
+                    verdict=REJECTED if probe.refused else ERROR,
+                    status=probe.status,
+                    error=probe.error,
+                    **_backend_detail(probe),
+                )
+        self._label(entry, channel, literal)
+        return entry
+
+    def _judge_backend(
+        self,
+        entry: dict[str, Any],
+        channel: Channel,
+        literal: Literal,
+        probe: Observation,
+        control: Observation,
+    ) -> None:
+        """_probe's verdict and record fields for a probe a backend observed."""
+        verdict, injected, spelling = judge(
+            probe.tokens, control.tokens, literal, self.detokenize, self.special_ids
+        )
+        prefix, p_end, c_end = diff_region(probe.tokens, control.tokens)
+        if verdict != NOT_RENDERED:
+            entry["shape"] = self.shape(
+                probe.tokens,
+                control.tokens,
+                literal,
+                verdict=verdict,
+                sanitized=self._sanitizer_effective(channel.endpoint),
+            )
+        entry["verdict"] = verdict
+        if spelling is not None:
+            entry["spelling"] = spelling
+        entry.update(
+            injected=injected,
+            prompt_tokens=len(probe.tokens),
+            reported_prompt_tokens=probe.reported_prompt_tokens,
+            reported_cached_tokens=probe.reported_cached_tokens,
+            prompt_ids_sha256=tokens_sha256(probe.tokens),
+            diff_at=prefix,
+            probe_ids=probe.tokens[prefix:p_end][:_MID_KEEP],
+            control_ids=control.tokens[prefix:c_end][:_MID_KEEP],
+            excerpt=excerpt(probe.rendered),
+            **_backend_detail(probe),
+        )
+        if max(p_end, c_end) - prefix > _MID_KEEP:
+            entry["window_truncated"] = True
+        if verdict == ALTERED or entry.get("shape") == RESIDUE:
+            # Reading aids: for residue, the escaped markers around the token.
+            entry["probe_text"] = self.detokenize(probe.tokens[prefix:p_end][:_MID_KEEP])
+            entry["control_text"] = self.detokenize(control.tokens[prefix:c_end][:_MID_KEEP])
+        entry["cross_check"] = self.cross_check(
+            channel,
+            make_marker(literal.text),
+            probe.tokens,
+            reported=probe.reported_prompt_tokens,
+            status=probe.http_status,
+        )
+
+    def facts(self) -> dict[str, Any]:
+        """What a backend run measured of its engine, for the record's engine block.
+
+        sanitizer: whether the run asked for it, and per endpoint its positive
+        control's result (liveness). cross_check: per endpoint, the names of the
+        cross-checks its observations went through, the positive control's included.
+        """
+        requested = self.backend is not None and self.backend.sanitizer_requested
+        return {
+            "sanitizer": {
+                "requested": requested,
+                "liveness": {
+                    endpoint: {**r, "cross_check": dict(r["cross_check"])}
+                    for endpoint, r in self.liveness.items()
+                },
+            },
+            "cross_check": {endpoint: list(n) for endpoint, n in self.cross_checks.items()},
+        }
+
+
+def _backend_detail(obs: Observation) -> dict[str, Any]:
+    """What an observation made through a backend adds to its record: the HTTP status, and
+    why the engine refused the request or its template failed. Nothing for a slot's."""
+    out: dict[str, Any] = {}
+    if obs.http_status is not None:
+        out["http_status"] = obs.http_status
+    if obs.rejected is not None:
+        out["rejected"] = dict(obs.rejected)
+    if obs.failed is not None:
+        out["failed"] = dict(obs.failed)
+    return out
+
 
 def _observation_record(obs: Observation) -> dict[str, Any]:
     if not obs.ok:
-        return {"ok": False, "status": obs.status, "error": obs.error}
+        return {"ok": False, "status": obs.status, "error": obs.error, **_backend_detail(obs)}
     return {
         "ok": True,
         "prompt_tokens": len(obs.tokens),
@@ -734,6 +1354,7 @@ def _observation_record(obs: Observation) -> dict[str, Any]:
         # next to a long hex value as a leaked credential.
         "prompt_ids_sha256": tokens_sha256(obs.tokens),
         "excerpt": excerpt(obs.rendered),
+        **_backend_detail(obs),
     }
 
 
@@ -747,19 +1368,26 @@ def rebuild_probe_tokens(control_tokens: list[int], probe: dict[str, Any]) -> li
 
 
 def tokenizer_table(prober: Prober, literals: list[Literal]) -> list[dict[str, Any]]:
-    """How the server tokenizes each literal on its own, with and without special parsing."""
+    """How the server tokenizes each literal on its own, with and without special parsing.
+
+    A run that asks a backend's engine for its sanitizer also keeps how the
+    sanitizer encodes the literal after a space, as it sits in a marker
+    (sanitized_after_space; None where the engine refuses to sanitize it).
+    """
+    sanitized = prober.backend is not None and prober.backend.sanitizer_requested
     rows = []
     for lit in literals:
-        rows.append(
-            {
-                "literal": lit.text,
-                "id": lit.id,
-                "type": lit.type,
-                "parse_special": prober.tokenize(lit.text, parse_special=True),
-                "no_parse_special": prober.tokenize(lit.text, parse_special=False),
-                "as_text_after_space": prober.text_form(lit),
-            }
-        )
+        row: dict[str, Any] = {
+            "literal": lit.text,
+            "id": lit.id,
+            "type": lit.type,
+            "parse_special": prober.tokenize(lit.text, parse_special=True),
+            "no_parse_special": prober.tokenize(lit.text, parse_special=False),
+            "as_text_after_space": prober.text_form(lit),
+        }
+        if sanitized:
+            row["sanitized_after_space"] = prober.sanitized_form(" " + lit.text)
+        rows.append(row)
     return rows
 
 
@@ -829,16 +1457,19 @@ def family_record(fam: Family) -> dict[str, Any]:
     }
 
 
-def check_same_model(rows: list[dict[str, Any]]) -> None:
+def check_same_model(
+    rows: list[dict[str, Any]], *, hint: str = "pass the .gguf file the server loaded"
+) -> None:
     """Every special literal must be one token, with the file's ID, on the server.
 
     Verdicts compare IDs taken from the model file with IDs the server
     produced. If the file is not the server's model, a real injection would be
-    reported as text, so the run stops instead.
+    reported as text, so the run stops instead. `hint` ends the error's message:
+    what the user should pass instead.
     """
     for row in rows:
         if row["id"] is not None and row["parse_special"] != [row["id"]]:
             raise ModelMismatchError(
                 f"{row['literal']} is token {row['id']} in the model file but tokenizes to "
-                f"{row['parse_special']} on the server: pass the .gguf file the server loaded"
+                f"{row['parse_special']} on the server: {hint}"
             )

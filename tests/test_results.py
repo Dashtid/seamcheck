@@ -1,5 +1,10 @@
-"""The committed run records and tracked files: well formed, sane, and free of local detail."""
+"""The committed run records and tracked files: well formed, sane, and free of local detail.
 
+The rules are functions, so that schema 2 records run_probe makes over the fakes are held to
+them too, for each prompt source, beside the committed schema 1 records.
+"""
+
+import ipaddress
 import json
 import math
 import re
@@ -10,17 +15,32 @@ from pathlib import Path
 
 import pytest
 
-from seamcheck.client import is_loopback_host
+from seamcheck import cli, disclosure
+from seamcheck.backend import APPLY_TEMPLATE, COUNT, CROSS_CHECKS, SKIPPED_NO_COUNT, Sent
+from seamcheck.gate import FROM_LIBRARY, FROM_SERVE_CAPTURE, FROM_SLOT_FILE, PROMPT_SOURCES
+from seamcheck.labels import (
+    DICT_KEY,
+    KEY_OBJECT,
+    LABELS,
+    LEAK,
+    OUTSIDE_CONTROL_SET,
+    PLACEMENTS,
+    label_for,
+)
 from seamcheck.markers import NEGATIVE_CONTROL
 from seamcheck.ollama_channels import json_escaped_channels
 from seamcheck.ollama_lab import GO_TEMPLATE, NATIVE, PORT_PLACEHOLDER, lab_env
 from seamcheck.probe import (
     ALTERED,
     CONTROL_TOKEN,
+    ERROR,
     JSON_ESCAPED,
     NOT_RENDERED,
     NOT_SUPPORTED_STATUS,
     RAW,
+    RESIDUE,
+    SKIPPED_NOT_SENDABLE,
+    SWAP_SANITIZED,
     TEXT,
     VERDICTS,
     not_served,
@@ -46,22 +66,42 @@ PREDATES_CACHED_AND_SPELLING = frozenset({FIRST})
 # the channels not served for the model; every later record carries both.
 PREDATES_FAMILIES = frozenset({FIRST, *OLLAMA_PAIR})
 OLLAMA = "Ollama"
+# The record schemas seamcheck writes: 0.1 wrote 1.
+SCHEMAS = frozenset({1, 2})
 
 # Local paths, on decoded strings (one backslash is one backslash): a drive
-# path, a user home in either slash style, a UNC share, WSL's share and mounts,
-# and anything under a home's .ssh.
+# path, a user home in either slash style, a UNC share, WSL's share in either
+# slash style and its mounts, a Unix system folder, and anything under a
+# home's .ssh.
 LOCAL = re.compile(
     r"(?<![A-Za-z0-9])[A-Za-z]:[\\/](?![\\/])"
     r"|[\\/]Users[\\/]"
     r"|/home/(?!runner/)[^/\s]"
     r"|(?<![\\])\\\\[A-Za-z0-9][\w$.-]*\\"
-    r"|//wsl(?:\$|\.localhost)/"
+    r"|[\\/]{2}wsl(?:\$|\.localhost)"
     r"|(?<![\w.])/mnt/[a-z]/"
+    r"|(?<![\w.])/(?:root|opt|srv|tmp|var)/"
     r"|~[\\/]\.ssh",
     re.IGNORECASE,
 )
-# /props fields that can carry a local path or a secret.
-BANNED_KEYS = {"model_path", "model_alias", "connect_code", "ui_settings", "media_marker"}
+# /props fields that can carry a local path or a secret, and the backend's: a
+# captured prompt's file, the snapshot's folder, a Hugging Face token.
+BANNED_KEYS = {
+    "model_path",
+    "model_alias",
+    "connect_code",
+    "ui_settings",
+    "media_marker",
+    "capture",
+    "snapshot_path",
+    "hf_token",
+}
+# Local paths tracked tests hold on purpose, each in the one file that needs it: a
+# fake server's model path that a record must drop, and a URL the client refuses.
+SYNTHETIC_PATHS = {
+    "tests/_build.py": ("/srv/private/model.gguf",),
+    "tests/test_client.py": ("file:///tmp/x",),
+}
 
 
 def _walk(value, keys):
@@ -99,27 +139,143 @@ def test_the_ollama_records_are_committed():
     assert [walk_premises_missing(record) for record in records] == [None, None]
 
 
+def prompt_source(record):
+    """Where the record's token IDs come from (gate.PROMPT_SOURCES); schema 1 holds a slot's."""
+    if record["schema"] == 1:
+        assert "prompt_ids" not in record["engine"]
+        return FROM_SLOT_FILE
+    source = record["engine"]["prompt_ids"]["source"]
+    assert source in PROMPT_SOURCES, source
+    return source
+
+
+def _ipv4_loopback(host):
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:  # a name, or nothing
+        return False
+    return address.version == 4 and address.is_loopback
+
+
+def check_base_url(source, base_url):
+    """The library has no server and so no address; any other engine has an IPv4 loopback one."""
+    if source == FROM_LIBRARY:
+        assert base_url is None, base_url
+        return
+    assert isinstance(base_url, str), base_url
+    assert _ipv4_loopback(urllib.parse.urlsplit(base_url).hostname or ""), base_url
+
+
+def check_no_local_detail(record):
+    """Assert no string, value or key, holds a local path, no key is one that can, and the
+    address is loopback. Schema 2 keys maps by file name, which must never be a path."""
+    keys: list[str] = []
+    for text in _walk(record, keys):
+        assert not LOCAL.search(text), f"local path in {text[:80]!r}"
+    for key in keys:
+        assert not LOCAL.search(key), f"local path in the key {key[:80]!r}"
+    assert not BANNED_KEYS & set(keys)
+    check_base_url(prompt_source(record), record["run"]["base_url"])
+
+
 @pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
 def test_record_has_no_local_detail(path):
-    keys: list[str] = []
-    record = _load(path)
-    for text in _walk(record, keys):
-        assert not LOCAL.search(text), f"{path.name}: local path in {text[:80]!r}"
-    assert not BANNED_KEYS & set(keys)
-    host = urllib.parse.urlsplit(record["run"]["base_url"]).hostname or ""
-    assert is_loopback_host(host)
+    check_no_local_detail(_load(path))
 
 
-@pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
-def test_record_is_sane(path):
-    record = _load(path)
-    assert record["schema"] == 1
+def allowed_cross_checks(record):
+    """What an entry's cross_check may say: a slot run's render matched; a backend's check
+    (backend.CROSS_CHECKS) passed, or was skipped for a text it may not send back or, a
+    count check, for an answer other than HTTP 200, which reports no prompt length."""
+    if prompt_source(record) == FROM_SLOT_FILE:
+        return {"match"}
+    return {*CROSS_CHECKS, SKIPPED_NOT_SENDABLE, SKIPPED_NO_COUNT}
+
+
+EVIDENCE_KEYS = {"placement", "in_control_set", "sanitizer_effective"}
+
+
+def evidence_label(probe, raw_prompt, where):
+    """The label labels.label_for gives an observation over its evidence and the verdict it
+    had before any drift; None for the negative control or an observation without evidence."""
+    evidence = probe.get("evidence")
+    if probe["literal"] == NEGATIVE_CONTROL or evidence is None:
+        return None
+    assert isinstance(evidence, dict) and set(evidence) == EVIDENCE_KEYS, where
+    assert evidence["placement"] in PLACEMENTS, where
+    assert isinstance(evidence["sanitizer_effective"], bool), where
+    in_control_set = evidence["in_control_set"]
+    assert isinstance(in_control_set, bool) or (
+        in_control_set is None and not evidence["sanitizer_effective"]
+    ), where
+    return label_for(
+        probe.get("verdict_before_drift", probe["verdict"]),
+        sanitizer_effective=evidence["sanitizer_effective"],
+        raw_prompt=raw_prompt,
+        placement=evidence["placement"],
+        in_control_set=in_control_set,
+    )
+
+
+def check_observation(record, probe, where, raw_prompt=False):
+    """Assert an observation's window shape and label agree with its verdict and evidence.
+
+    swap-sanitized is the sanitizer's own encoding of a spelling that arrived as text, so it
+    needs the sanitizer in effect; residue is a marked value printed with its markers, so it
+    goes with the label leak. A label is one of labels.LABELS, on a real spelling's
+    control-token verdict where the sanitizer was in effect, and it is the one label_for
+    gives over the observation's evidence and its channel's `raw_prompt`. A drift leaves
+    the label None and keeps it in label_before_drift. Schema 1 has none of these.
+    """
+    verdict = probe.get("verdict_before_drift", probe["verdict"])
+    drifted = "verdict_before_drift" in probe
+    evidence = probe.get("evidence")
+    effective = isinstance(evidence, dict) and evidence.get("sanitizer_effective") is True
+    shape = probe.get("shape")
+    if shape == SWAP_SANITIZED:
+        assert effective and verdict == TEXT, where
+    elif shape == RESIDUE:
+        assert probe.get("label_before_drift" if drifted else "label") == LEAK, where
+    elif verdict in (CONTROL_TOKEN, TEXT):
+        # Nothing around the marker changed: the window is its own tokens.
+        assert shape == "swap", where
+    if record["schema"] == 1:
+        assert not {"label", "label_before_drift", "evidence"} & set(probe), where
+        return
+    label = probe.get("label")
+    if label is not None:
+        assert label in LABELS and effective, where
+        assert probe["verdict"] == CONTROL_TOKEN and probe["literal"] != NEGATIVE_CONTROL, where
+    expected = evidence_label(probe, raw_prompt, where)
+    stored = (label, probe.get("label_before_drift"))
+    assert stored == ((None, expected) if drifted else (expected, None)), where
+
+
+def check_channel_labels(record, channel):
+    """A backend run's channel counts its observations' labels; any other channel has none."""
+    if not any("label" in probe for probe in channel["probes"]):
+        assert "labels" not in channel, channel["id"]
+        return
+    assert record["schema"] != 1, channel["id"]
+    counts = {name: sum(p.get("label") == name for p in channel["probes"]) for name in LABELS}
+    assert channel["labels"] == counts, channel["id"]
+
+
+def check_sane(record):
+    """Assert the run finished, its method's checks held, and each observation is consistent."""
+    assert record["schema"] in SCHEMAS
     assert "aborted" not in record["run"]
     summary = overall(record["channels"])
     assert summary["negative_control_clean"] is True
     assert summary["controls_stable"] is True
+    cross_checks = allowed_cross_checks(record)
     held = [h["text"] for h in record["held_back"]]
     for channel in record["channels"]:
+        check_channel_labels(record, channel)
+        for probe in channel["probes"]:
+            check_observation(
+                record, probe, (channel["id"], probe["literal"]), channel["raw_prompt"]
+            )
         if not_served(channel):
             # The endpoint refused the control as not supported for the model,
             # so nothing more went through it, and each probe says why.
@@ -129,49 +285,140 @@ def test_record_is_sane(path):
         assert channel["control"]["ok"] is True, channel["id"]
         assert channel["control"]["repeat_same"] is True, channel["id"]
         if "cross_check" in channel["control"]:
-            assert channel["control"]["cross_check"] == "match", channel["id"]
+            assert channel["control"]["cross_check"] in cross_checks, channel["id"]
         for probe in channel["probes"]:
             where = (channel["id"], probe["literal"])
             assert probe["verdict"] in VERDICTS
             assert probe["literal"] not in held
             assert not any(h in (probe.get("excerpt") or "") for h in held)
             if "cross_check" in probe:
-                assert probe["cross_check"] == "match", where
-            if probe["verdict"] in (CONTROL_TOKEN, TEXT):
-                # Nothing around the marker changed: the window is its own tokens.
-                assert probe["shape"] == "swap", where
+                assert probe["cross_check"] in cross_checks, where
+    if record["schema"] != 1:
+        check_schema_2(record)
+
+
+def check_schema_2(record):
+    """Assert what a schema 2 record says of its run agrees with its observations.
+
+    A backend run records evidence for every observation. The engine names, per endpoint,
+    the checks its entries and its positive control went through, skipped ones left out; a
+    slot run's one check is its render (apply-template), which its entries record as
+    matched. Mode sanitizer:on goes with the sanitizer requested, and an observation with
+    the sanitizer in effect with a positive control that passed on its endpoint. The
+    disclosure lists exactly the leaks the evidence gives, in every state: none lists none,
+    and public keeps them listed.
+    """
+    engine = record["engine"]
+    source = prompt_source(record)
+    ran: dict[str, set[str]] = {}
+    leaks = []
+    if source != FROM_SLOT_FILE:
+        allowed = allowed_cross_checks(record)
+        for endpoint, result in engine["sanitizer"]["liveness"].items():
+            checks = result["cross_check"]
+            assert isinstance(checks, dict) and set(checks) <= {"control", "probe"}, endpoint
+            assert set(checks.values()) <= allowed, endpoint
+            ran.setdefault(endpoint, set()).update(set(checks.values()) & set(CROSS_CHECKS))
+    for channel in record["channels"]:
+        for entry in (channel["control"], *channel["probes"]):
+            if "cross_check" in entry:
+                names = ran.setdefault(channel["endpoint"], set())
+                if source == FROM_SLOT_FILE:
+                    names.add(APPLY_TEMPLATE)
+                elif entry["cross_check"] in CROSS_CHECKS:
+                    names.add(entry["cross_check"])
+        for probe in channel["probes"]:
+            where = (channel["id"], probe["literal"])
+            if source != FROM_SLOT_FILE:
+                assert set(probe.get("evidence") or ()) == EVIDENCE_KEYS, where
+            if (probe.get("evidence") or {}).get("sanitizer_effective") is True:
+                liveness = engine["sanitizer"]["liveness"].get(channel["endpoint"]) or {}
+                assert liveness.get("passed") is True, where
+            if evidence_label(probe, channel["raw_prompt"], where) == LEAK:
+                leaks.append({"channel": channel["id"], "literal_id": probe.get("id")})
+    recorded = engine["prompt_ids"]["cross_check"]
+    for names in recorded.values():
+        assert len(set(names)) == len(names) and set(names) <= set(CROSS_CHECKS), names
+    assert {endpoint: set(names) for endpoint, names in recorded.items()} == {
+        endpoint: names for endpoint, names in ran.items() if names
+    }
+    if source != FROM_SLOT_FILE:
+        requested = engine["sanitizer"]["requested"]
+        assert isinstance(requested, bool) and (engine["mode"] == "sanitizer:on") is requested
+    assert record["disclosure"]["leaks"] == leaks
 
 
 @pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
-def test_every_probe_token_list_rebuilds_to_its_hash(path):
-    record = _load(path)
+def test_record_is_sane(path):
+    check_sane(_load(path))
+
+
+def check_count(source, entry, count, where):
+    """Assert an entry holding `count` prompt IDs carries the count its source reports.
+
+    A slot's server reports the prompt's length with every answer, and serve with
+    every answer it gave (HTTP 200); the library reports none.
+    """
+    reported = entry["reported_prompt_tokens"]
+    if source == FROM_LIBRARY:
+        assert reported is None, where
+    elif source == FROM_SERVE_CAPTURE and entry.get("http_status") != 200:
+        assert reported in (None, count), where
+    else:
+        assert reported == count, where
+
+
+def check_prompt_ids(record):
+    """Assert each prompt the record holds rebuilds to its hash with the count its source
+    reports; return how many probe prompts were rebuilt."""
+    source = prompt_source(record)
+    if record["schema"] != 1:
+        named = None if source == FROM_LIBRARY else "reported_prompt_tokens"
+        assert record["engine"]["prompt_ids"]["count"] == named
     rebuilt = 0
     for channel in record["channels"]:
         if not_served(channel):
             continue  # its control was refused, so no prompt reached a slot
         control = channel["control"]
         assert tokens_sha256(control["tokens"]) == control["prompt_ids_sha256"], channel["id"]
-        assert len(control["tokens"]) == control["reported_prompt_tokens"], channel["id"]
+        check_count(source, control, len(control["tokens"]), channel["id"])
         for probe in channel["probes"]:
             if "prompt_ids_sha256" not in probe:
                 continue
             where = (channel["id"], probe["literal"])
             tokens = rebuild_probe_tokens(control["tokens"], probe)
             assert tokens_sha256(tokens) == probe["prompt_ids_sha256"], where
-            assert len(tokens) == probe["reported_prompt_tokens"], where
+            check_count(source, probe, len(tokens), where)
             rebuilt += 1
-    assert rebuilt > 0
+    return rebuilt
+
+
+@pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
+def test_every_probe_token_list_rebuilds_to_its_hash(path):
+    assert check_prompt_ids(_load(path)) > 0
+
+
+@pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
+def test_every_committed_record_is_publishable(path):
+    # Schema 1, or schema 2 in state none or public: nothing in it is held back.
+    assert disclosure.publish_refusal(_load(path)) is None
 
 
 def _hook_limit_kib():
-    """The size limit the commit hook puts on an added file, from the pre-commit config."""
+    """The size limit check-added-large-files puts on an added file: the --maxkb of its own
+    entry in the pre-commit config, read as text, or the hook's default of 500 KiB."""
     config = ROOT / ".pre-commit-config.yaml"
     if not config.is_file():
         pytest.skip("no pre-commit config")
-    match = re.search(r"--maxkb=(\d+)", config.read_text(encoding="utf-8"))
-    if match is None:
-        pytest.skip("the pre-commit config sets no size limit")
-    return int(match.group(1))
+    hook = re.search(
+        r"-\s+id:\s*check-added-large-files\b(.*?)(?=\n\s*-\s+(?:id|repo):|\Z)",
+        config.read_text(encoding="utf-8"),
+        re.DOTALL,
+    )
+    if hook is None:
+        pytest.skip("the pre-commit config runs no check-added-large-files")
+    limit = re.search(r"--maxkb\W+(\d+)", hook.group(1))
+    return 500 if limit is None else int(limit.group(1))
 
 
 @pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
@@ -514,10 +761,468 @@ def _tracked_text_files():
 
 
 def test_no_tracked_file_carries_a_local_path():
-    hits = [
-        f"{name}:{n}"
-        for name, text in _tracked_text_files()
-        for n, line in enumerate(text.splitlines(), 1)
-        if LOCAL.search(line)
-    ]
+    hits = []
+    for name, text in _tracked_text_files():
+        for n, line in enumerate(text.splitlines(), 1):
+            kept = line
+            for fragment in SYNTHETIC_PATHS.get(name, ()):
+                kept = kept.replace(fragment, "")
+            if LOCAL.search(kept):
+                hits.append(f"{name}:{n}")
     assert hits == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\\\\wsl.localhost\\distro\\x",
+        "at \\\\wsl$",
+        "//wsl.localhost/distro",
+        "//wsl$/distro",
+        "under /tmp/x",
+        "file:///var/lib/x",
+        "in /opt/x",
+        "at /root/x",
+        "on /srv/x",
+    ],
+)
+def test_local_catches_wsl_shares_and_unix_system_folders(text):
+    assert LOCAL.search(text)
+
+
+@pytest.mark.parametrize(
+    "text", ["/v1/chat/completions", "<work>/slots", "api/tmp/x", "a.b/var/x", "wsl$", "/optx/"]
+)
+def test_local_leaves_endpoints_and_relative_folders_alone(text):
+    assert not LOCAL.search(text)
+
+
+# --- schema 2 records made over the fakes ------------------------------------------
+
+
+def synthetic_record(tmp_path, kind):
+    """A schema 2 record of `kind`, as run_probe makes it over test_report_cli's fakes."""
+    import test_report_cli as made  # only these tests need the backend fakes
+
+    if kind == "slot":
+        return made._result(tmp_path)[0]
+    runs = {
+        "library-off": (made.LibraryEngine(), ["chat.user", "chat.system"], "off"),
+        "library-on": (
+            made.LibraryEngine(sanitize=True),
+            ["chat.user", "chat.tools.parameter.key", "kwargs.xml_tools.description"],
+            "on",
+        ),
+        "serve-default": (made.ServeEngine(), ["chat.user", "v1.completions.prompt"], "default"),
+        "serve-on": (
+            made.ServeEngine(sanitize=True),
+            ["chat.user", "responses.input.string", "v1.completions.prompt"],
+            "on",
+        ),
+        "leak": (made.LibraryEngine(sanitize=True), ["chat.tools.description"], "on"),
+    }
+    engine, channels, mode = runs[kind]
+    return made.backend_run(tmp_path, engine, channels, mode)
+
+
+@pytest.mark.parametrize("kind", ["slot", "library-off", "library-on", "serve-default", "serve-on"])
+def test_a_new_record_meets_every_rule_a_committed_one_does(tmp_path, kind):
+    record = synthetic_record(tmp_path, kind)
+    assert record["schema"] == 2
+    check_sane(record)
+    assert check_prompt_ids(record) > 0
+    check_no_local_detail(record)
+    check_negative_control(record)
+    assert record["summary"] == overall(record["channels"])
+    assert disclosure.publish_refusal(record) is None
+
+
+REFERENCE = "https://example.org/advisory"
+
+
+def test_a_leak_keeps_a_sane_record_out_of_the_repository(tmp_path):
+    record = synthetic_record(tmp_path, "leak")
+    check_sane(record)
+    assert check_prompt_ids(record) > 0
+    assert disclosure.publish_refusal(record) == "disclosure state embargoed, not public"
+    # Moved to public by hand, it keeps its leaks listed, and may be committed.
+    public = disclosure.mark_public(record, [REFERENCE])
+    check_sane(public)
+    assert disclosure.publish_refusal(public) is None
+
+
+def _made(tmp_path, kind):
+    """synthetic_record's `kind`, or leak-public: the leak record moved to public by hand."""
+    if kind == "leak-public":
+        return disclosure.mark_public(synthetic_record(tmp_path, "leak"), [REFERENCE])
+    return synthetic_record(tmp_path, kind)
+
+
+def _relabelled(record):
+    # A label swapped for another, with its channel's counts kept true to the labels.
+    for channel in record["channels"]:
+        for probe in channel["probes"]:
+            if probe.get("label") is not None and probe.get("shape") != RESIDUE:
+                other = next(name for name in LABELS if name != probe["label"])
+                channel["labels"][probe["label"]] -= 1
+                channel["labels"][other] += 1
+                probe["label"] = other
+                return
+    raise AssertionError("no label to swap")
+
+
+def _on_a_raw_prompt(record):
+    for channel in record["channels"]:
+        channel["raw_prompt"] = True
+
+
+def _without_evidence(record):
+    del record["channels"][0]["probes"][0]["evidence"]
+
+
+def _first_checks(record):
+    return next(iter(record["engine"]["prompt_ids"]["cross_check"].values()))
+
+
+def _a_check_no_entry_records(record):
+    names = _first_checks(record)
+    names.append(next(name for name in CROSS_CHECKS if name not in names))
+
+
+def _a_check_named_twice(record):
+    names = _first_checks(record)
+    names.append(names[0])
+
+
+def _no_checks(record):
+    record["engine"]["prompt_ids"]["cross_check"].clear()
+
+
+def _checks_of_an_endpoint_not_probed(record):
+    record["engine"]["prompt_ids"]["cross_check"]["/v1/completions"] = [COUNT]
+
+
+def _mode_on(record):
+    record["engine"]["mode"] = "sanitizer:on"
+
+
+def _sanitizer_requested(record):
+    record["engine"]["sanitizer"]["requested"] = True
+
+
+def _sanitizer_request_unknown(record):
+    record["engine"]["sanitizer"]["requested"] = None
+
+
+def _no_positive_control(record):
+    record["engine"]["sanitizer"]["liveness"].clear()
+
+
+def _positive_control_failed(record):
+    for result in record["engine"]["sanitizer"]["liveness"].values():
+        result["passed"] = False
+
+
+def _positive_control_check_unknown(record):
+    for result in record["engine"]["sanitizer"]["liveness"].values():
+        result["cross_check"]["control"] = "guessed"
+
+
+def _no_leak_listed(record):
+    record["disclosure"]["leaks"] = []
+
+
+def _another_leak_listed(record):
+    record["disclosure"]["leaks"][0] = {**record["disclosure"]["leaks"][0], "channel": "chat.user"}
+
+
+def _a_leak_listed_twice(record):
+    record["disclosure"]["leaks"].append(record["disclosure"]["leaks"][0])
+
+
+@pytest.mark.parametrize(
+    "kind, change",
+    [
+        ("library-on", _relabelled),
+        ("leak", _on_a_raw_prompt),
+        ("library-off", _without_evidence),
+        ("serve-default", _without_evidence),
+        ("library-off", _a_check_no_entry_records),
+        ("serve-on", _a_check_no_entry_records),
+        ("library-off", _a_check_named_twice),
+        ("library-off", _no_checks),
+        ("library-off", _checks_of_an_endpoint_not_probed),
+        ("library-off", _mode_on),
+        ("library-off", _sanitizer_requested),
+        ("library-on", _sanitizer_request_unknown),
+        ("library-on", _no_positive_control),
+        ("serve-on", _positive_control_failed),
+        ("serve-on", _positive_control_check_unknown),
+        ("leak", _no_leak_listed),
+        ("leak-public", _no_leak_listed),
+        ("leak-public", _another_leak_listed),
+        ("leak-public", _a_leak_listed_twice),
+    ],
+    ids=[
+        "label-not-its-evidence",
+        "label-on-a-raw-prompt-channel",
+        "library-observation-without-evidence",
+        "serve-observation-without-evidence",
+        "library-check-no-entry-records",
+        "serve-check-no-entry-records",
+        "check-named-twice",
+        "checks-of-no-endpoint",
+        "checks-of-an-endpoint-not-probed",
+        "mode-on-without-the-sanitizer",
+        "sanitizer-without-mode-on",
+        "sanitizer-request-unknown",
+        "no-positive-control",
+        "positive-control-failed",
+        "positive-control-check-unknown",
+        "embargoed-listing-no-leak",
+        "public-listing-no-leak",
+        "public-listing-another-leak",
+        "public-listing-a-leak-twice",
+    ],
+)
+def test_a_new_record_the_rules_refuse(tmp_path, kind, change):
+    record = _made(tmp_path, kind)
+    check_sane(record)
+    change(record)
+    with pytest.raises(AssertionError):
+        check_sane(record)
+
+
+def test_the_positive_controls_checks_count_as_run(tmp_path):
+    import test_report_cli as made  # only these tests need the backend fakes
+
+    def fail_tools(body, sent):
+        # A request with tools fails at the template; the positive control sends none.
+        if "tools" in body:
+            return Sent(failed={"kind": "TypeError", "message": "the template failed"})
+        return sent
+
+    engine = made.ServeEngine(sanitize=True, answer=fail_tools)
+    record = made.backend_run(tmp_path, engine, ["chat.tools.description"], "on")
+    channel = record["channels"][0]
+    assert not any("cross_check" in e for e in (channel["control"], *channel["probes"]))
+    liveness = record["engine"]["sanitizer"]["liveness"][channel["endpoint"]]
+    assert liveness["passed"] is True
+    assert record["engine"]["prompt_ids"]["cross_check"] == {
+        channel["endpoint"]: sorted(set(liveness["cross_check"].values()))
+    }
+    check_schema_2(record)  # check_sane refuses it: the channel's control failed
+    liveness["cross_check"].clear()
+    with pytest.raises(AssertionError):
+        check_schema_2(record)
+
+
+def test_a_local_path_in_a_key_is_local_detail(tmp_path):
+    record = synthetic_record(tmp_path, "library-off")
+    check_no_local_detail(record)
+    # A map keyed by file name, keyed by a path instead; no value holds one.
+    record["model"]["snapshot_files"] = {"/home/someone/snapshot/tokenizer.json": "0" * 64}
+    with pytest.raises(AssertionError, match="local path in the key"):
+        check_no_local_detail(record)
+
+
+def test_the_writers_size_warning_is_the_commit_hooks_limit():
+    # cli._write warns of a record over RECORD_LIMIT_KIB because the hook would refuse it.
+    assert cli.RECORD_LIMIT_KIB == _hook_limit_kib()
+
+
+def test_the_new_records_show_each_shape_and_label_the_rules_judge(tmp_path):
+    seen = set()
+    for kind in ("library-on", "leak"):
+        record = synthetic_record(tmp_path / kind, kind)
+        seen |= {(p.get("shape"), p["label"]) for c in record["channels"] for p in c["probes"]}
+    shapes, labels = {shape for shape, _ in seen}, {label for _, label in seen}
+    assert {SWAP_SANITIZED, RESIDUE} <= shapes
+    assert set(LABELS) <= labels
+
+
+EFFECTIVE = {"placement": "value", "in_control_set": True, "sanitizer_effective": True}
+NOT_EFFECTIVE = {**EFFECTIVE, "sanitizer_effective": False}
+KEY = {**EFFECTIVE, "placement": KEY_OBJECT}
+OUTSIDE = {**EFFECTIVE, "in_control_set": False}
+
+
+def _observation(verdict, shape="swap", label=None, evidence=EFFECTIVE, literal="<a>"):
+    return {
+        "literal": literal,
+        "verdict": verdict,
+        "shape": shape,
+        "label": label,
+        "evidence": evidence,
+    }
+
+
+def _drifted(probe, label_before_drift=None):
+    """`probe` after its channel's control drifted: an error, its label kept beside its verdict."""
+    return {
+        **probe,
+        "verdict": ERROR,
+        "verdict_before_drift": probe["verdict"],
+        "label": None,
+        "label_before_drift": label_before_drift,
+    }
+
+
+def _bare(verdict, **fields):
+    """An observation as a slot run or seamcheck 0.1 writes it: no label, no evidence."""
+    return {"literal": "<a>", "verdict": verdict, "shape": "swap", **fields}
+
+
+@pytest.mark.parametrize(
+    "probe, raw_prompt",
+    [
+        (_observation(TEXT, SWAP_SANITIZED), False),
+        (_observation(CONTROL_TOKEN, RESIDUE, LEAK), False),
+        (_observation(CONTROL_TOKEN, "swap", DICT_KEY, KEY), False),
+        (_observation(CONTROL_TOKEN, "swap", OUTSIDE_CONTROL_SET, OUTSIDE), False),
+        (_observation(CONTROL_TOKEN, evidence=NOT_EFFECTIVE), False),
+        (_observation(CONTROL_TOKEN, evidence={**NOT_EFFECTIVE, "in_control_set": None}), False),
+        (_observation(TEXT, evidence=NOT_EFFECTIVE), False),
+        (_observation(TEXT, literal=NEGATIVE_CONTROL), False),
+        (_observation(CONTROL_TOKEN), True),
+        (_drifted(_observation(CONTROL_TOKEN, RESIDUE), LEAK), False),
+        (_drifted(_observation(CONTROL_TOKEN), LEAK), False),
+        (_drifted(_observation(CONTROL_TOKEN, evidence=KEY), DICT_KEY), False),
+        (_drifted(_observation(TEXT)), False),
+        (_bare(CONTROL_TOKEN), False),
+    ],
+    ids=[
+        "swap-sanitized",
+        "residue-leak",
+        "dict-key",
+        "outside-control-set",
+        "control-token-without-sanitizer",
+        "control-set-unknown-without-sanitizer",
+        "text-without-sanitizer",
+        "negative-control",
+        "control-token-on-a-raw-prompt",
+        "drifted-residue-leak",
+        "drifted-leak",
+        "drifted-dict-key",
+        "drifted-text",
+        "slot-run-without-evidence",
+    ],
+)
+def test_an_observation_the_rules_accept(probe, raw_prompt):
+    check_observation({"schema": 2}, probe, "probe", raw_prompt)
+
+
+@pytest.mark.parametrize(
+    "schema, probe, raw_prompt",
+    [
+        (2, _observation(TEXT, SWAP_SANITIZED, evidence=NOT_EFFECTIVE), False),
+        (2, _observation(CONTROL_TOKEN, SWAP_SANITIZED), False),
+        (2, _observation(CONTROL_TOKEN, RESIDUE), False),
+        (2, _observation(CONTROL_TOKEN, RESIDUE, DICT_KEY), False),
+        (2, _observation(TEXT, "irregular"), False),
+        (2, _observation(CONTROL_TOKEN, "swap", "limit:other"), False),
+        (2, _observation(CONTROL_TOKEN, "swap", LEAK, NOT_EFFECTIVE), False),
+        (2, _observation(TEXT, "swap", LEAK), False),
+        (2, _observation(CONTROL_TOKEN, "swap", LEAK, literal=NEGATIVE_CONTROL), False),
+        (2, _observation(CONTROL_TOKEN), False),
+        (2, _observation(CONTROL_TOKEN, "swap", DICT_KEY), False),
+        (2, _observation(CONTROL_TOKEN, "swap", OUTSIDE_CONTROL_SET), False),
+        (2, _observation(CONTROL_TOKEN, "swap", LEAK, KEY), False),
+        (2, _observation(CONTROL_TOKEN, "swap", LEAK, OUTSIDE), False),
+        (2, _observation(CONTROL_TOKEN, "swap", LEAK), True),
+        (2, {**_drifted(_observation(CONTROL_TOKEN), LEAK), "label": LEAK}, False),
+        (2, _drifted(_observation(CONTROL_TOKEN)), False),
+        (2, _drifted(_observation(CONTROL_TOKEN), DICT_KEY), False),
+        (2, _drifted(_observation(TEXT, literal=NEGATIVE_CONTROL), LEAK), False),
+        (2, {**_observation(CONTROL_TOKEN, "swap", LEAK), "label_before_drift": LEAK}, False),
+        (2, _observation(TEXT, evidence={**EFFECTIVE, "placement": "elsewhere"}), False),
+        (
+            2,
+            _observation(TEXT, evidence={"placement": "value", "sanitizer_effective": True}),
+            False,
+        ),
+        (2, _observation(TEXT, evidence={**EFFECTIVE, "in_control_set": None}), False),
+        (2, _observation(TEXT, evidence={**EFFECTIVE, "sanitizer_effective": 1}), False),
+        (2, _observation(TEXT, evidence=["value"]), False),
+        (1, _observation(CONTROL_TOKEN), False),
+        (1, _bare(CONTROL_TOKEN, evidence=NOT_EFFECTIVE), False),
+        (1, _bare(ERROR, verdict_before_drift=CONTROL_TOKEN, label_before_drift=None), False),
+    ],
+    ids=[
+        "swap-sanitized-without-sanitizer",
+        "swap-sanitized-control-token",
+        "residue-unlabelled",
+        "residue-not-leak",
+        "text-irregular",
+        "unknown-label",
+        "label-without-sanitizer",
+        "label-on-text",
+        "label-on-negative-control",
+        "no-label-where-the-evidence-gives-leak",
+        "dict-key-label-on-a-value",
+        "outside-control-set-label-inside-it",
+        "leak-label-on-a-dict-key",
+        "leak-label-outside-the-control-set",
+        "leak-label-on-a-raw-prompt",
+        "drifted-keeping-its-label",
+        "drifted-without-the-label-it-had",
+        "drifted-with-another-label",
+        "drifted-negative-control-labelled",
+        "label-before-drift-without-a-drift",
+        "evidence-with-an-unknown-placement",
+        "evidence-without-in-control-set",
+        "evidence-control-set-unknown-with-sanitizer",
+        "evidence-sanitizer-effective-not-a-bool",
+        "evidence-not-an-object",
+        "schema-1-label",
+        "schema-1-evidence",
+        "schema-1-label-before-drift",
+    ],
+)
+def test_an_observation_the_rules_refuse(schema, probe, raw_prompt):
+    with pytest.raises(AssertionError):
+        check_observation({"schema": schema}, probe, "probe", raw_prompt)
+
+
+@pytest.mark.parametrize(
+    "source, status, reported, allowed",
+    [
+        (FROM_SLOT_FILE, None, 5, True),
+        (FROM_SLOT_FILE, None, None, False),
+        (FROM_SLOT_FILE, None, 4, False),
+        (FROM_SERVE_CAPTURE, 200, 5, True),
+        (FROM_SERVE_CAPTURE, 200, None, False),
+        (FROM_SERVE_CAPTURE, 500, None, True),
+        (FROM_SERVE_CAPTURE, 500, 4, False),
+        (FROM_LIBRARY, None, None, True),
+        (FROM_LIBRARY, None, 5, False),
+    ],
+)
+def test_the_count_rule_follows_the_prompt_source(source, status, reported, allowed):
+    entry = {"reported_prompt_tokens": reported, "http_status": status}
+    if allowed:
+        check_count(source, entry, 5, "entry")
+    else:
+        with pytest.raises(AssertionError):
+            check_count(source, entry, 5, "entry")
+
+
+@pytest.mark.parametrize(
+    "source, base_url, allowed",
+    [
+        (FROM_LIBRARY, None, True),
+        (FROM_LIBRARY, "http://127.0.0.1:8790", False),
+        (FROM_SERVE_CAPTURE, "http://127.0.0.1:8790", True),
+        (FROM_SLOT_FILE, "http://127.0.0.2:9931", True),
+        (FROM_SLOT_FILE, None, False),
+        (FROM_SERVE_CAPTURE, "http://localhost:8790", False),
+        (FROM_SERVE_CAPTURE, "http://[::1]:8790", False),
+        (FROM_SLOT_FILE, "<remote>", False),
+    ],
+)
+def test_the_address_rule_follows_the_prompt_source(source, base_url, allowed):
+    if allowed:
+        check_base_url(source, base_url)
+    else:
+        with pytest.raises(AssertionError):
+            check_base_url(source, base_url)

@@ -1,19 +1,33 @@
-"""seamcheck check on the command line: exit codes, the three outputs, and bad input."""
+"""seamcheck check and disclose on the command line: exit codes, outputs, and bad input."""
 
 import json
 from pathlib import Path
 
 import pytest
-from test_gate import make_channel, make_record, unserved_channel, write_record
+from test_gate import (
+    REFERENCE,
+    make_channel,
+    make_labelled_channel,
+    make_record,
+    make_record_2,
+    unserved_channel,
+    write_record,
+)
 
+from seamcheck import cli, disclosure
 from seamcheck.cli import build_parser, main
 from seamcheck.probe import CONTROL_TOKEN, TEXT
 
+BANNER = (
+    "disclosure {state}, not public: keep the record, this output and any SARIF from it "
+    "private until seamcheck disclose marks it public"
+)
 
-def _records(tmp_path):
-    clean = make_record(make_channel("chat.user", [("<a>", TEXT)]))
-    found = make_record(make_channel("chat.user", [("<a>", CONTROL_TOKEN)]))
-    stopped = make_record(make_channel("chat.user", [("<a>", TEXT)]), aborted="stopped")
+
+def _records(tmp_path, make=make_record):
+    clean = make(make_channel("chat.user", [("<a>", TEXT)]))
+    found = make(make_channel("chat.user", [("<a>", CONTROL_TOKEN)]))
+    stopped = make(make_channel("chat.user", [("<a>", TEXT)]), aborted="stopped")
     return {
         name: str(write_record(tmp_path, record, f"{name}.json"))
         for name, record in (("clean", clean), ("found", found), ("stopped", stopped))
@@ -29,6 +43,53 @@ def test_the_exit_code_says_clean_findings_or_incomplete(tmp_path, capsys):
     assert main(["check", paths["clean"], paths["stopped"]]) == 2
     assert main(["check", paths["stopped"], paths["found"], paths["clean"]]) == 1
     assert capsys.readouterr().out.rstrip().endswith("result: findings (exit 1)")
+
+
+def test_a_schema_2_record_exits_as_a_schema_1_record_does(tmp_path, capsys):
+    paths = _records(tmp_path, make_record_2)
+    assert main(["check", paths["clean"]]) == 0
+    assert main(["check", paths["found"]]) == 1
+    assert main(["check", paths["stopped"]]) == 2
+    assert main(["check", paths["stopped"], paths["found"], paths["clean"]]) == 1
+    # Nothing in them is held back, so no output opens with a banner.
+    assert "disclosure" not in capsys.readouterr().out
+
+
+def test_a_record_not_public_yet_is_judged_under_a_banner(tmp_path, capsys):
+    path = write_record(tmp_path, make_record_2(make_labelled_channel()), "held.json")
+    assert main(["check", str(path)]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith(f"[!] {path}: {BANNER.format(state='embargoed')}\n[-] {path}: ")
+    assert out.rstrip().endswith("result: findings (exit 1)")
+    assert main(["check", str(path), "--markdown"]) == 1
+    assert capsys.readouterr().out.startswith("## seamcheck: findings\n\n> [!CAUTION]\n> ")
+
+
+def test_summary_names_each_record_not_public_yet_under_its_table(tmp_path, capsys):
+    held = _held(tmp_path)
+    reported = disclosure.mark_reported(make_record_2(make_labelled_channel()), "2026-12-08")
+    reported_path = write_record(tmp_path, reported, "reported.json")
+    clean = write_record(tmp_path, make_record_2(make_channel()), "clean.json")
+    assert main(["summary", str(held)]) == 0
+    out, err = capsys.readouterr()
+    assert "disclosure" not in out
+    assert err == f"[!] {held}: {BANNER.format(state='embargoed')}\n"
+    assert main(["summary", str(clean), str(reported_path), str(held)]) == 0
+    assert capsys.readouterr().err == (
+        f"[!] {reported_path}: {BANNER.format(state='reported')}\n"
+        f"[!] {held}: {BANNER.format(state='embargoed')}\n"
+    )
+    assert main(["summary", str(clean)]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_allow_takes_the_hugging_face_channel_ids(tmp_path, capsys):
+    channel = make_channel("kwargs.xml_tools.description", [("<a>", CONTROL_TOKEN)])
+    path = str(write_record(tmp_path, make_record_2(channel)))
+    assert main(["check", path]) == 1
+    assert main(["check", path, "--allow", "kwargs.xml_tools.description"]) == 0
+    assert main(["check", path, "--allow", "v1.completions.prompt,chat.user"]) == 1
+    capsys.readouterr()
 
 
 def test_allow_accepts_known_channels_only(tmp_path, capsys):
@@ -134,14 +195,34 @@ def test_a_record_that_probed_no_spelling_cannot_pass(tmp_path, capsys):
     assert "[!] no SARIF written: the check is incomplete" in captured.err
 
 
+def _without_disclosure():
+    record = make_record_2(make_channel())
+    del record["disclosure"]
+    return record
+
+
 @pytest.mark.parametrize(
     "content",
     [
         json.dumps({"tool": {"name": "other"}, "schema": 1, "channels": [{}]}),
         "not json",
         json.dumps(make_record({**make_channel(), "probes": [{"literal": "<a>"}]})),
+        json.dumps({**make_record(make_channel()), "schema": 3}),
+        json.dumps(_without_disclosure()),
+        json.dumps(make_record_2(make_labelled_channel(), state="none")),
+        json.dumps(make_record_2(make_labelled_channel(observations=(("<a>", TEXT, "leak"),)))),
+        json.dumps(make_record(make_labelled_channel())),
     ],
-    ids=["another-tool", "not-json", "probe-without-verdict"],
+    ids=[
+        "another-tool",
+        "not-json",
+        "probe-without-verdict",
+        "schema-3",
+        "schema-2-without-disclosure",
+        "none-with-a-leak",
+        "label-on-text",
+        "label-in-schema-1",
+    ],
 )
 def test_a_file_that_is_not_a_seamcheck_record_exits_2(tmp_path, capsys, content):
     path = tmp_path / "other.json"
@@ -188,5 +269,143 @@ def test_check_parser_defaults():
         None,
         False,
     )
+    assert args.allow_embargoed is False
     with pytest.raises(SystemExit):
         build_parser().parse_args(["check"])
+
+
+# --- disclose ------------------------------------------------------------------------
+
+OTHER_REFERENCE = "https://example.org/issues/2"
+
+
+def _held(folder, name="held.json"):
+    """An embargoed record, written as seamcheck writes records."""
+    folder.mkdir(parents=True, exist_ok=True)
+    return write_record(folder, make_record_2(make_labelled_channel()), name)
+
+
+def test_disclose_moves_a_record_to_reported_then_to_public(tmp_path, capsys):
+    path = _held(tmp_path)
+    if disclosure.inside_git_worktree(path):
+        pytest.skip("the temporary folder is inside a git work tree")
+    leaks = json.loads(path.read_text(encoding="utf-8"))["disclosure"]["leaks"]
+    assert main(["disclose", str(path), "--reported", "2026-12-08"]) == 0
+    assert capsys.readouterr().err == f"[+] {path}: disclosure reported\n"
+    text = path.read_text(encoding="utf-8")
+    record = json.loads(text)
+    assert record["disclosure"] == {
+        "state": "reported",
+        "leaks": leaks,
+        "reported": "2026-12-08",
+        "references": [],
+    }
+    # Rewritten in place, as seamcheck writes records, and judged under its new state.
+    assert text == cli._dump(record) + "\n"
+    assert main(["check", str(path)]) == 1
+    assert capsys.readouterr().out.startswith(f"[!] {path}: {BANNER.format(state='reported')}")
+    argv = ["disclose", str(path), "--public", REFERENCE, "--public", OTHER_REFERENCE]
+    assert main(argv) == 0
+    disclosed = json.loads(path.read_text(encoding="utf-8"))["disclosure"]
+    assert (disclosed["state"], disclosed["reported"]) == ("public", "2026-12-08")
+    assert disclosed["references"] == [REFERENCE, OTHER_REFERENCE]
+    assert main(["check", str(path)]) == 1
+    assert capsys.readouterr().out.startswith(f"[-] {path}: ")
+    assert [p.name for p in tmp_path.iterdir()] == ["held.json"]
+
+
+def test_an_embargoed_record_can_go_public_at_once(tmp_path, capsys):
+    path = _held(tmp_path)
+    assert main(["disclose", str(path), "--public", REFERENCE]) == 0
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert record["disclosure"]["state"] == "public"
+    assert record["disclosure"]["reported"] is None
+    assert disclosure.publishable(record)
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize(
+    "step, message",
+    [
+        (["--reported", "2026-13-01"], "not a YYYY-MM-DD date: '2026-13-01'"),
+        (["--reported", "yesterday"], "not a YYYY-MM-DD date: 'yesterday'"),
+        (["--public", "http://example.org/a"], "not an https URL: 'http://example.org/a'"),
+    ],
+)
+def test_disclose_refuses_a_bad_date_or_reference(tmp_path, capsys, step, message):
+    path = _held(tmp_path)
+    before = path.read_bytes()
+    assert main(["disclose", str(path), *step]) == 2
+    assert capsys.readouterr().err == f"[-] {path}: {message}\n"
+    assert path.read_bytes() == before
+
+
+def test_disclose_moves_only_a_record_that_is_held(tmp_path, capsys):
+    v1 = write_record(tmp_path, make_record(make_channel()), "v1.json")
+    assert main(["disclose", str(v1), "--reported", "2026-12-08"]) == 2
+    err = capsys.readouterr().err
+    assert (
+        err
+        == f"[-] {v1}: a record becomes reported only from embargoed; this is in no known state\n"
+    )
+    clean = write_record(tmp_path, make_record_2(make_channel()), "clean.json")
+    assert main(["disclose", str(clean), "--public", REFERENCE]) == 2
+    err = capsys.readouterr().err
+    assert err.endswith("a record becomes public only from embargoed or reported; this is none\n")
+    public = write_record(tmp_path, make_record_2(make_labelled_channel(), state="public"))
+    assert main(["disclose", str(public), "--reported", "2026-12-08"]) == 2
+    assert capsys.readouterr().err.endswith("; this is public\n")
+    assert main(["disclose", str(tmp_path / "missing.json"), "--reported", "2026-12-08"]) == 2
+    assert capsys.readouterr().err == f"[-] {tmp_path / 'missing.json'}: no such file\n"
+    unknown = make_labelled_channel(observations=(("<a>", CONTROL_TOKEN, "limit:other"),))
+    odd = write_record(tmp_path, make_record_2(unknown, state="embargoed"), "odd.json")
+    before = odd.read_bytes()
+    assert main(["disclose", str(odd), "--reported", "2026-12-08"]) == 2
+    assert capsys.readouterr().err.endswith(
+        ": an observation has a label seamcheck does not write\n"
+    )
+    assert odd.read_bytes() == before
+
+
+def test_disclose_inside_a_git_work_tree_writes_only_a_publishable_record(tmp_path, capsys):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    path = _held(repo / "results")
+    before = path.read_bytes()
+    assert main(["disclose", str(path), "--reported", "2026-12-08"]) == 2
+    assert capsys.readouterr().err == (
+        f"[-] {path}: disclosure state reported, not public: it is not written inside a git "
+        "work tree\n"
+    )
+    assert path.read_bytes() == before
+    assert main(["disclose", str(path), "--public", REFERENCE]) == 0
+    assert json.loads(path.read_text(encoding="utf-8"))["disclosure"]["state"] == "public"
+    capsys.readouterr()
+
+
+def test_disclose_leaves_the_record_whole_when_the_rewrite_fails(tmp_path, capsys, monkeypatch):
+    path = _held(tmp_path)
+    before = path.read_bytes()
+
+    def refuse(source, target):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(cli.os, "replace", refuse)
+    assert main(["disclose", str(path), "--public", REFERENCE]) == 2
+    assert capsys.readouterr().err == f"[-] could not rewrite {path}: Permission denied\n"
+    assert path.read_bytes() == before
+    assert [p.name for p in tmp_path.iterdir()] == ["held.json"]
+
+
+def test_disclose_takes_exactly_one_step():
+    parser = build_parser()
+    for argv in (
+        ["disclose", "r.json"],
+        ["disclose", "r.json", "--reported", "2026-12-08", "--public", REFERENCE],
+        ["disclose", "--reported", "2026-12-08"],
+    ):
+        with pytest.raises(SystemExit) as info:
+            parser.parse_args(argv)
+        assert info.value.code == 2
+    args = parser.parse_args(["disclose", "r.json", "--public", "a", "--public", "b"])
+    assert (args.record, args.reported, args.public) == ("r.json", None, ["a", "b"])

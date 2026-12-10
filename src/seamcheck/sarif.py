@@ -7,6 +7,9 @@ every supplied hash that differs from its own, so a result brings one only when
 its channel has no line of its own (several channels' ids on one line). The
 seamcheck/v1 fingerprint is a stable identity for other SARIF readers. Text from
 a record cannot form an embedded link in a message.
+
+The rules say how seamcheck reads each engine's record of the prompt, for the
+prompt sources of the records judged (gate.PROMPT_SOURCES).
 """
 
 from __future__ import annotations
@@ -17,12 +20,24 @@ import json
 import re
 import urllib.parse
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .gate import EXIT_CODES, ChannelResult, Evaluation, overall_outcome, safe
+from .disclosure import NONE
+from .gate import (
+    EXIT_CODES,
+    FROM_LIBRARY,
+    FROM_SERVE_CAPTURE,
+    FROM_SLOT_FILE,
+    PROMPT_SOURCES,
+    ChannelResult,
+    Evaluation,
+    overall_outcome,
+    safe,
+)
+from .labels import LABELS
 
 SCHEMA_URI = (
     "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json"
@@ -43,9 +58,34 @@ _LINK_END = re.compile(r"(\\*)\](?=\()")
 
 _HOW = (
     "How seamcheck knows: it sends each special-token spelling of the model as text inside a "
-    "marker, saves the server's slot after the request, and reads the token IDs the server "
-    "held for the prompt from the saved file. It never judges a server by its version number."
+    "marker and reads the token IDs from the engine's record of the prompt."
 )
+# What the engine's record of the prompt is, by prompt source: at length for the
+# help, and in a few words for the control-token rule's full description.
+RECORD_OF_THE_PROMPT = {
+    FROM_SLOT_FILE: "For llama-server and Ollama, that record is the server's slot, saved after "
+    "each request and read back from the saved file.",
+    FROM_LIBRARY: "For the transformers library, that record is the list of token IDs "
+    "`apply_chat_template` returns for the request.",
+    FROM_SERVE_CAPTURE: "For `transformers serve`, that record is the list of token IDs serve "
+    "hands its model for the request, captured while it runs.",
+}
+RECORD_IN_SHORT = {
+    FROM_SLOT_FILE: "the server's saved slot",
+    FROM_LIBRARY: "the token IDs the library returns",
+    FROM_SERVE_CAPTURE: "the token IDs serve hands its model, captured",
+}
+_NEVER = "It never judges an engine by its version number."
+
+
+def _sources(sources: Iterable[str]) -> list[str]:
+    """The prompt sources given, once each, in PROMPT_SOURCES order; a slot's for none."""
+    given = set(sources)
+    return [source for source in PROMPT_SOURCES if source in given] or [FROM_SLOT_FILE]
+
+
+def _how(sources: Iterable[str]) -> str:
+    return " ".join((_HOW, *(RECORD_OF_THE_PROMPT[s] for s in _sources(sources)), _NEVER))
 
 
 def _rule(
@@ -64,8 +104,11 @@ def _rule(
     }
 
 
-def rules() -> list[dict[str, Any]]:
-    """The run's three rules, in RULE_IDS order."""
+def rules(sources: Iterable[str] = (FROM_SLOT_FILE,)) -> list[dict[str, Any]]:
+    """The run's three rules, in RULE_IDS order, for records of the prompt sources given."""
+    named = _sources(sources)  # read once: `sources` may be an iterator
+    how = _how(named)
+    short = ", ".join(RECORD_IN_SHORT[s] for s in named)
     return [
         _rule(
             CONTROL_RULE,
@@ -73,15 +116,15 @@ def rules() -> list[dict[str, Any]]:
             "Special-token spellings sent as text in this request field reached the model as "
             "the token IDs of those special tokens. Text that a user, a tool or a document puts "
             "in the field can then end a turn, open a new turn under another role, or forge a "
-            "tool call. seamcheck reads the token IDs the server held for each request from the "
-            "server's slot save; it never judges a server by its version number.",
+            "tool call. seamcheck reads the token IDs of each request from the engine's record "
+            f"of the prompt ({short}); it never judges an engine by its version number.",
             "\n\n".join(
                 (
                     "What it means: special-token spellings sent as text in this request field, "
                     "such as `<|im_end|>`, reached the model as the token IDs of those special "
                     "tokens. Text that a user, a tool or a document puts in the field can then "
                     "end a turn, open a new turn under another role, or forge a tool call.",
-                    _HOW,
+                    how,
                     "What to do: keep text from users, tools and documents from reaching this "
                     "field with special-token spellings intact. Escape or reject those spellings "
                     "before the request, or use a server option that tokenizes message text "
@@ -109,7 +152,7 @@ def rules() -> list[dict[str, Any]]:
                     "did not arrive as its token ID, but the prompt around it changed as well. "
                     "The chat template or the server rewrote the text around the spelling, so "
                     "seamcheck could not confirm that it stayed text.",
-                    _HOW,
+                    how,
                     "What to do: look at this channel's probes in the record. A probe with the "
                     "verdict `altered` keeps the token IDs of the part of the prompt that "
                     "changed and, where the server could turn them back into text, "
@@ -135,7 +178,7 @@ def rules() -> list[dict[str, Any]]:
                     "What it means: this endpoint takes a whole prompt from its caller and "
                     "parses special tokens in it by design. The caller already controls every "
                     "token, so special-token spellings arrive here as their IDs.",
-                    _HOW,
+                    how,
                     "What to do: expose this endpoint only to callers trusted with the whole "
                     "prompt. seamcheck reports it as a note and does not fail the check on it.",
                 )
@@ -176,8 +219,13 @@ def build_sarif(
         records.append(_record_entry(evaluation, uri))
     allowed = sorted({safe(c.id) for e in evaluations for c in e.accepted})
     exit_code = EXIT_CODES[overall_outcome(evaluations)]
+    driver: dict[str, Any] = {
+        "name": "seamcheck",
+        "semanticVersion": __version__,
+        "rules": rules(e.source for e in evaluations),
+    }
     run = {
-        "tool": {"driver": {"name": "seamcheck", "semanticVersion": __version__, "rules": rules()}},
+        "tool": {"driver": driver},
         "invocations": [{"executionSuccessful": True, "exitCode": exit_code}],
         "results": results,
         "properties": {"records": records, "allowed": allowed},
@@ -265,13 +313,20 @@ def _control_token(
 ) -> dict[str, Any]:
     field, endpoint = _in_message(channel.field), _in_message(channel.endpoint)
     spellings = [f"{_in_message(text)} ({number})" for text, number in channel.as_ids]
+    labels = {name: channel.labels[name] for name in LABELS if channel.labels[name]}
+    named = ", ".join(f"{name} {count}" for name, count in labels.items())
     message = (
         f"Text in {field} of {endpoint} becomes control tokens: "
         f"{len(channel.as_ids)} of {channel.spellings} special-token spellings arrived as their "
-        f"token IDs. Spellings: {_examples(spellings)}{_record_note(evaluation)}."
+        f"token IDs. Spellings: {_examples(spellings)}"
+        f"{f'; labels: {named}' if labels else ''}{_record_note(evaluation)}."
     )
     listed = [{"text": safe(text), "id": number} for text, number in channel.as_ids]
-    return _result(CONTROL_RULE, evaluation, channel, uri, line, message, listed)
+    result = _result(CONTROL_RULE, evaluation, channel, uri, line, message, listed)
+    if labels:
+        # Why each spelling arrived as its ID where the engine's sanitizer was in effect.
+        result["properties"]["labels"] = labels
+    return result
 
 
 def _prompt_altered(
@@ -375,4 +430,7 @@ def _record_entry(evaluation: Evaluation, uri: str) -> dict[str, Any]:
     if model:
         entry["model"] = model
     entry["outcome"] = evaluation.outcome
+    if evaluation.disclosure != NONE:
+        # Only a check run with --allow-embargoed writes SARIF for a record not public yet.
+        entry["disclosure"] = evaluation.disclosure
     return entry

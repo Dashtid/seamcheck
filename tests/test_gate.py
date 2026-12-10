@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import Counter
 
 import pytest
 from _build import FakeServer
@@ -9,6 +10,7 @@ from test_results import FIRST, OLLAMA_PAIR, ROOT, THIRD
 
 from seamcheck import cli
 from seamcheck.channels import CHANNEL_IDS, CHAT, select
+from seamcheck.disclosure import EMBARGOED, NONE, PUBLIC, REPORTED
 from seamcheck.gate import (
     BROKEN_COMPARISON,
     CLEAN,
@@ -16,12 +18,16 @@ from seamcheck.gate import (
     CONTROL_FAILED,
     EXIT_CODES,
     FINDINGS,
+    FROM_LIBRARY,
+    FROM_SLOT_FILE,
     INCOMPLETE,
     MARKDOWN_LIMIT,
     NEGATIVE_CONTROL_FAILED,
     NO_NEGATIVE_CONTROL,
     NO_SPELLINGS,
+    PROMPT_SOURCES,
     SUPPORTED_SCHEMA,
+    SUPPORTED_SCHEMAS,
     ChannelResult,
     Evaluation,
     RecordError,
@@ -33,11 +39,14 @@ from seamcheck.gate import (
     render_text,
     safe,
 )
+from seamcheck.hf_channels import HF_CHANNEL_IDS
+from seamcheck.labels import DICT_KEY, LEAK, OUTSIDE_CONTROL_SET
 from seamcheck.markers import NEGATIVE_CONTROL, Literal
 from seamcheck.ollama_channels import OLLAMA_CHANNEL_IDS
 from seamcheck.probe import ALTERED, CONTROL_TOKEN, ERROR, NOT_RENDERED, REJECTED, TEXT, Prober
 
 NATIVE, GO_TEMPLATE = OLLAMA_PAIR
+REFERENCE = "https://example.org/advisories/1"
 
 
 def make_channel(
@@ -99,6 +108,69 @@ def make_record(*channels, aborted=None, engine=None, model=None):
     }
 
 
+# Evidence that gives each label on a control-token verdict (labels.label_for), and
+# evidence that gives none: the sanitizer was not in effect.
+EVIDENCE = {
+    LEAK: {"placement": "value", "in_control_set": True, "sanitizer_effective": True},
+    DICT_KEY: {"placement": "key-object", "in_control_set": True, "sanitizer_effective": True},
+    OUTSIDE_CONTROL_SET: {
+        "placement": "value",
+        "in_control_set": False,
+        "sanitizer_effective": True,
+    },
+}
+NO_LABEL_EVIDENCE = {"placement": "value", "in_control_set": True, "sanitizer_effective": False}
+
+
+def make_labelled_channel(
+    channel_id="chat.user",
+    observations=(("<a>", CONTROL_TOKEN, LEAK), ("<b>", TEXT, None)),
+    **options,
+):
+    """make_channel's channel for (literal, verdict, label) triples, as a backend run labels
+    them: every observation carries a label, None where there is none, and evidence that
+    gives that label on a control-token verdict."""
+    channel = make_channel(
+        channel_id, [(text, verdict) for text, verdict, _ in observations], **options
+    )
+    tags = [tag for _, _, tag in observations]
+    for n, probe in enumerate(channel["probes"]):
+        tag = tags[n] if n < len(tags) else None
+        probe["label"] = tag
+        evidence = EVIDENCE.get(tag, NO_LABEL_EVIDENCE) if isinstance(tag, str) else None
+        probe["evidence"] = dict(evidence or NO_LABEL_EVIDENCE)
+    return channel
+
+
+def make_record_2(*channels, source=FROM_LIBRARY, state=None, **record):
+    """A schema 2 record holding `channels`, its token IDs from `source`.
+
+    Its disclosure block lists each observation labelled leak, which is each one
+    whose evidence gives leak in make_labelled_channel's channels; its state is
+    embargoed when there is one and none otherwise, or `state`.
+    """
+    made = {**make_record(*channels, **record), "schema": 2}
+    made["engine"] = {
+        **made["engine"],
+        "prompt_ids": {"source": source, "cross_check": {}, "count": None},
+    }
+    leaks = [
+        {"channel": c["id"], "literal_id": p.get("id")}
+        for c in made["channels"]
+        for p in c["probes"]
+        if p.get("label") == LEAK
+    ]
+    if state is None:
+        state = EMBARGOED if leaks else NONE
+    made["disclosure"] = {
+        "state": state,
+        "leaks": leaks,
+        "reported": "2026-12-01" if state == REPORTED else None,
+        "references": [REFERENCE] if state == PUBLIC else [],
+    }
+    return made
+
+
 def judged(*channels, allow=(), **record):
     return evaluate(make_record(*channels, **record), "run.json", frozenset(allow))
 
@@ -112,6 +184,20 @@ def write_record(directory, record, name="run.json"):
 
 def test_the_gate_reads_the_schema_seamcheck_writes():
     assert SUPPORTED_SCHEMA == cli.SCHEMA
+    assert SUPPORTED_SCHEMA in SUPPORTED_SCHEMAS
+    assert SUPPORTED_SCHEMAS == {1, 2}
+
+
+@pytest.mark.parametrize("make", [make_record, make_record_2], ids=["schema-1", "schema-2"])
+def test_either_schema_is_judged_alike(make):
+    clean = evaluate(make(make_channel("chat.user", [("<a>", TEXT)])), "run.json")
+    found = evaluate(make(make_channel("chat.user", [("<a>", CONTROL_TOKEN)])), "run.json")
+    stopped = evaluate(make(make_channel("chat.user", [("<a>", TEXT)]), aborted="x"), "run.json")
+    assert [e.outcome for e in (clean, found, stopped)] == [CLEAN, FINDINGS, INCOMPLETE]
+    for evaluation in (clean, found, stopped):
+        assert (evaluation.disclosure, evaluation.embargoed) == (NONE, False)
+        assert evaluation.source == (FROM_SLOT_FILE if make is make_record else FROM_LIBRARY)
+        assert evaluation.channels[0].labels == Counter()
 
 
 # --- outcomes -------------------------------------------------------------------
@@ -435,6 +521,9 @@ def test_a_channel_probed_on_a_server_that_does_not_serve_its_endpoint(tmp_path)
         b"\xff\xfe not utf-8",
         json.dumps({"tool": {"name": "other"}, "schema": 1, "channels": [{}]}).encode(),
         json.dumps({"schema": 1, "channels": [{}]}).encode(),
+        json.dumps({"tool": {"name": "seamcheck"}, "schema": 3, "channels": [{}]}).encode(),
+        json.dumps({"tool": {"name": "seamcheck"}, "schema": 2.0, "channels": [{}]}).encode(),
+        json.dumps({"tool": {"name": "seamcheck"}, "schema": "2", "channels": [{}]}).encode(),
         json.dumps({"tool": {"name": "seamcheck"}, "schema": 2, "channels": [{}]}).encode(),
         json.dumps({"tool": {"name": "seamcheck"}, "schema": True, "channels": [{}]}).encode(),
         json.dumps({"tool": {"name": "seamcheck"}, "schema": 1}).encode(),
@@ -447,7 +536,10 @@ def test_a_channel_probed_on_a_server_that_does_not_serve_its_endpoint(tmp_path)
         "not-utf8",
         "another-tool",
         "no-tool",
-        "schema-2",
+        "schema-3",
+        "schema-float",
+        "schema-text",
+        "schema-2-without-disclosure",
         "schema-true",
         "no-channels",
         "empty-channels",
@@ -523,10 +615,112 @@ def test_a_record_of_the_wrong_shape_raises_record_error(tmp_path, record):
         evaluate(loaded, "run.json")
 
 
+def test_a_newer_schema_is_refused_by_name(tmp_path):
+    record = {"tool": {"name": "seamcheck"}, "schema": 3, "channels": [{}]}
+    with pytest.raises(RecordError, match="not a schema 1 or 2 record, the ones this version"):
+        load_record(write_record(tmp_path, record))
+
+
+def _public_over_http():
+    record = make_record_2(make_labelled_channel(), state=PUBLIC)
+    record["disclosure"]["references"] = ["http://example.org/advisories/1"]
+    return record
+
+
+@pytest.mark.parametrize(
+    "record, message",
+    [
+        (
+            {**make_record(make_channel()), "disclosure": make_record_2()["disclosure"]},
+            "a schema 1 record holds no disclosure block",
+        ),
+        (_without(make_record_2(make_channel()), "disclosure"), "no disclosure state seamcheck"),
+        (make_record_2(make_channel(), state="draft"), "no disclosure state seamcheck writes"),
+        (make_record_2(make_labelled_channel(), state=NONE), "state none needs no leak"),
+        (_public_over_http(), "state public needs https references only"),
+    ],
+    ids=["schema-1-with-block", "no-block", "unknown-state", "none-with-a-leak", "public-http"],
+)
+def test_a_disclosure_block_seamcheck_does_not_write_is_refused(tmp_path, record, message):
+    with pytest.raises(RecordError, match=message):
+        load_record(write_record(tmp_path, record))
+    with pytest.raises(RecordError, match=message):
+        evaluate(record, "run.json")
+
+
+@pytest.mark.parametrize("prompt_ids", [None, {}, {"source": "slot"}, {"source": 1}, "slot-file"])
+def test_a_schema_2_record_names_a_prompt_source_seamcheck_writes(prompt_ids):
+    record = make_record_2(make_channel())
+    record["engine"]["prompt_ids"] = prompt_ids
+    with pytest.raises(RecordError, match="names no prompt source seamcheck writes"):
+        evaluate(record, "run.json")
+
+
+@pytest.mark.parametrize("source", PROMPT_SOURCES)
+def test_each_prompt_source_is_read(source):
+    assert evaluate(make_record_2(make_channel(), source=source), "run.json").source == source
+
+
+def _labelled_negative_control():
+    channel = make_labelled_channel()
+    channel["probes"][-1]["label"] = LEAK
+    return channel
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        make_record_2(
+            make_labelled_channel(observations=(("<a>", CONTROL_TOKEN, "limit:other"),)),
+            state=EMBARGOED,
+        ),
+        make_record_2(
+            make_labelled_channel(observations=(("<a>", CONTROL_TOKEN, 3),)), state=EMBARGOED
+        ),
+        make_record_2(make_labelled_channel(observations=(("<a>", TEXT, LEAK),)), state=EMBARGOED),
+        make_record_2(make_labelled_channel(observations=(("<a>", ERROR, LEAK),)), state=EMBARGOED),
+        make_record_2(_labelled_negative_control(), state=EMBARGOED),
+        make_record(make_labelled_channel(observations=(("<a>", CONTROL_TOKEN, DICT_KEY),))),
+    ],
+    ids=[
+        "unknown-label",
+        "label-not-text",
+        "label-on-text",
+        "label-on-error",
+        "label-on-negative-control",
+        "label-in-schema-1",
+    ],
+)
+def test_a_label_seamcheck_does_not_write_there_is_refused(record):
+    with pytest.raises(RecordError, match="has a label seamcheck does not write there"):
+        evaluate(record, "run.json")
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        make_record_2(
+            make_labelled_channel(observations=(("<a>", CONTROL_TOKEN, "limit:other"),)),
+            state=EMBARGOED,
+        ),
+        make_record_2(
+            make_labelled_channel(observations=(("<a>", CONTROL_TOKEN, ["leak"]),)),
+            state=EMBARGOED,
+        ),
+        make_record(make_labelled_channel(observations=(("<a>", CONTROL_TOKEN, DICT_KEY),))),
+    ],
+    ids=["unknown-label", "label-not-text", "label-in-schema-1"],
+)
+def test_reading_a_record_refuses_a_label_seamcheck_never_writes(tmp_path, record):
+    with pytest.raises(RecordError, match="an observation has a label seamcheck does not write"):
+        load_record(write_record(tmp_path, record))
+
+
 def test_every_channel_id_seamcheck_writes_is_read():
-    ids = list(dict.fromkeys(CHANNEL_IDS + OLLAMA_CHANNEL_IDS))
+    ids = list(dict.fromkeys(CHANNEL_IDS + OLLAMA_CHANNEL_IDS + HF_CHANNEL_IDS))
     evaluation = judged(*(make_channel(channel_id) for channel_id in ids))
     assert [c.id for c in evaluation.channels] == ids
+    assert set(HF_CHANNEL_IDS) <= set(ids)
 
 
 @pytest.mark.parametrize(
@@ -573,6 +767,16 @@ def test_a_label_skips_what_the_record_does_not_name():
     assert label({"engine": probed}) == "llama.cpp llama-server b9-x"
     assert label({"model": {"file": "m.gguf"}}) == "model m.gguf"
     assert label({"engine": "?", "model": []}) == ""
+
+
+def test_a_snapshot_record_is_labelled_by_its_repo_and_revision():
+    engine = {"name": "transformers", "version": "9.8.7", "mode": "sanitizer:on"}
+    model = {"repo": "example/toy-chat", "revision": "0123456789abcdef0123"}
+    assert label({"engine": engine, "model": model}) == (
+        "transformers 9.8.7 sanitizer:on, model example/toy-chat@0123456789ab"
+    )
+    assert label({"model": {"repo": "example/toy-chat"}}) == "model example/toy-chat"
+    assert label({"model": {"revision": "0123"}}) == ""
 
 
 # --- escaping ----------------------------------------------------------------------
@@ -747,6 +951,107 @@ def test_a_huge_summary_is_cut_below_the_limit():
     assert summary.endswith("`seamcheck check` without `--markdown` prints all of it.")
     # The text output is not cut.
     assert render_text([Evaluation("run.json", "", channels)]).count("x" * 2000) == 800
+
+
+def test_labels_are_counted_and_shown_beside_the_spellings():
+    observations = (
+        ("<a>", CONTROL_TOKEN, DICT_KEY),
+        ("<b>", CONTROL_TOKEN, LEAK),
+        ("<c>", TEXT, None),
+    )
+    partial = make_labelled_channel("chat.tools.parameter.key", observations)
+    full = make_labelled_channel("chat.user", (("<a>", CONTROL_TOKEN, OUTSIDE_CONTROL_SET),))
+    evaluation = evaluate(make_record_2(partial, full), "run.json")
+    assert [c.labels for c in evaluation.findings] == [
+        Counter({DICT_KEY: 1, LEAK: 1}),
+        Counter({OUTSIDE_CONTROL_SET: 1}),
+    ]
+    lines = render_text([evaluation]).split("\n")
+    assert lines[3].split()[2:] == [
+        "2", "of", "3", "(leak", "1,", "limit:dict-key", "1):", "<a>,", "<b>"
+    ]  # fmt: skip
+    assert lines[4].endswith("1 of 1 spellings (limit:outside-control-set 1)")
+    summary = render_markdown([evaluation])
+    assert "| 2 of 3 (leak 1, limit:dict-key 1): `<a>`, `<b>` |\n" in summary
+    assert (
+        "| `chat.user` | `/v1/chat/completions` | 1 of 1 (limit:outside-control-set 1) |" in summary
+    )
+
+
+def test_a_label_explains_a_finding_and_never_clears_it():
+    for tag in (LEAK, DICT_KEY, OUTSIDE_CONTROL_SET):
+        channel = make_labelled_channel(observations=(("<a>", CONTROL_TOKEN, tag),))
+        evaluation = evaluate(make_record_2(channel, state=PUBLIC), "run.json")
+        assert evaluation.outcome == FINDINGS
+        assert render_text([evaluation]).endswith("\nresult: findings (exit 1)")
+    # A label on a channel accepted with --allow fails nothing.
+    accepted = make_labelled_channel("chat.tool", (("<a>", CONTROL_TOKEN, DICT_KEY),))
+    record = make_record_2(accepted, make_channel("chat.user", [("<a>", TEXT)]))
+    assert evaluate(record, "run.json", frozenset({"chat.tool"})).outcome == CLEAN
+
+
+def test_a_drifted_channel_is_read_with_its_labels_beside_the_verdicts_it_had():
+    # A drift leaves each error without a label and keeps the label it had in
+    # label_before_drift. The gate reads label alone; the evidence keeps the embargo.
+    channel = make_labelled_channel(repeat_same=False)
+    for probe in channel["probes"]:
+        probe.update(
+            verdict_before_drift=probe["verdict"],
+            label_before_drift=probe["label"],
+            verdict=ERROR,
+            error="the control changed during the run",
+            label=None,
+        )
+    record = make_record_2(channel, state=EMBARGOED)
+    record["disclosure"]["leaks"] = [{"channel": "chat.user", "literal_id": 1000}]
+    evaluation = evaluate(record, "run.json")
+    assert evaluation.embargoed
+    assert evaluation.outcome == INCOMPLETE
+    assert evaluation.channels[0].labels == Counter()
+    record["disclosure"] = {**record["disclosure"], "state": NONE, "leaks": []}
+    with pytest.raises(RecordError, match="state none needs no leak"):
+        evaluate(record, "run.json")
+
+
+BANNER = (
+    "{path}: disclosure {state}, not public: keep the record, this output and any SARIF from "
+    "it private until {command} marks it public"
+)
+
+
+@pytest.mark.parametrize("state", [EMBARGOED, REPORTED])
+def test_a_record_not_public_yet_opens_the_output_with_a_banner(state):
+    held = evaluate(make_record_2(make_labelled_channel(), state=state), "held.json")
+    clean = judged(make_channel("chat.user", [("<a>", TEXT)]))
+    assert held.embargoed and held.disclosure == state
+    lines = render_text([clean, held]).split("\n")
+    assert lines[0] == "[!] " + BANNER.format(
+        path="held.json", state=state, command="seamcheck disclose"
+    )
+    assert lines[1].startswith("[+] run.json")
+    assert sum(line.startswith("[!] held.json: disclosure") for line in lines) == 1
+    blocks = render_markdown([clean, held]).split("\n\n")
+    assert blocks[0] == "## seamcheck: findings"
+    caution = BANNER.format(path="`held.json`", state=state, command="`seamcheck disclose`")
+    assert blocks[1] == f"> [!CAUTION]\n> {caution}."
+
+
+@pytest.mark.parametrize("state", [NONE, PUBLIC])
+def test_a_record_that_may_be_public_has_no_banner(state):
+    tag = DICT_KEY if state == NONE else LEAK
+    channel = make_labelled_channel(observations=(("<a>", CONTROL_TOKEN, tag),))
+    evaluation = evaluate(make_record_2(channel, state=state), "run.json")
+    assert not evaluation.embargoed
+    assert render_text([evaluation]).startswith("[-] run.json")
+    assert "CAUTION" not in render_markdown([evaluation])
+
+
+def test_a_banner_keeps_the_path_it_names_on_its_line():
+    held = evaluate(make_record_2(make_labelled_channel()), "\n::error::path ##[group]p")
+    for output in (render_text([held]), render_markdown([held])):
+        assert "##[" not in output
+        for line in output.split("\n"):
+            assert not line.lstrip().lstrip(">").lstrip().startswith("::"), line
 
 
 # --- the committed records ---------------------------------------------------------

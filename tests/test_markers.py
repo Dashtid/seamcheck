@@ -1,11 +1,16 @@
+import json
+
 import pytest
 
 from seamcheck.gguf import SpecialToken
+from seamcheck.markers import ADDED as HF_ADDED
 from seamcheck.markers import (
     CONTROL_WORD,
     END,
     FAMILY_MIN,
     NEGATIVE_CONTROL,
+    NEVER_SEND,
+    SANITIZER_MARKERS,
     START,
     Literal,
     check_sendable,
@@ -17,6 +22,7 @@ from seamcheck.markers import (
     make_marker,
     select_literals,
 )
+from seamcheck.markers import SPECIAL as HF_SPECIAL
 
 SPECIAL = [
     SpecialToken(10, "<|im_end|>", "CONTROL"),
@@ -159,3 +165,66 @@ def test_forbidden_strings_and_check():
     check_sendable('{"content": "seamcheck-start <|im_end|> seamcheck-end"}', forbidden)
     with pytest.raises(ValueError, match="image_pad"):
         check_sendable('{"content": "x <|image_pad|> y"}', forbidden)
+
+
+def test_whitespace_spellings_are_held_back_and_never_forbidden():
+    tokens = [
+        SpecialToken(20, "\n", HF_ADDED),
+        SpecialToken(21, "  ", HF_SPECIAL),
+        SpecialToken(22, "\t\n", "USER_DEFINED"),
+        SpecialToken(23, "<|turn|>", HF_SPECIAL),
+    ]
+    literals, held = select_literals(tokens)
+    assert [x.text for x in literals] == ["<|turn|>", NEGATIVE_CONTROL]
+    assert [hold_back_reason(t) for t in held] == ["empty or whitespace spelling"] * 3
+    # A whitespace spelling would match nearly every body.
+    assert forbidden_strings(held) == NEVER_SEND + SANITIZER_MARKERS
+
+
+def test_hugging_face_types_are_sent_like_gguf_ones():
+    tokens = [SpecialToken(30, "<|turn|>", HF_SPECIAL), SpecialToken(31, "<step>", HF_ADDED)]
+    literals, held = select_literals(tokens)
+    assert literals == [
+        Literal("<|turn|>", 30, HF_SPECIAL),
+        Literal("<step>", 31, HF_ADDED),
+        NEGATIVE,
+    ]
+    assert held == []
+
+
+def test_a_family_never_mixes_hugging_face_types():
+    special = _numbered(FAMILY_MIN, "<|lane_{}|>", 100, HF_SPECIAL)
+    added = _numbered(FAMILY_MIN, "<|lane_{}|>", 200, HF_ADDED)
+    _, families = group_families([*special, *added])
+    assert [(f.pattern, f.type, len(f.members)) for f in families] == [
+        ("<|lane_{n}|>", HF_SPECIAL, FAMILY_MIN),
+        ("<|lane_{n}|>", HF_ADDED, FAMILY_MIN),
+    ]
+
+
+def test_the_sanitizer_markers_are_never_sent():
+    forbidden = forbidden_strings([])
+    for marker in ("\U000f0000", "\U000f0001"):
+        assert marker in forbidden
+        body = json.dumps({"content": make_marker(marker)}, ensure_ascii=False)
+        with pytest.raises(ValueError, match="refusing to send"):
+            check_sendable(body, forbidden)
+        # Whatever the caller passes as forbidden.
+        with pytest.raises(ValueError, match="refusing to send"):
+            check_sendable(f"rendered {marker} text", ())
+
+
+def test_a_spelling_holding_a_sanitizer_marker_is_held_back():
+    tokens = [
+        SpecialToken(40, "<|a\U000f0000|>", HF_SPECIAL),
+        SpecialToken(41, "<|image\U000f0001|>", HF_SPECIAL),
+        SpecialToken(42, "<|b\U000f0001|>", "USER_DEFINED"),
+    ]
+    literals, held = select_literals(tokens, never_send=("<|b",))
+    assert literals == [NEGATIVE]
+    # v0.1's reasons come first for a spelling that has one.
+    assert [hold_back_reason(t, ("<|b",)) for t in held] == [
+        "contains a sanitizer marker, U+F0000 or U+F0001 (never sent)",
+        "name marks it as media (multimodal placeholder)",
+        "contains a media spelling of the engine (never sent)",
+    ]

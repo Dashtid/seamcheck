@@ -13,6 +13,11 @@ control request succeeded and tokenized the same before and after the probes.
 A gated channel that probed no spelling judged nothing, so it leaves the check
 incomplete.
 
+A label (labels.py) explains a control-token verdict where an engine's sanitizer
+was in effect and never changes it: a finding fails the check whatever its
+labels. A record that is not public yet (disclosure.py) opens the output with a
+banner.
+
 Spellings come from a model's vocabulary and are untrusted text, so whatever a
 record says goes through safe() before it is printed, and Markdown holds it in
 code spans.
@@ -23,11 +28,15 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any, TypeVar
 
+from .disclosure import EMBARGOED, NONE, PUBLIC, REPORTED, STATES, publish_refusal
+from .labels import LABELS
 from .markers import NEGATIVE_CONTROL
 from .probe import ALTERED, CONTROL_TOKEN, ERROR, NOT_SUPPORTED_STATUS, VERDICTS, not_served
 
@@ -35,9 +44,18 @@ CLEAN, FINDINGS, INCOMPLETE = "clean", "findings", "incomplete"
 # As diff and ruff have it: 0 clean, 1 found something, 2 could not judge.
 EXIT_CODES = {CLEAN: 0, FINDINGS: 1, INCOMPLETE: 2}
 
-# The record schema this gate reads. cli.SCHEMA is the one seamcheck writes; a
-# test keeps the two equal.
-SUPPORTED_SCHEMA = 1
+# The record schemas this gate reads, and the one seamcheck writes: cli.SCHEMA,
+# which a test keeps equal to SUPPORTED_SCHEMA.
+SUPPORTED_SCHEMAS = frozenset({1, 2})
+SUPPORTED_SCHEMA = 2
+
+# Where a record's token IDs come from (engine.prompt_ids.source): the server's
+# slot, saved after each request; the IDs the library returns; the IDs serve's
+# model received, captured. A schema 1 record holds a slot's.
+FROM_SLOT_FILE = "slot-file"
+FROM_LIBRARY = "library-return"
+FROM_SERVE_CAPTURE = "serve-capture"
+PROMPT_SOURCES = (FROM_SLOT_FILE, FROM_LIBRARY, FROM_SERVE_CAPTURE)
 
 # Why a channel's verdicts are not trusted, in the order they are checked. When
 # its control fails or changes, seamcheck marks every probe error, the negative
@@ -63,7 +81,7 @@ MARKDOWN_SPELLINGS = 32
 
 # Control, format and surrogate characters, and line and paragraph separators.
 _ESCAPED = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
-# Every channel id seamcheck writes has this shape (a test holds both lists of
+# Every channel id seamcheck writes has this shape (a test holds every list of
 # ids to it). An id starts its row in the text output, so a record with any
 # other id is refused: a CI runner reads a line that starts with :: as a command.
 _CHANNEL_ID = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)*")
@@ -104,7 +122,8 @@ class ChannelResult:
     text of each one judged altered. unreliable says why the channel's verdicts
     are not trusted, or is None when they are. served is False for an /infill
     channel whose control llama-server refused for want of fill-in-the-middle
-    tokens (probe.not_served).
+    tokens (probe.not_served). labels counts the labels of the spellings that
+    arrived as their IDs; a record without labels leaves it empty.
     """
 
     id: str
@@ -118,6 +137,7 @@ class ChannelResult:
     spellings: int
     unreliable: str | None
     served: bool = True
+    labels: Counter[str] = dataclass_field(default_factory=Counter, hash=False)
 
     @property
     def gated(self) -> bool:
@@ -166,7 +186,11 @@ class ChannelResult:
 
 @dataclass(frozen=True)
 class Evaluation:
-    """One record, judged: its channels, and what SARIF names the record by."""
+    """One record, judged: its channels, and what SARIF names the record by.
+
+    disclosure is the record's disclosure state, and source where its token
+    IDs come from (PROMPT_SOURCES).
+    """
 
     path: str
     label: str
@@ -176,6 +200,13 @@ class Evaluation:
     mode: str = ""
     model_file: str | None = None
     model_sha256: str | None = None
+    disclosure: str = NONE
+    source: str = FROM_SLOT_FILE
+
+    @property
+    def embargoed(self) -> bool:
+        """Not public yet: embargoed, or reported and not yet public."""
+        return self.disclosure in (EMBARGOED, REPORTED)
 
     @property
     def gated(self) -> tuple[ChannelResult, ...]:
@@ -245,12 +276,47 @@ def load_record(path: Path) -> tuple[str, dict[str, Any]]:
     if not isinstance(tool, dict) or tool.get("name") != "seamcheck":
         raise RecordError("not a seamcheck record")
     schema = record.get("schema")
-    if isinstance(schema, bool) or schema != SUPPORTED_SCHEMA:
-        raise RecordError(f"not a schema {SUPPORTED_SCHEMA} record, the one this version reads")
+    if not isinstance(schema, int) or isinstance(schema, bool) or schema not in SUPPORTED_SCHEMAS:
+        schemas = " or ".join(str(n) for n in sorted(SUPPORTED_SCHEMAS))
+        raise RecordError(f"not a schema {schemas} record, the ones this version reads")
     channels = record.get("channels")
     if not isinstance(channels, list) or not channels:
         raise RecordError("the record holds no channels")
+    _check_labels(record["schema"], channels)
+    disclosure_state(record)
     return text, record
+
+
+def _check_labels(schema: int, channels: list[Any]) -> None:
+    """Refuse a label that is not one of labels.LABELS, and any label in a schema 1 record.
+
+    evaluate() checks where each label sits, and the shape of what holds it.
+    """
+    for channel in channels:
+        probes = channel.get("probes") if isinstance(channel, dict) else None
+        for probe in probes if isinstance(probes, list) else ():
+            tag = probe.get("label") if isinstance(probe, dict) else None
+            if tag is not None and (schema == 1 or not isinstance(tag, str) or tag not in LABELS):
+                raise RecordError("an observation has a label seamcheck does not write")
+
+
+def disclosure_state(record: dict[str, Any]) -> str:
+    """The record's disclosure state; RecordError where it is not as seamcheck writes it.
+
+    A schema 1 record has no disclosure block and reads as state none. A schema
+    2 record in state none or public must be publishable (disclosure.py).
+    """
+    if record.get("schema") == 1:
+        if "disclosure" in record:
+            raise RecordError("a schema 1 record holds no disclosure block")
+        return NONE
+    block = record.get("disclosure")
+    state = block.get("state") if isinstance(block, dict) else None
+    if not isinstance(state, str) or state not in STATES:
+        raise RecordError("the record holds no disclosure state seamcheck writes")
+    if state in (NONE, PUBLIC) and (reason := publish_refusal(record)) is not None:
+        raise RecordError(reason)
+    return state
 
 
 def evaluate(record: dict[str, Any], path: str, allow: frozenset[str] = frozenset()) -> Evaluation:
@@ -263,8 +329,11 @@ def evaluate(record: dict[str, Any], path: str, allow: frozenset[str] = frozense
     aborted = run.get("aborted")
     if aborted is not None and not isinstance(aborted, str):
         raise RecordError("the run's aborted note is not text")
+    state = disclosure_state(record)
+    # seamcheck 0.1 wrote no labels.
+    labelled = record.get("schema") != 1
     listed = _get(record, "channels", list, "the record")
-    channels = tuple(_channel(item, n, allow) for n, item in enumerate(listed, 1))
+    channels = tuple(_channel(item, n, allow, labelled) for n, item in enumerate(listed, 1))
     if len({c.id for c in channels}) != len(channels):
         raise RecordError("two channels have the same id")
     engine = _mapping(record.get("engine"))
@@ -278,10 +347,23 @@ def evaluate(record: dict[str, Any], path: str, allow: frozenset[str] = frozense
         mode=_text(engine.get("mode")),
         model_file=_text(model.get("file")) or None,
         model_sha256=_text(model.get("sha256")) or None,
+        disclosure=state,
+        source=_prompt_source(record, engine),
     )
 
 
-def _channel(item: Any, number: int, allow: frozenset[str]) -> ChannelResult:
+def _prompt_source(record: dict[str, Any], engine: dict[str, Any]) -> str:
+    """Where the record's token IDs come from; a schema 1 record holds a slot's."""
+    prompt_ids = engine.get("prompt_ids")
+    if prompt_ids is None and record.get("schema") == 1:
+        return FROM_SLOT_FILE
+    source = prompt_ids.get("source") if isinstance(prompt_ids, dict) else None
+    if not isinstance(source, str) or source not in PROMPT_SOURCES:
+        raise RecordError("the engine block names no prompt source seamcheck writes")
+    return source
+
+
+def _channel(item: Any, number: int, allow: frozenset[str], labelled: bool) -> ChannelResult:
     where = f"channel {number}"
     if not isinstance(item, dict):
         raise RecordError(f"{where} is not an object")
@@ -292,6 +374,7 @@ def _channel(item: Any, number: int, allow: frozenset[str]) -> ChannelResult:
     as_ids: list[tuple[str, int]] = []
     altered: list[str] = []
     negatives: list[str] = []
+    labels: Counter[str] = Counter()
     errors = spellings = 0
     for n, probe in enumerate(_get(item, "probes", list, where), 1):
         at = f"{where}, probe {n}"
@@ -301,12 +384,24 @@ def _channel(item: Any, number: int, allow: frozenset[str]) -> ChannelResult:
         verdict = _get(probe, "verdict", str, at)
         if verdict not in VERDICTS:
             raise RecordError(f"{at} has a verdict seamcheck does not know")
+        tag = probe.get("label")
+        # Only a real spelling's control-token verdict carries a label.
+        if tag is not None and not (
+            labelled
+            and literal != NEGATIVE_CONTROL
+            and verdict == CONTROL_TOKEN
+            and isinstance(tag, str)
+            and tag in LABELS
+        ):
+            raise RecordError(f"{at} has a label seamcheck does not write there")
         if literal == NEGATIVE_CONTROL:
             negatives.append(verdict)
             continue
         spellings += 1
         if verdict == CONTROL_TOKEN:
             as_ids.append((literal, _get(probe, "id", int, at)))
+            if tag is not None:
+                labels[tag] += 1
         elif verdict == ALTERED:
             altered.append(literal)
         elif verdict == ERROR:
@@ -323,6 +418,7 @@ def _channel(item: Any, number: int, allow: frozenset[str]) -> ChannelResult:
         spellings=spellings,
         unreliable=_unreliable(negatives, control),
         served=not not_served(item),
+        labels=labels,
     )
 
 
@@ -358,10 +454,11 @@ def _text(value: Any) -> str:
 
 
 def label(record: dict[str, Any]) -> str:
-    """The engine's name, build and mode, and the model file, as far as the record names them.
+    """The engine's name, build and mode, and the model, as far as the record names them.
 
     The build is the engine's build_info, else its version; for Ollama, whose
     runner holds the build facts, the runner's only when the engine names neither.
+    The model is its file, or for a Hugging Face snapshot its repo and revision.
     """
     engine = _mapping(record.get("engine"))
     runner = _mapping(engine.get("runner"))
@@ -373,10 +470,17 @@ def label(record: dict[str, Any]) -> str:
     )
     words = (_text(engine.get("name")), build, _text(engine.get("mode")))
     name = " ".join(word for word in words if word)
-    model = _text(_mapping(record.get("model")).get("file"))
+    block = _mapping(record.get("model"))
+    model = _text(block.get("file")) or _repo_revision(block)
     if not model:
         return name
     return f"{name}, model {model}" if name else f"model {model}"
+
+
+def _repo_revision(model: dict[str, Any]) -> str:
+    """A snapshot's repo, and the first 12 characters of its revision when it names one."""
+    repo, revision = _text(model.get("repo")), _text(model.get("revision"))
+    return f"{repo}@{revision[:12]}" if repo and revision else repo
 
 
 def overall_outcome(evaluations: Iterable[Evaluation]) -> str:
@@ -396,13 +500,22 @@ def render_text(evaluations: Sequence[Evaluation], outcome: str | None = None) -
 
     `outcome` replaces the records' overall outcome in the result line, for a
     check that failed after it judged them (its SARIF file could not be written).
+    A record that is not public yet adds a banner line at the top.
     """
-    lines: list[str] = []
+    lines = [f"[!] {_banner(safe(e.path), e.disclosure)}" for e in evaluations if e.embargoed]
     for evaluation in evaluations:
         lines += _text_block(evaluation)
     outcome = outcome or overall_outcome(evaluations)
     lines.append(f"result: {outcome} (exit {EXIT_CODES[outcome]})")
     return "\n".join(lines)
+
+
+def _banner(path: str, state: str, command: str = "seamcheck disclose") -> str:
+    """What a record that is not public yet asks of whoever reads the output."""
+    return (
+        f"{path}: disclosure {state}, not public: keep the record, this output and any SARIF "
+        f"from it private until {command} marks it public"
+    )
 
 
 def _text_block(ev: Evaluation) -> list[str]:
@@ -451,8 +564,14 @@ def _summary(ev: Evaluation) -> str:
 def _spellings_text(channel: ChannelResult) -> str:
     count = f"{len(channel.as_ids)} of {channel.spellings}"
     if not channel.partial:
-        return f"{count} spellings"
-    return f"{count}: " + ", ".join(safe(text) for text, _ in channel.as_ids)
+        return f"{count} spellings{_labels_note(channel)}"
+    return f"{count}{_labels_note(channel)}: " + ", ".join(safe(text) for text, _ in channel.as_ids)
+
+
+def _labels_note(channel: ChannelResult) -> str:
+    """The labels of the spellings that arrived as IDs, as " (leak 1, limit:dict-key 2)"."""
+    counts = [f"{name} {channel.labels[name]}" for name in LABELS if channel.labels[name]]
+    return f" ({', '.join(counts)})" if counts else ""
 
 
 def _count(n: int, word: str) -> str:
@@ -473,9 +592,13 @@ def _ids(channels: Iterable[ChannelResult]) -> str:
 def render_markdown(evaluations: Sequence[Evaluation], outcome: str | None = None) -> str:
     """A GitHub job summary: the result as a heading, then each record's channels.
 
-    `outcome` replaces the records' overall outcome in the heading, as in render_text.
+    `outcome` replaces the records' overall outcome in the heading, as in render_text,
+    and a record that is not public yet adds a caution below it.
     """
     blocks = [f"## seamcheck: {outcome or overall_outcome(evaluations)}"]
+    for held in (e for e in evaluations if e.embargoed):
+        banner = _banner(_code(held.path), held.disclosure, "`seamcheck disclose`")
+        blocks.append(f"> [!CAUTION]\n> {banner}.")
     for evaluation in evaluations:
         blocks += _markdown_blocks(evaluation)
     return _fit("\n\n".join(blocks))
@@ -511,7 +634,7 @@ def _markdown_blocks(ev: Evaluation) -> list[str]:
 
 
 def _spellings_cell(channel: ChannelResult) -> str:
-    count = f"{len(channel.as_ids)} of {channel.spellings}"
+    count = f"{len(channel.as_ids)} of {channel.spellings}{_labels_note(channel)}"
     if not channel.partial:
         return count
     shown = [_code(text, cell=True) for text, _ in channel.as_ids[:MARKDOWN_SPELLINGS]]

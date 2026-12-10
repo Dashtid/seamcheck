@@ -1,0 +1,6 @@
+{%- for message in messages -%}
+{{- '<|open|>' + message['role'] + '\n' + message['content'] + '<|close|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{- '<|open|>assistant\n<step>\n</step>\n' -}}
+{%- endif -%}

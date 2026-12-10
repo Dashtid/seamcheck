@@ -1,14 +1,23 @@
-"""Builders for synthetic GGUF headers, slot save files, a fake llama-server and Ollama."""
+"""Builders for synthetic GGUF headers, slot save files, a fake llama-server, Ollama and serve."""
 
 from __future__ import annotations
 
+import functools
+import importlib.util
 import json
+import os
 import struct
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import ModuleType
 from typing import Any
+
+import _fake_hf_helper as fake
 
 from seamcheck.channels import CHAT, MESSAGES, OAI_COMPLETIONS, RESPONSES
 from seamcheck.client import ServerError
+from seamcheck.helper import serve_wrapper_path
 
 # GGUF value types used by the builders.
 U32, I32, STRING, ARRAY = 4, 5, 8, 9
@@ -312,3 +321,320 @@ def runner_line(cmd: str) -> str:
         "time=t level=INFO source=llama_server.go:494 "
         f'msg="starting llama-server" cmd={go_quote(cmd)}'
     )
+
+
+# --- transformers serve -------------------------------------------------------
+
+# The fields of each endpoint's request schema: OpenAI's params, with stream, and serve's own
+# (cli/serving/chat_completion.py:64-67, response.py:79-81, completion.py:46-49). serve answers
+# 422 to a body with any other field (cli/serving/utils.py:1215-1223).
+_CHAT_FIELDS = frozenset(
+    "messages model audio frequency_penalty function_call functions logit_bias logprobs "
+    "max_completion_tokens max_tokens metadata modalities moderation n parallel_tool_calls "
+    "prediction presence_penalty prompt_cache_key prompt_cache_options prompt_cache_retention "
+    "reasoning_effort response_format safety_identifier seed service_tier stop store stream "
+    "stream_options temperature tool_choice tools top_logprobs top_p user verbosity "
+    "web_search_options".split()
+)
+_RESPONSES_FIELDS = frozenset(
+    "access_programs background background_options context_management conversation image "
+    "include input instructions max_output_tokens max_tool_calls metadata model moderation "
+    "parallel_tool_calls previous_response_id prompt prompt_cache_key prompt_cache_options "
+    "prompt_cache_retention reasoning safety_identifier service_tier store stream "
+    "stream_options temperature text tool_choice tools top_logprobs top_p truncation "
+    "user".split()
+)
+_COMPLETIONS_FIELDS = frozenset(
+    "model prompt best_of echo frequency_penalty logit_bias logprobs max_tokens n "
+    "presence_penalty seed stop stream stream_options suffix temperature top_p user".split()
+)
+SERVE_FIELDS = {
+    CHAT: _CHAT_FIELDS | {"generation_config", "seed", "chat_template_kwargs"},
+    RESPONSES: _RESPONSES_FIELDS | {"generation_config", "seed"},
+    OAI_COMPLETIONS: _COMPLETIONS_FIELDS | {"generation_config", "seed"},
+}
+SERVE_MODEL = "fake-model"
+NO_ROUTE = {"detail": "Not Found"}
+INTERNAL_ERROR = "Internal Server Error"
+
+
+class _UnprocessableError(Exception):
+    """serve's HTTPException with status 422."""
+
+
+def _response_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    reasoning = None
+    for item in items:
+        kind = item.get("type")
+        if kind == "reasoning":
+            reasoning = "".join(part["text"] for part in item.get("content") or [])
+        elif "role" in item:
+            message = {"role": item["role"], "content": item.get("content", "")}
+            if reasoning is not None and item["role"] == "assistant":
+                message["reasoning_content"] = reasoning
+                reasoning = None
+            messages.append(message)
+        elif kind == "function_call":
+            call = {
+                "id": item["call_id"],
+                "function": {"name": item["name"], "arguments": item["arguments"]},
+            }
+            if messages and messages[-1]["role"] == "assistant":
+                messages[-1].setdefault("tool_calls", []).append(call)
+            else:
+                messages.append({"role": "assistant", "tool_calls": [call]})
+        elif kind == "function_call_output":
+            messages.append(
+                {"role": "tool", "tool_call_id": item["call_id"], "content": item["output"]}
+            )
+        else:
+            raise _UnprocessableError(f"Unsupported input item type: {kind!r}")
+    return messages
+
+
+def responses_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """serve's chat messages for a Responses API body (cli/serving/response.py:406-499).
+
+    A string input is a user turn, and so is a list whose first item has no role. Otherwise
+    an item with a role is a message, a reasoning item attaches only to a later message with
+    role assistant, a function call joins the assistant message before it or makes one, and
+    its output is a tool message. instructions replace a leading system message's content,
+    or come first as one.
+    """
+    given = body["input"]
+    if isinstance(given, str):
+        messages = [{"role": "user", "content": given}]
+    elif isinstance(given, list):
+        if given and "role" not in given[0]:
+            messages = [{"role": "user", "content": given}]
+        else:
+            messages = _response_items(given)
+    else:
+        raise _UnprocessableError("'input' must be a string or list")
+    instructions = body.get("instructions")
+    if instructions:
+        if messages and messages[0]["role"] == "system":
+            messages[0]["content"] = instructions
+        else:
+            messages.insert(0, {"role": "system", "content": instructions})
+    return messages
+
+
+@functools.cache
+def _serve_wrapper() -> ModuleType:
+    """The package's _hf_serve.py, loaded by path as the lab's Python runs it, for its writer."""
+    spec = importlib.util.spec_from_file_location("_build_hf_serve", serve_wrapper_path())
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load _hf_serve.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _ServeHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args: Any) -> None:
+        pass
+
+    def _send(self, status: int, payload: Any) -> None:
+        if isinstance(payload, str):
+            data, kind = payload.encode(), "text/plain; charset=utf-8"
+        else:
+            data, kind = json.dumps(payload).encode(), "application/json"
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self) -> None:
+        self._send(*self.server.fake.get(self.path))
+
+    def do_POST(self) -> None:
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        answer = self.server.fake.post(self.path, raw)
+        if answer is None:
+            self.close_connection = True  # the server died on the request: no answer at all
+            return
+        self._send(*answer)
+
+
+class FakeServe:
+    """Stands in for `transformers serve` started through seamcheck's capture wrapper.
+
+    A threaded HTTP server on 127.0.0.1 with serve's three endpoints and /health. A body with
+    a field outside its endpoint's schema is answered 422. Messages are converted as serve
+    converts them (_fake_hf_helper.serve_messages, a Responses body through
+    responses_messages first) and rendered by the fake's tokenizer and template, the server's
+    chat_template_kwargs under the request's; a completions prompt is tokenized as it is. A
+    ValueError is answered 400 with its message, any other exception 500. Each prompt that
+    reaches the model is appended to `capture` by _hf_serve.py's own writer before the
+    answer, whose usage reports the prompt's length.
+
+    Trouble on request: after `drift_after` requests every prompt starts with a line it did
+    not hold before; `usage_offset` makes the usage lie, `no_usage` leaves it out. A request
+    whose body holds `no_capture_on` is not captured, one holding `double_capture_on` twice;
+    one holding `fail_after_capture_on` is answered 500 once captured, one holding `drop_on`
+    not at all. The `missing` endpoints answer 404. `requests` keeps each (path, body).
+    """
+
+    def __init__(
+        self,
+        capture: Path,
+        *,
+        tokenizer: fake.FakeTokenizer | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+        drift_after: int | None = None,
+        usage_offset: int = 0,
+        no_usage: bool = False,
+        no_capture_on: str | None = None,
+        double_capture_on: str | None = None,
+        fail_after_capture_on: str | None = None,
+        drop_on: str | None = None,
+        missing: frozenset[str] = frozenset(),
+    ) -> None:
+        if capture.exists() and capture.stat().st_size > 0:
+            raise ValueError("the capture file must be new or empty")
+        self.capture = capture
+        self.tokenizer = tokenizer or fake.FakeTokenizer()
+        self.chat_template_kwargs = dict(chat_template_kwargs or {})
+        self.drift_after = drift_after
+        self.usage_offset = usage_offset
+        self.no_usage = no_usage
+        self.no_capture_on = no_capture_on
+        self.double_capture_on = double_capture_on
+        self.fail_after_capture_on = fail_after_capture_on
+        self.drop_on = drop_on
+        self.missing = missing
+        self.requests: list[tuple[str, Any]] = []
+        self.served = 0
+        self._seq = 0
+        self._lock = threading.Lock()
+        # As the wrapper starts: its hello, then the model's process, which serve starts at once.
+        self._write({"hello": {"transformers": "0.0.0", "pid": os.getpid()}})
+        self._write({"model_pid": os.getpid()})
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _ServeHandler)
+        self._httpd.fake = self
+        self._thread = threading.Thread(
+            target=self._httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        self._thread.start()
+        self.base_url = f"http://127.0.0.1:{self._httpd.server_address[1]}"
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=5)
+
+    def __enter__(self) -> FakeServe:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _write(self, line: dict[str, Any]) -> None:
+        wrapper = _serve_wrapper()
+        with wrapper._LOCK:
+            wrapper._append(str(self.capture), line)
+
+    def _record(self, ids: list[int]) -> None:
+        self._seq += 1
+        self._write({"seq": self._seq, "input_ids": ids})
+
+    def stray(self, ids: list[int]) -> None:
+        """Capture a prompt seamcheck did not send, as another client's request would be."""
+        with self._lock:
+            self._record(list(ids))
+
+    def get(self, path: str) -> tuple[int, Any]:
+        if path == "/health":
+            return 200, {"status": "ok"}
+        return 404, NO_ROUTE
+
+    def post(self, path: str, raw: bytes) -> tuple[int, Any] | None:
+        """A request's status and answer, or None to close the connection unanswered."""
+        if path not in SERVE_FIELDS or path in self.missing:
+            return 404, NO_ROUTE
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            return 422, {"detail": [{"type": "json_invalid", "msg": "JSON decode error"}]}
+        with self._lock:
+            self.requests.append((path, body))
+            return self._answer(path, body)
+
+    def _holds(self, text: str | None, sent: str) -> bool:
+        return text is not None and text in sent
+
+    def _answer(self, path: str, body: Any) -> tuple[int, Any] | None:
+        if not isinstance(body, dict):
+            return 422, {"detail": [{"type": "dict_type", "msg": "Input should be a dictionary"}]}
+        unexpected = set(body) - SERVE_FIELDS[path]
+        if unexpected:
+            return 422, {"detail": f"Unexpected fields in the request: {unexpected}"}
+        if path == OAI_COMPLETIONS and not isinstance(body.get("prompt", ""), str):
+            return 400, {"detail": "prompt must be a string."}
+        self.served += 1
+        try:
+            ids = self._prompt(path, body)
+        except _UnprocessableError as err:
+            return 422, {"detail": str(err)}
+        except ValueError as err:
+            return 400, {"detail": str(err)}
+        except Exception:
+            return 500, INTERNAL_ERROR
+        sent = json.dumps(body, ensure_ascii=False)
+        if not self._holds(self.no_capture_on, sent):
+            self._record(ids)
+            if self._holds(self.double_capture_on, sent):
+                self._record(ids)
+        if self._holds(self.drop_on, sent):
+            return None
+        if self._holds(self.fail_after_capture_on, sent):
+            return 500, INTERNAL_ERROR
+        return 200, self._completion(path, len(ids))
+
+    def _prompt(self, path: str, body: dict[str, Any]) -> list[int]:
+        if path == OAI_COMPLETIONS:
+            ids = self.tokenizer.encode(body.get("prompt", ""))
+        else:
+            chat = (
+                body
+                if path == CHAT
+                else {"messages": responses_messages(body), "tools": body.get("tools")}
+            )
+            ids = fake.replay_serve(self.tokenizer, chat, self.chat_template_kwargs)
+        if self.drift_after is not None and self.served > self.drift_after:
+            ids = self.tokenizer.encode("Today is another day.\n") + ids
+        return ids
+
+    def _completion(self, path: str, length: int) -> dict[str, Any]:
+        count = length + self.usage_offset
+        answer: dict[str, Any]
+        if path == RESPONSES:
+            text = {"type": "output_text", "text": "O"}
+            answer = {
+                "object": "response",
+                "status": "completed",
+                "model": SERVE_MODEL,
+                "output": [{"type": "message", "role": "assistant", "content": [text]}],
+            }
+            usage = {
+                "input_tokens": count,
+                "output_tokens": 1,
+                "total_tokens": count + 1,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            }
+        else:
+            if path == CHAT:
+                choice = {"index": 0, "message": {"role": "assistant", "content": "O"}}
+                answer = {"object": "chat.completion", "model": SERVE_MODEL}
+            else:
+                choice = {"index": 0, "text": "O"}
+                answer = {"object": "text_completion", "model": SERVE_MODEL}
+            answer["choices"] = [{**choice, "finish_reason": "length"}]
+            usage = {"prompt_tokens": count, "completion_tokens": 1, "total_tokens": count + 1}
+        if not self.no_usage:
+            answer["usage"] = usage
+        return answer

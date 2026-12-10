@@ -1,20 +1,37 @@
+import hashlib
 import json
+import re
+import tomllib
+from pathlib import Path
 
+import _fake_hf_helper as fake
 import pytest
 from _build import STRING, FakeServer, tiny_model
+from test_probe_backend import FakeEngine, FakeServe, MergingTokenizer
 
-from seamcheck import __version__, cli, lab
+from seamcheck import __version__, cli, disclosure, gate, lab
 from seamcheck.cli import _dump, build_parser, main, record_url, run_probe, summary_labels
 from seamcheck.gguf import read_vocab
+from seamcheck.hf_channels import LIBRARY_CHANNELS, SERVE_CHANNELS
+from seamcheck.hf_vocab import read_hf_vocab
+from seamcheck.labels import DICT_KEY, LEAK, OUTSIDE_CONTROL_SET
 from seamcheck.markers import CONTROL_AT_LOAD, NEGATIVE_CONTROL
-from seamcheck.probe import ModelMismatchError, Prober
-from seamcheck.report import channel_summary, compare, overall, record_label, table
+from seamcheck.probe import TRANSFORMERS_SERVE, ModelMismatchError, Prober
+from seamcheck.report import (
+    channel_summary,
+    compare,
+    overall,
+    record_label,
+    sanitizer_refused_every_request,
+    table,
+)
 
 # </s> is typed ordinary (1) in the file; the fake server treats it as special.
 TOKENS = ["a", "<|im_start|>", "<|im_end|>", "<think>", "<|image_pad|>", "</s>", "<div>"]
 TYPES = [1, 3, 3, 4, 3, 1, 1]
 # The fake server's IDs for the same spellings as the tiny model above.
 SAME_IDS = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</s>": 5}
+NO_DISCLOSURE = {"state": "none", "leaks": [], "reported": None, "references": []}
 
 
 def _result(tmp_path, special=SAME_IDS, channels=("chat.user", "chat.user.name"), **fake):
@@ -36,7 +53,8 @@ def test_run_probe_record(tmp_path):
     assert result["engine"]["build_info"] == "fake-1"
     for key in ("chat_template", "model_path", "media_marker"):
         assert key not in result["engine"]
-    assert "/srv/private" not in json.dumps(result)
+    # Not even the model's folder: a record names no local path.
+    assert server.get("/props")["model_path"].rsplit("/", 1)[0] not in json.dumps(result)
     assert [(x["text"], x["type"]) for x in result["literals"]] == [
         ("<|im_start|>", "CONTROL"),
         ("<|im_end|>", "CONTROL"),
@@ -55,6 +73,34 @@ def test_run_probe_record(tmp_path):
     assert summary["channels_with_ids"] == ["chat.user"]
     assert result["run"]["base_url"] == "http://127.0.0.1:1"
     assert "aborted" not in result["run"]
+
+
+def test_a_build_that_writes_schema_2_is_version_0_2_or_later():
+    # 0.1.0 writes and reads schema 1 only: a schema 2 record must not name it.
+    assert cli.SCHEMA < 2 or tuple(int(x) for x in __version__.split(".")[:2]) >= (0, 2)
+
+
+def test_the_project_file_names_the_version_records_name():
+    with open(Path(__file__).resolve().parents[1] / "pyproject.toml", "rb") as project:
+        assert tomllib.load(project)["project"]["version"] == __version__
+
+
+def test_a_slot_record_is_schema_2_and_names_its_prompt_source(tmp_path):
+    result, _ = _result(tmp_path)
+    assert result["schema"] == cli.SCHEMA == 2
+    assert list(result)[-2:] == ["summary", "disclosure"]
+    assert result["disclosure"] == NO_DISCLOSURE
+    assert result["engine"]["prompt_ids"] == {
+        "source": "slot-file",
+        "cross_check": {"/v1/chat/completions": ["apply-template"]},
+        "count": "reported_prompt_tokens",
+    }
+    # A slot run labels nothing, so neither its channels nor its summary hold labels.
+    assert all("labels" not in channel for channel in result["channels"])
+    assert all("label" not in p for channel in result["channels"] for p in channel["probes"])
+    assert "labels" not in result["summary"]
+    evaluation = gate.evaluate(result, "r.json")
+    assert (evaluation.source, evaluation.disclosure) == ("slot-file", "none")
 
 
 def test_a_model_file_that_is_not_the_servers_stops_the_run(tmp_path):
@@ -579,3 +625,549 @@ def test_lab_args_bind_loopback_and_redact_paths(tmp_path):
     joined = " ".join(redacted)
     assert str(tmp_path) not in joined
     assert "<model.gguf>" in joined and "<work>/slots" in joined
+
+
+# --- backend runs over a Hugging Face snapshot -------------------------------------
+
+REPO, REVISION = "example/toy-chat", "0123456789abcdef0123456789abcdef01234567"
+VERSION = "9.8.7"
+SERVE_URL = "http://127.0.0.1:8790"
+TEMPLATE_SHA256 = hashlib.sha256(fake.TEMPLATE.encode("utf-8")).hexdigest()
+NO_LABELS = {LEAK: 0, DICT_KEY: 0, OUTSIDE_CONTROL_SET: 0}
+
+
+def write_snapshot(folder, config=None, base=None):
+    """The toy model's tokenizer files as a snapshot holds them: _fake_hf_helper's three added
+    tokens, <think> not special, over a base vocabulary of printable ASCII and `base`."""
+    folder.mkdir(parents=True, exist_ok=True)
+    added = [
+        {"id": token_id, "content": text, "special": text not in fake.NOT_SPECIAL}
+        for text, token_id in fake.SPECIAL.items()
+    ]
+    vocab = {chr(n): n for n in range(32, 127)} | (base or {})
+    decoder = {str(t["id"]): {"content": t["content"], "special": t["special"]} for t in added}
+    settings = {"added_tokens_decoder": decoder, "chat_template": fake.TEMPLATE, **(config or {})}
+    tokenizer = {"added_tokens": added, "model": {"type": "BPE", "vocab": vocab}}
+    (folder / "tokenizer.json").write_text(json.dumps(tokenizer), encoding="utf-8")
+    (folder / "tokenizer_config.json").write_text(json.dumps(settings), encoding="utf-8")
+    return folder
+
+
+class _SnapshotFacts:
+    """A fake backend's facts, with what the helper reports for write_snapshot()'s files.
+
+    `overrides` replaces some of them, as an engine that loaded another model reports them.
+    """
+
+    def __init__(self, *, overrides=None, **options):
+        super().__init__(**options)
+        self.overrides = overrides or {}
+
+    def facts(self):
+        return {
+            **super().facts(),
+            "tokenizer_class": "FakeTokenizer",
+            "template_sha256": TEMPLATE_SHA256,
+            "template_variables": list(fake.TEMPLATE_VARIABLES),
+            "chat_control_tokens": None,
+            "sanitize_default": False,
+            "marks_kwargs": True,
+            "bos_token": None,
+            **self.overrides,
+        }
+
+
+class LibraryEngine(_SnapshotFacts, FakeEngine):
+    """The library, loaded with write_snapshot()'s files."""
+
+
+class ServeEngine(_SnapshotFacts, FakeServe):
+    """`transformers serve`, loaded with write_snapshot()'s files."""
+
+
+def backend_run(tmp_path, engine, channels, mode, *, config=None, model=None):
+    """The record run_probe makes of `engine` over write_snapshot()'s files, as a lab run would.
+
+    `config` goes into the snapshot's tokenizer_config.json, `model` into the model block.
+    """
+    vocab = read_hf_vocab(write_snapshot(tmp_path / "snapshot", config=config))
+    serve = engine.name == TRANSFORMERS_SERVE
+    return run_probe(
+        Prober(engine=engine.name, backend=engine),
+        vocab,
+        {**cli.hf_model_info(vocab, REPO, REVISION, weights=serve), **(model or {})},
+        {"name": engine.name, "version": VERSION, "libraries": {"transformers": VERSION}},
+        list(channels),
+        channel_table=SERVE_CHANNELS if serve else LIBRARY_CHANNELS,
+        sanitizer_mode=mode,
+        base_url=SERVE_URL if serve else None,
+    )
+
+
+def test_a_library_record_holds_the_schema_2_fields(tmp_path):
+    record = backend_run(tmp_path, LibraryEngine(), ["chat.user"], "off")
+    assert record["schema"] == 2
+    assert list(record)[-2:] == ["summary", "disclosure"]
+    run = record["run"]
+    assert (run["base_url"], run["slot_id"], run["generation_limit"]) == (None, None, None)
+    engine = record["engine"]
+    assert (engine["name"], engine["version"], engine["mode"]) == (
+        "transformers",
+        VERSION,
+        "sanitizer:off",
+    )
+    assert engine["libraries"] == {"transformers": VERSION}
+    assert (engine["tokenizer_class"], engine["chat_template_is_models"]) == ("FakeTokenizer", True)
+    assert engine["chat_template_sha256"] == record["model"]["template_sha256"] == TEMPLATE_SHA256
+    assert engine["prompt_ids"] == {
+        "source": "library-return",
+        "cross_check": {"/v1/chat/completions": ["apply-template"]},
+        "count": None,
+    }
+    assert engine["sanitizer"] == {
+        "requested": False,
+        "tokenizer_default": False,
+        "default_source": "transformers",
+        "chat_control_tokens": None,
+        "control_set": [1000, 1001],
+        "marks_kwargs": True,
+        "liveness": {},
+    }
+    model = record["model"]
+    assert (model["repo"], model["revision"], model["weights"]) == (REPO, REVISION, "absent")
+    assert list(model["files"]) == ["tokenizer.json", "tokenizer_config.json"]
+    listed = "".join(f"{name}\0{sha}\n" for name, sha in model["files"].items())
+    assert model["sha256"] == hashlib.sha256(listed.encode("utf-8")).hexdigest()
+    assert model["chat_template_files"] == {"default": "tokenizer_config.json"}
+    assert (model["processor_class"], model["vocab_size"]) == (None, 1003)
+    [channel] = record["channels"]
+    assert list(channel)[3:5] == ["raw_prompt", "labels"]
+    # Without the sanitizer the spellings arrive as their IDs, and none is labelled.
+    assert channel["labels"] == NO_LABELS
+    assert {p["label"] for p in channel["probes"]} == {None}
+    assert record["summary"]["channels_with_ids"] == ["chat.user"]
+    assert record["summary"]["labels"] == NO_LABELS
+    assert record["disclosure"] == NO_DISCLOSURE
+    assert disclosure.publishable(record)
+
+
+def test_a_leak_label_embargoes_a_backend_record(tmp_path):
+    engine = LibraryEngine(sanitize=True)
+    record = backend_run(tmp_path, engine, ["chat.user", "chat.tools.description"], "on")
+    user, tools = record["channels"]
+    assert user["labels"] == {**NO_LABELS, OUTSIDE_CONTROL_SET: 1}
+    assert tools["labels"] == {**NO_LABELS, LEAK: 2, OUTSIDE_CONTROL_SET: 1}
+    leaks = [p for p in tools["probes"] if p["label"] == LEAK]
+    assert {(p["verdict"], p["shape"]) for p in leaks} == {("control-token", "residue")}
+    assert record["summary"]["labels"] == {LEAK: 2, DICT_KEY: 0, OUTSIDE_CONTROL_SET: 2}
+    assert record["disclosure"] == {
+        "state": "embargoed",
+        "leaks": [
+            {"channel": "chat.tools.description", "literal_id": 1000},
+            {"channel": "chat.tools.description", "literal_id": 1001},
+        ],
+        "reported": None,
+        "references": [],
+    }
+    assert not disclosure.publishable(record)
+    engine_block = record["engine"]
+    assert engine_block["mode"] == "sanitizer:on"
+    assert engine_block["prompt_ids"]["cross_check"] == {"/v1/chat/completions": ["decode-text"]}
+    assert engine_block["sanitizer"]["liveness"]["/v1/chat/completions"]["passed"] is True
+    evaluation = gate.evaluate(record, "r.json")
+    assert (evaluation.disclosure, evaluation.source) == ("embargoed", "library-return")
+    assert evaluation.embargoed and evaluation.outcome == gate.FINDINGS
+
+
+def test_a_serve_record_names_its_loopback_address_and_one_token_limit(tmp_path):
+    channels = ["chat.user", "responses.input.string", "v1.completions.prompt"]
+    record = backend_run(tmp_path, ServeEngine(sanitize=True), channels, "on")
+    assert (record["run"]["base_url"], record["run"]["generation_limit"]) == (SERVE_URL, 1)
+    engine = record["engine"]
+    assert engine["prompt_ids"] == {
+        "source": "serve-capture",
+        "cross_check": {
+            "/v1/chat/completions": ["replay"],
+            "/v1/responses": ["count"],
+            "/v1/completions": ["count"],
+        },
+        "count": "reported_prompt_tokens",
+    }
+    assert sorted(engine["sanitizer"]["liveness"]) == ["/v1/chat/completions", "/v1/responses"]
+    assert record["model"]["weights"] == "loaded"
+    for channel in record["channels"]:
+        for entry in (channel["control"], *channel["probes"]):
+            assert entry["http_status"] == 200
+            assert entry["reported_prompt_tokens"] == entry["prompt_tokens"]
+    raw = record["channels"][2]
+    assert raw["raw_prompt"] is True
+    assert {p["label"] for p in raw["probes"]} == {None}
+    assert gate.evaluate(record, "r.json").source == "serve-capture"
+
+
+@pytest.mark.parametrize(
+    "engine_type, sanitize, mode",
+    [
+        (LibraryEngine, False, "off"),
+        (LibraryEngine, True, "on"),
+        (ServeEngine, False, "default"),
+        (ServeEngine, True, "on"),
+    ],
+)
+def test_each_engine_runs_in_its_own_sanitizer_modes(tmp_path, engine_type, sanitize, mode):
+    record = backend_run(tmp_path, engine_type(sanitize=sanitize), ["chat.user"], mode)
+    assert record["engine"]["mode"] == f"sanitizer:{mode}"
+    assert record["engine"]["sanitizer"]["requested"] is sanitize
+    assert gate.label(record).startswith(f"{engine_type.name} {VERSION} sanitizer:{mode}, model ")
+
+
+@pytest.mark.parametrize(
+    "engine_type, sanitize, mode, message",
+    [
+        (LibraryEngine, False, "default", "sanitizer mode is one of off, on, not 'default'"),
+        (ServeEngine, False, "off", "sanitizer mode is one of default, on, not 'off'"),
+        (LibraryEngine, False, None, "not None"),
+        (LibraryEngine, False, "on", "sanitizer mode on, but the backend does not ask"),
+        (ServeEngine, True, "default", "sanitizer mode default, but the backend asks"),
+    ],
+)
+def test_a_sanitizer_mode_the_engine_does_not_run_is_refused(
+    tmp_path, engine_type, sanitize, mode, message
+):
+    engine = engine_type(sanitize=sanitize)
+    with pytest.raises(ValueError, match=re.escape(message)):
+        backend_run(tmp_path, engine, ["chat.user"], mode)
+    assert engine.requests == []
+
+
+# The snapshot's template under two names: a request with tools renders through tool_use.
+NAMED_TEMPLATES = {
+    "chat_template": [
+        {"name": "default", "template": fake.TEMPLATE},
+        {"name": "tool_use", "template": fake.TEMPLATE},
+    ]
+}
+
+
+@pytest.mark.parametrize(
+    "engine_type, mode", [(LibraryEngine, "on"), (ServeEngine, "on"), (ServeEngine, "default")]
+)
+def test_a_snapshot_with_a_tool_use_template_is_refused(tmp_path, engine_type, mode):
+    engine = engine_type(sanitize=mode == "on")
+    with pytest.raises(RuntimeError, match="tool_use chat template"):
+        backend_run(tmp_path, engine, ["chat.tools.description"], mode, config=NAMED_TEMPLATES)
+    assert engine.requests == []
+
+
+def test_serve_mode_default_is_refused_for_a_tokenizer_that_sanitizes_by_default(tmp_path):
+    tokenizer = MergingTokenizer(sanitize_default=True)
+    engine = ServeEngine(tokenizer=tokenizer, overrides={"sanitize_default": True})
+    with pytest.raises(ValueError, match=re.escape(cli.DEFAULT_ON_REFUSAL)):
+        backend_run(tmp_path, engine, ["chat.user"], "default")
+    assert engine.requests == []
+    # Mode on measures that sanitizer with its positive control, so it runs.
+    on = ServeEngine(sanitize=True, tokenizer=tokenizer, overrides={"sanitize_default": True})
+    record = backend_run(tmp_path / "on", on, ["chat.user"], "on")
+    assert record["engine"]["sanitizer"]["tokenizer_default"] is True
+
+
+@pytest.mark.parametrize(
+    "model",
+    [{"processor_class": "ToyProcessor"}, {"snapshot_files": {"chat_template.json": "0" * 64}}],
+    ids=["processor-class", "processor-file"],
+)
+def test_serve_on_a_snapshot_that_gives_it_a_processor_is_refused(tmp_path, model):
+    engine = ServeEngine(sanitize=True)
+    with pytest.raises(RuntimeError, match=re.escape(cli.PROCESSOR_REFUSAL)):
+        backend_run(tmp_path, engine, ["chat.user"], "on", model=model)
+    assert engine.requests == []
+    # The library renders with the tokenizer's own template, processor or not.
+    record = backend_run(tmp_path / "library", LibraryEngine(), ["chat.user"], "off", model=model)
+    assert record["channels"][0]["id"] == "chat.user"
+
+
+def _added(*extra, think_special=False):
+    """The added tokens an engine reports: the snapshot's, with <think> flagged as asked."""
+    tokens = [
+        {"id": 1000, "content": "<|im_start|>", "special": True},
+        {"id": 1001, "content": "<|im_end|>", "special": True},
+        {"id": 1002, "content": "<think>", "special": think_special},
+    ]
+    return [*tokens, *extra]
+
+
+@pytest.mark.parametrize(
+    "overrides, error, message",
+    [
+        (
+            {"template_sha256": "0" * 64},
+            RuntimeError,
+            "the engine's chat template is not the snapshot's",
+        ),
+        (
+            {"added_tokens": _added(think_special=True)},
+            ModelMismatchError,
+            "the engine's added tokens are not the snapshot's, first at <think> (ID 1002)",
+        ),
+        (
+            {"added_tokens": _added({"id": 1003, "content": "<tool>", "special": True})},
+            ModelMismatchError,
+            "first at <tool> (ID 1003)",
+        ),
+        (
+            {"added_tokens": None},
+            ModelMismatchError,
+            "the engine's added tokens are not the snapshot's, first at <|im_start|> (ID 1000)",
+        ),
+    ],
+    ids=["template", "special-flag", "added-at-load", "no-list"],
+)
+def test_a_snapshot_that_is_not_the_engines_model_stops_the_run(
+    tmp_path, overrides, error, message
+):
+    engine = LibraryEngine(overrides=overrides)
+    with pytest.raises(error, match=re.escape(message)) as caught:
+        backend_run(tmp_path, engine, ["chat.user"], "off")
+    assert str(caught.value).endswith(cli.SNAPSHOT_HINT)
+    assert engine.requests == []
+
+
+def test_a_backend_run_reads_a_snapshot_not_a_gguf_file(tmp_path):
+    model = tmp_path / "m.gguf"
+    model.write_bytes(tiny_model(TOKENS, TYPES))
+    engine = LibraryEngine()
+    prober = Prober(engine=engine.name, backend=engine)
+    with pytest.raises(TypeError, match="reads a Hugging Face snapshot's vocabulary"):
+        run_probe(
+            prober,
+            read_vocab(model),
+            {},
+            {},
+            ["chat.user"],
+            channel_table=LIBRARY_CHANNELS,
+            sanitizer_mode="off",
+        )
+
+
+def test_a_backend_run_whose_control_drifts_keeps_the_channel_and_is_aborted(tmp_path):
+    engine = LibraryEngine(drift_after=5)
+    record = backend_run(tmp_path, engine, ["chat.system", "chat.user"], "off")
+    assert record["run"]["aborted"] == "ControlDriftError in channel 1 of 2"
+    [channel] = record["channels"]
+    assert channel["id"] == "chat.system"
+    assert channel["control"]["repeat_same"] is False
+    assert {p["verdict"] for p in channel["probes"]} == {"error"}
+    assert channel["labels"] == NO_LABELS
+    assert gate.evaluate(record, "r.json").outcome == gate.INCOMPLETE
+
+
+def test_a_sanitizer_not_at_work_stops_the_run_before_any_channel(tmp_path):
+    engine = LibraryEngine(sanitize=True, ignore_sanitizer=True)
+    record = backend_run(tmp_path, engine, ["chat.user"], "on")
+    assert record["run"]["aborted"] == "SanitizerNotAppliedError in channel 1 of 1"
+    assert record["channels"] == []
+    liveness = record["engine"]["sanitizer"]["liveness"]["/v1/chat/completions"]
+    assert liveness["passed"] is False
+    assert liveness["reason"] == "<|im_end|> came back control-token, shape swap"
+
+
+def _work_tree(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    return repo
+
+
+def test_a_held_record_is_not_written_into_a_git_work_tree(tmp_path, capsys):
+    held = backend_run(tmp_path, LibraryEngine(sanitize=True), ["chat.tools.description"], "on")
+    out = _work_tree(tmp_path) / "results" / "r.json"
+    with pytest.raises(disclosure.DisclosureError, match="not written inside a git work tree"):
+        cli._write(held, out)
+    assert not out.parent.exists()
+    # A record that may be committed is written there.
+    clean = backend_run(tmp_path / "clean", LibraryEngine(), ["chat.user"], "off")
+    assert "[!]" not in capsys.readouterr().err
+    cli._write(clean, out)
+    assert json.loads(out.read_text(encoding="utf-8")) == clean
+    assert capsys.readouterr().err == f"[+] wrote {out}\n"
+
+
+def test_a_held_record_is_written_outside_a_git_work_tree(tmp_path, capsys):
+    out = tmp_path / "held" / "r.json"
+    if disclosure.inside_git_worktree(out):
+        pytest.skip("the temporary folder is inside a git work tree")
+    held = backend_run(tmp_path, LibraryEngine(sanitize=True), ["chat.tools.description"], "on")
+    capsys.readouterr()
+    cli._write(held, out)
+    assert json.loads(out.read_text(encoding="utf-8")) == held
+    # The line that names the file says it is not public yet.
+    assert capsys.readouterr().err == f"[+] wrote {out} (disclosure embargoed, not public)\n"
+
+
+def test_main_refuses_to_write_a_held_record_into_a_work_tree(tmp_path, monkeypatch, capsys):
+    held = backend_run(tmp_path, LibraryEngine(sanitize=True), ["chat.tools.description"], "on")
+    model = tmp_path / "m.gguf"
+    model.write_bytes(tiny_model(TOKENS, TYPES))
+    server = FakeServer(tmp_path, special=SAME_IDS)
+    monkeypatch.setattr(cli, "Client", lambda url, **options: server)
+    monkeypatch.setattr(cli, "run_probe", lambda *args, **kwargs: held)
+    out = _work_tree(tmp_path) / "r.json"
+    argv = ["probe", "--gguf", str(model), "--slot-dir", str(tmp_path), "--out", str(out)]
+    assert main(argv) == 2
+    err = capsys.readouterr().err
+    assert "[-] disclosure state embargoed, not public: it is not written inside a git" in err
+    assert not out.exists()
+
+
+def test_a_record_over_the_commit_hooks_limit_is_written_with_a_warning(tmp_path, capsys):
+    out = tmp_path / "big.json"
+    cli._write({"schema": 1, "blob": "a" * (cli.RECORD_LIMIT_KIB * 1024)}, out)
+    err = capsys.readouterr().err
+    assert (
+        "[!] the record is 1001 KiB, over the 1000 KiB a commit takes: split the run into "
+        "several records with --channels"
+    ) in err
+    assert out.is_file()
+
+
+def test_dump_keeps_a_backend_observation_on_one_line():
+    probe = {
+        "literal": "<x>",
+        "verdict": "rejected",
+        "label": None,
+        "evidence": {"placement": "value", "in_control_set": True, "sanitizer_effective": True},
+        "rejected": {"status": None, "kind": "ValueError", "message": "no"},
+        "failed": {"kind": "TypeError", "message": "no"},
+    }
+    text = _dump({"probes": [probe]})
+    assert json.loads(text) == {"probes": [probe]}
+    assert f"    {json.dumps(probe)}" in text.splitlines()
+    # Any other object inside an observation still takes lines of its own.
+    other = _dump({"probes": [{"literal": "<x>", "extra": {"a": 1}}]})
+    assert '      "extra": {"a": 1}' in other.splitlines()
+
+
+def test_cli_vocab_reads_a_snapshot_folder(tmp_path, capsys):
+    folder = write_snapshot(tmp_path / "snapshot")
+    assert main(["vocab", str(folder)]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "1003 tokens, 3 of them added; 3 special literals sent, 0 held back"
+    assert out[1].split() == ["send", "1000", "SPECIAL", "in-template", "-", "<|im_start|>"]
+    assert out[2].split() == ["send", "1001", "SPECIAL", "in-template", "-", "<|im_end|>"]
+    assert out[3].split() == ["send", "1002", "ADDED", "-", "-", "<think>"]
+    assert out[4].split()[:6] == ["send", "-", "NEGATIVE_CONTROL", "-", "-", NEGATIVE_CONTROL]
+    assert out[-1] == (
+        "tokenizer_config.json: sanitize_control_tokens not set, so off; chat_control_tokens "
+        "not set. A run asks the engine for its control set."
+    )
+
+
+def test_cli_vocab_shows_the_snapshots_sanitizer_settings(tmp_path, capsys):
+    config = {"sanitize_control_tokens": True, "chat_control_tokens": ["<|im_end|>"]}
+    folder = write_snapshot(tmp_path / "snapshot", config=config, base={"<think>": 1002})
+    assert main(["vocab", str(folder)]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[3].split() == ["send", "1002", "ADDED", "-", "in-base-vocab", "<think>"]
+    assert out[-1] == (
+        "tokenizer_config.json: sanitize_control_tokens true; chat_control_tokens 1 listed. "
+        "A run asks the engine for its control set."
+    )
+
+
+def test_cli_vocab_refuses_a_folder_that_is_no_snapshot(tmp_path, capsys):
+    folder = tmp_path / "empty"
+    folder.mkdir()
+    assert main(["vocab", str(folder)]) == 2
+    err = capsys.readouterr().err.strip()
+    assert err.startswith("[-] ") and err.endswith(": the snapshot has no tokenizer.json")
+
+
+def _observed(literal, verdict, label=None, effective=True):
+    """One observation of a backend run's channel, as its record holds it."""
+    evidence = {"placement": "value", "in_control_set": True, "sanitizer_effective": effective}
+    return {"literal": literal, "id": 7, "verdict": verdict, "label": label, "evidence": evidence}
+
+
+def _labelled(channel_id, observations, endpoint="/v1/chat/completions"):
+    """A backend run's channel: its observations, then the negative control's, as text."""
+    negative = {"literal": NEGATIVE_CONTROL, "id": None, "verdict": "text", "label": None}
+    return {
+        "id": channel_id,
+        "endpoint": endpoint,
+        "raw_prompt": endpoint == "/v1/completions",
+        "control": {"ok": True, "repeat_same": True},
+        "probes": [*observations, negative],
+    }
+
+
+def test_label_counts_per_channel_and_over_the_run():
+    channels = [
+        _labelled("chat.user", [_observed("<a>", "control-token", LEAK), _observed("<b>", "text")]),
+        _labelled(
+            "chat.tools.parameter.key",
+            [_observed("<a>", "control-token", DICT_KEY), _observed("<b>", "rejected")],
+        ),
+    ]
+    summary = overall(channels)
+    assert [s["labels"] for s in summary["channels"]] == [
+        {**NO_LABELS, LEAK: 1},
+        {**NO_LABELS, DICT_KEY: 1},
+    ]
+    assert list(summary["channels"][0])[4:6] == ["as_ids", "labels"]
+    assert summary["labels"] == {LEAK: 1, DICT_KEY: 1, OUTSIDE_CONTROL_SET: 0}
+    assert summary["rejected"] == 1
+    assert summary["sanitizer_refused_every_request"] is False
+    lines = table({"channels": channels}).splitlines()
+    assert lines[0].split()[-1] == "labels"
+    assert lines[2].split()[-3:] == ["text", "leak", "1"]
+    md = table({"channels": channels}, markdown=True).splitlines()
+    assert md[0] == "| channel | endpoint | special-token literals | negative control | labels |"
+    assert md[3] == (
+        "| `chat.tools.parameter.key` | `/v1/chat/completions` | 1/2 as IDs, 1/2 rejected | text "
+        "| limit:dict-key 1 |"
+    )
+
+
+def test_a_record_without_labels_keeps_its_summary_and_table():
+    summary = overall(NATIVE["channels"])
+    assert "labels" not in summary and "rejected" not in summary
+    assert all("labels" not in s for s in summary["channels"])
+    assert table(NATIVE).splitlines()[0].split()[-2:] == ["negative", "control"]
+
+
+def test_a_table_says_when_the_sanitizer_refused_every_request():
+    refused = [_observed("<a>", "rejected"), _observed("<b>", "rejected")]
+    # A raw prompt's spellings are out of the sanitizer's reach, so they do not count.
+    raw = [_observed("<a>", "control-token", effective=False)]
+    channels = [
+        _labelled("chat.user", refused),
+        _labelled("v1.completions.prompt", raw, "/v1/completions"),
+    ]
+    assert sanitizer_refused_every_request(channels) is True
+    assert overall(channels)["sanitizer_refused_every_request"] is True
+    note = "\n\nThe sanitizer refused every request."
+    assert table({"channels": channels}).endswith(note)
+    assert table({"channels": channels}, markdown=True).endswith(note)
+    channels[0]["probes"][1]["verdict"] = "text"
+    assert sanitizer_refused_every_request(channels) is False
+    assert "refused" not in table({"channels": channels})
+    # Nothing the sanitizer was in effect for, nothing it refused.
+    assert sanitizer_refused_every_request([_labelled("v1.completions.prompt", raw)]) is False
+
+
+def test_compare_names_backend_records_by_engine_version_and_mode(tmp_path, capsys):
+    off = backend_run(tmp_path / "off", LibraryEngine(), ["chat.user"], "off")
+    on = backend_run(tmp_path / "on", LibraryEngine(sanitize=True), ["chat.user"], "on")
+    names = [f"transformers {VERSION} sanitizer:off", f"transformers {VERSION} sanitizer:on"]
+    assert [record_label(record) for record in (off, on)] == names
+    md = compare([off, on], markdown=True).splitlines()
+    assert md[0] == f"| channel | endpoint | {names[0]} | {names[1]} |"
+    # A label shows beside the verdicts, so a label that changes between records shows.
+    assert md[2] == (
+        "| `chat.user` | `/v1/chat/completions` | 3/3 as IDs "
+        "| 1/3 as IDs, 2/3 as text (limit:outside-control-set 1) |"
+    )
+    path = tmp_path / "on.json"
+    path.write_text(json.dumps(on), encoding="utf-8")
+    assert main(["summary", str(path)]) == 0
+    head = capsys.readouterr().out.splitlines()[0]
+    assert head.split()[-1] == "labels"

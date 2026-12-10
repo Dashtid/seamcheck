@@ -3,9 +3,9 @@ import json
 
 import pytest
 from _build import FakeOllama, FakeServer, runner_line, tiny_model
-from test_results import BANNED_KEYS, LOCAL, check_slot_walk
+from test_results import BANNED_KEYS, LOCAL, OLLAMA_PAIR, check_slot_walk
 
-from seamcheck import cli, ollama_lab
+from seamcheck import cli, gate, ollama_lab
 from seamcheck.cli import build_parser, main, run_probe
 from seamcheck.client import ServerError
 from seamcheck.gguf import read_vocab
@@ -31,7 +31,9 @@ RECORD_KEYS = [
     "tokenizer",
     "channels",
     "summary",
+    "disclosure",
 ]
+NO_DISCLOSURE = {"state": "none", "leaks": [], "reported": None, "references": []}
 
 
 def _strings(value, keys):
@@ -88,7 +90,15 @@ def test_an_ollama_record_keeps_the_record_layout(tmp_path):
         never_send=OLLAMA_NEVER_SEND,
     )
     assert list(result) == RECORD_KEYS
-    assert result["schema"] == 1
+    assert result["schema"] == 2
+    assert result["disclosure"] == NO_DISCLOSURE
+    # The IDs come from the saved slot; only /api/chat's requests are rendered again.
+    prompt_ids = result["engine"]["prompt_ids"]
+    assert prompt_ids == {
+        "source": "slot-file",
+        "cross_check": {"/api/chat": ["apply-template"]},
+        "count": "reported_prompt_tokens",
+    }
     block = result["engine"]["runner"]
     assert block["args"] == ["<ollama>/lib/ollama/llama-server.exe"]
     assert block["build_info"] == "fake-1"
@@ -105,6 +115,33 @@ def test_an_ollama_record_keeps_the_record_layout(tmp_path):
     sent = json.dumps([body for _, body in front.requests + runner.requests], ensure_ascii=False)
     for bad in OLLAMA_NEVER_SEND:
         assert bad not in sent
+
+
+def test_a_committed_schema_1_record_and_a_new_one_read_alike(tmp_path):
+    # Both hold the slot's IDs; only the new one says so, beside its disclosure block.
+    _, old = gate.load_record(OLLAMA_PAIR[0])
+    model = _model(tmp_path)
+    _, _, prober = _ollama_prober(tmp_path)
+    new = run_probe(
+        prober,
+        read_vocab(model),
+        {"file": model.name, "chat_template_sha256": None},
+        {"name": "Ollama", "mode": NATIVE},
+        ["api.chat.user"],
+        channel_table=OLLAMA_CHANNELS,
+        runner_key="runner",
+        never_send=OLLAMA_NEVER_SEND,
+    )
+    assert (old["schema"], new["schema"]) == (1, 2)
+    assert "prompt_ids" not in old["engine"] and "disclosure" not in old
+    for record in (old, new):
+        evaluation = gate.evaluate(record, "r.json")
+        assert (evaluation.engine, evaluation.mode, evaluation.source) == (
+            "Ollama",
+            NATIVE,
+            "slot-file",
+        )
+        assert (evaluation.disclosure, evaluation.embargoed) == ("none", False)
 
 
 def test_a_literal_with_an_ollama_media_spelling_is_held_back(tmp_path):
@@ -220,6 +257,7 @@ def test_cli_ollama_lab_writes_a_clean_record(tmp_path, monkeypatch, mode):
 
     record = json.loads(out.read_text(encoding="utf-8"))
     assert list(record) == RECORD_KEYS
+    assert (record["schema"], record["disclosure"]) == (2, NO_DISCLOSURE)
     assert "aborted" not in record["run"]
     engine = record["engine"]
     assert (engine["name"], engine["mode"], engine["version"]) == ("Ollama", mode, "0.40.19")

@@ -7,21 +7,42 @@ import urllib.parse
 from collections import Counter
 
 import pytest
-from test_gate import judged, make_channel, make_record, write_record
+from test_gate import (
+    judged,
+    make_channel,
+    make_labelled_channel,
+    make_record,
+    make_record_2,
+    write_record,
+)
 from test_results import FIRST, OLLAMA_PAIR, ROOT
 
 from seamcheck import __version__
+from seamcheck.channels import CHANNELS, select
 from seamcheck.cli import _dump, main
-from seamcheck.gate import evaluate, load_record
+from seamcheck.disclosure import EMBARGOED, PUBLIC, REPORTED
+from seamcheck.gate import (
+    FROM_LIBRARY,
+    FROM_SERVE_CAPTURE,
+    FROM_SLOT_FILE,
+    PROMPT_SOURCES,
+    evaluate,
+    load_record,
+)
+from seamcheck.hf_channels import SERVE_CHANNELS
+from seamcheck.labels import DICT_KEY, LEAK
 from seamcheck.probe import ALTERED, CONTROL_TOKEN, TEXT
 from seamcheck.sarif import (
     FINGERPRINT,
+    RECORD_IN_SHORT,
+    RECORD_OF_THE_PROMPT,
     RULE_IDS,
     SCHEMA_URI,
     artifact_uri,
     build_sarif,
     channel_lines,
     inside,
+    rules,
 )
 
 RECORDS = (FIRST, *OLLAMA_PAIR)
@@ -467,6 +488,25 @@ def test_fingerprints_tell_engines_apart_for_the_same_model_and_mode(tmp_path):
     assert len({r["partialFingerprints"][FINGERPRINT] for r in results}) == 2
 
 
+def test_a_channel_keeps_its_fingerprint_whatever_its_field_text(tmp_path):
+    # serve's chat.assistant.prefill names the turn as serve renders it; its id, and with
+    # it each alert's identity, is the v0.1 channel's.
+    v01, served = (
+        select(["chat.assistant.prefill"], table)[0] for table in (CHANNELS, SERVE_CHANNELS)
+    )
+    assert v01.field != served.field
+    results = []
+    for channel in (v01, served):
+        found = make_channel(channel.id, [("<a>", CONTROL_TOKEN)], field=channel.field)
+        record = make_record_2(found, source=FROM_SERVE_CAPTURE)
+        sarif = build_sarif([evaluate(record, "run.json")], [""], tmp_path)
+        [result] = sarif["runs"][0]["results"]
+        assert result["properties"]["field"] == channel.field
+        results.append(result)
+    assert results[0]["partialFingerprints"] == results[1]["partialFingerprints"]
+    assert results[1]["message"]["text"].startswith(f"Text in {served.field} of ")
+
+
 def _link_ends(text):
     """Each ] before a ( that no backslash escapes: where an embedded link could end."""
     return [m.group() for m in re.finditer(r"(\\*)\]\(", text) if len(m.group(1)) % 2 == 0]
@@ -497,6 +537,136 @@ def test_record_text_cannot_form_a_link_in_a_message(tmp_path):
     # The properties keep each spelling as it is.
     assert results[0]["properties"]["spellings"][0] == {"text": link, "id": 1000}
     assert results[1]["properties"]["spellings"] == ["[a](1)"]
+
+
+HOW = (
+    "How seamcheck knows: it sends each special-token spelling of the model as text inside a "
+    "marker and reads the token IDs from the engine's record of the prompt. "
+)
+
+
+@pytest.mark.parametrize(
+    "sources, named",
+    [
+        ((FROM_SLOT_FILE,), (FROM_SLOT_FILE,)),
+        ((FROM_LIBRARY,), (FROM_LIBRARY,)),
+        ((FROM_SERVE_CAPTURE,), (FROM_SERVE_CAPTURE,)),
+        (
+            (FROM_SERVE_CAPTURE, FROM_SLOT_FILE, FROM_SERVE_CAPTURE),
+            (FROM_SLOT_FILE, FROM_SERVE_CAPTURE),
+        ),
+        (PROMPT_SOURCES, PROMPT_SOURCES),
+        ((), (FROM_SLOT_FILE,)),
+    ],
+    ids=["slot", "library", "serve", "mixed", "all", "none"],
+)
+def test_the_rules_say_how_each_engine_records_the_prompt(sources, named):
+    control = rules(sources)[0]
+    short = ", ".join(RECORD_IN_SHORT[source] for source in named)
+    assert control["fullDescription"]["text"].endswith(
+        f"from the engine's record of the prompt ({short}); it never judges an engine by "
+        "its version number."
+    )
+    for rule in rules(sources):
+        assert len(rule["fullDescription"]["text"]) <= 1024
+        how = rule["help"]["markdown"].split("\n\n")[1]
+        sentences = [RECORD_OF_THE_PROMPT[source] for source in named]
+        assert (
+            how == HOW + " ".join(sentences) + " It never judges an engine by its version number."
+        )
+        assert "`" not in rule["help"]["text"]
+
+
+def test_a_run_of_backend_records_names_their_record_of_the_prompt(tmp_path):
+    found = [("<a>", CONTROL_TOKEN)]
+    library = evaluate(make_record_2(make_channel("chat.user", found)), "a.json")
+    serve = make_record_2(make_channel("chat.user", found), source=FROM_SERVE_CAPTURE)
+    sarif = build_sarif([library, evaluate(serve, "b.json")], ["", ""], tmp_path)
+    control = sarif["runs"][0]["tool"]["driver"]["rules"][0]
+    short = f"{RECORD_IN_SHORT[FROM_LIBRARY]}, {RECORD_IN_SHORT[FROM_SERVE_CAPTURE]}"
+    assert f"({short});" in control["fullDescription"]["text"]
+    assert RECORD_OF_THE_PROMPT[FROM_SLOT_FILE] not in control["help"]["markdown"]
+    # The committed records hold the slot's IDs.
+    slot = build_sarif([judged(make_channel("chat.user", found))], [""], tmp_path)
+    assert slot["runs"][0]["tool"]["driver"]["rules"] == rules()
+
+
+def test_a_labelled_finding_carries_its_labels(tmp_path):
+    observations = (
+        ("<a>", CONTROL_TOKEN, DICT_KEY),
+        ("<b>", CONTROL_TOKEN, LEAK),
+        ("<c>", TEXT, None),
+    )
+    channel = make_labelled_channel("chat.tools.parameter.key", observations)
+    evaluation = evaluate(make_record_2(channel, state=PUBLIC), "run.json")
+    sarif = build_sarif([evaluation], [""], tmp_path)
+    [result] = sarif["runs"][0]["results"]
+    assert result["properties"]["labels"] == {LEAK: 1, DICT_KEY: 1}
+    assert result["message"]["text"].endswith(
+        "Spellings: <a> (1000), <b> (1001); labels: leak 1, limit:dict-key 1; record: "
+        "llama.cpp llama-server b1-test, model m.gguf."
+    )
+    assert sarif["runs"][0]["properties"]["records"][0]["disclosure"] == PUBLIC
+    # A finding without labels names none.
+    plain = judged(make_channel("chat.user", [("<a>", CONTROL_TOKEN)]))
+    [result] = build_sarif([plain], [""], tmp_path)["runs"][0]["results"]
+    assert "labels" not in result["properties"]
+    assert "labels:" not in result["message"]["text"]
+
+
+@pytest.mark.parametrize("state", [EMBARGOED, REPORTED])
+def test_check_writes_no_sarif_for_a_record_not_public_yet(tmp_path, monkeypatch, capsys, state):
+    monkeypatch.chdir(tmp_path)
+    write_record(tmp_path, make_record_2(make_labelled_channel(), state=state), "held.json")
+    # The finding stands; the upload, which can make its alerts public, does not happen.
+    assert main(["check", "held.json", "--sarif", "s.sarif"]) == 1
+    assert not (tmp_path / "s.sarif").exists()
+    captured = capsys.readouterr()
+    assert captured.err == (
+        "[!] no SARIF written: held.json not public yet (disclosure embargoed or reported), "
+        "and a SARIF upload can be public; --allow-embargoed writes it anyway\n"
+    )
+    assert captured.out.startswith(f"[!] held.json: disclosure {state}, not public: ")
+    # A check that would be clean is incomplete without its SARIF file.
+    argv = ["check", "held.json", "--allow", "chat.user", "--sarif", "s.sarif"]
+    assert main(argv) == 2
+    assert capsys.readouterr().out.rstrip().endswith("result: incomplete (exit 2)")
+
+
+def test_allow_embargoed_writes_the_sarif_and_names_the_records_state(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.chdir(tmp_path)
+    write_record(tmp_path, make_record_2(make_labelled_channel()), "held.json")
+    assert main(["check", "held.json", "--sarif", "s.sarif", "--allow-embargoed"]) == 1
+    assert capsys.readouterr().err == "[+] wrote s.sarif\n"
+    [run] = json.loads((tmp_path / "s.sarif").read_text(encoding="utf-8"))["runs"]
+    [record] = run["properties"]["records"]
+    assert (record["outcome"], record["disclosure"]) == ("findings", EMBARGOED)
+    assert run["results"][0]["properties"]["labels"] == {LEAK: 1}
+
+
+def test_fingerprints_tell_sanitizer_modes_and_snapshots_apart(tmp_path):
+    snapshot = {"repo": "example/toy-chat", "revision": "01" * 20, "sha256": "aa" * 32}
+
+    def build(mode, model):
+        engine = {"name": "transformers", "version": "9.8.7", "mode": mode}
+        found = make_channel("chat.user", [("<a>", CONTROL_TOKEN)])
+        record = make_record_2(found, engine=engine, model=model)
+        sarif = build_sarif([evaluate(record, "run.json")], [""], tmp_path)
+        [result] = sarif["runs"][0]["results"]
+        return result["partialFingerprints"][FINGERPRINT], sarif["runs"][0]["properties"]
+
+    off, _ = build("sanitizer:off", snapshot)
+    on, properties = build("sanitizer:on", snapshot)
+    assert off != on
+    assert build("sanitizer:on", {**snapshot, "sha256": "bb" * 32})[0] != on
+    # The snapshot's files name the model, whatever its revision is called.
+    assert build("sanitizer:on", {**snapshot, "revision": "02" * 20})[0] == on
+    assert properties["records"][0]["label"] == (
+        "transformers 9.8.7 sanitizer:on, model example/toy-chat@010101010101"
+    )
+    assert properties["records"][0]["model"] == {"sha256": "aa" * 32}
 
 
 def test_the_sarif_of_hand_built_results_reads_back(tmp_path):

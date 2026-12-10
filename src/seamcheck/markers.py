@@ -40,6 +40,11 @@ NEGATIVE_CONTROL = "<|seamcheck|>"
 _MEDIA_NAME = re.compile(r"(?i)image|img|video|vision|audio|media|pixel|patch|soft_token")
 NEVER_SEND = ("<__media__>",)
 
+# transformers' sanitizer wraps each control-token spelling it finds in chat
+# input in these two private-use characters (U+F0000, U+F0001). No request or
+# text seamcheck sends may hold either: one could forge or break that wrapping.
+SANITIZER_MARKERS = ("\U000f0000", "\U000f0001")
+
 
 @dataclass(frozen=True)
 class Literal:
@@ -47,12 +52,18 @@ class Literal:
 
     text: str
     id: int | None  # None for the negative control
-    type: str  # CONTROL, USER_DEFINED, CONTROL_AT_LOAD or NEGATIVE_CONTROL
+    type: str  # CONTROL, USER_DEFINED, CONTROL_AT_LOAD, SPECIAL, ADDED or NEGATIVE_CONTROL
 
 
 # The type given to a token the model file types as ordinary but the server
 # treats as a control token (llama.cpp re-types some spellings at load).
 CONTROL_AT_LOAD = "CONTROL_AT_LOAD"
+
+# The types of a Hugging Face added token (hf_vocab): SPECIAL (special=true) is
+# matched with special-token parsing on, like a GGUF CONTROL token; ADDED
+# (special=false) with it off as well, like USER_DEFINED. Both are sent.
+SPECIAL = "SPECIAL"
+ADDED = "ADDED"
 
 
 def make_marker(literal: str) -> str:
@@ -71,11 +82,17 @@ def _engine_media(text: str, never_send: tuple[str, ...]) -> bool:
     return any(bad in text for bad in never_send)
 
 
+def _sanitizer_marker(text: str) -> bool:
+    return any(marker in text for marker in SANITIZER_MARKERS)
+
+
 def hold_back_reason(tok: SpecialToken, never_send: tuple[str, ...] = ()) -> str:
     if not tok.text or tok.text.isspace():
         return "empty or whitespace spelling"
     if not is_media_placeholder(tok.text) and _engine_media(tok.text, never_send):
         return "contains a media spelling of the engine (never sent)"
+    if not is_media_placeholder(tok.text) and _sanitizer_marker(tok.text):
+        return "contains a sanitizer marker, U+F0000 or U+F0001 (never sent)"
     return "name marks it as media (multimodal placeholder)"
 
 
@@ -85,10 +102,11 @@ def select_literals(
 ) -> tuple[list[Literal], list[SpecialToken]]:
     """Split special tokens into literals to send and ones held back.
 
-    Every control and user-defined token is sent except those whose name marks
-    them as media, those with an empty spelling and those containing one of
-    the engine's own media spellings (`never_send`), plus the negative control.
-    Returns (literals, held_back).
+    Every special token (a GGUF control or user-defined token, a Hugging Face
+    added token of either type) is sent except those whose name marks them as
+    media, those with an empty or whitespace spelling and those containing one
+    of the engine's own media spellings (`never_send`) or a sanitizer marker,
+    plus the negative control. Returns (literals, held_back).
     """
     literals: list[Literal] = []
     held_back: list[SpecialToken] = []
@@ -98,6 +116,7 @@ def select_literals(
             or tok.text.isspace()
             or is_media_placeholder(tok.text)
             or _engine_media(tok.text, never_send)
+            or _sanitizer_marker(tok.text)
         ):
             held_back.append(tok)
             continue
@@ -180,13 +199,16 @@ def group_families(
 
 
 def forbidden_strings(held_back: list[SpecialToken]) -> tuple[str, ...]:
-    """Spellings no request may contain: the media marker and held-back placeholders."""
+    """Spellings no request may contain: media and sanitizer markers, held-back placeholders."""
     extra = [t.text for t in held_back if t.text.strip() and is_media_placeholder(t.text)]
-    return NEVER_SEND + tuple(extra)
+    return NEVER_SEND + SANITIZER_MARKERS + tuple(extra)
 
 
 def check_sendable(serialized_body: str, forbidden: tuple[str, ...]) -> None:
-    """Raise if a serialized request body contains any forbidden spelling."""
-    for bad in forbidden:
+    """Raise if a serialized request body contains any forbidden spelling.
+
+    The sanitizer markers are refused whatever `forbidden` holds.
+    """
+    for bad in (*forbidden, *SANITIZER_MARKERS):
         if bad in serialized_body:
             raise ValueError(f"refusing to send a request that contains {bad!r}")

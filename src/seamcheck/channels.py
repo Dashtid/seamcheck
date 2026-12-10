@@ -58,7 +58,7 @@ def _oai_tool(description: str = TOOL_DOC, zone_doc: str = "IANA time zone") -> 
     }
 
 
-def _tool_call(name: str = TOOL_NAME, arguments: str = "{}") -> Body:
+def _tool_call(name: str = TOOL_NAME, arguments: str | Body = "{}") -> Body:
     return {"id": CALL_ID, "type": "function", "function": {"name": name, "arguments": arguments}}
 
 
@@ -148,6 +148,21 @@ def _args_json(marker: str) -> str:
     return json.dumps({"zone": marker}, ensure_ascii=False)
 
 
+def _args_json_key(marker: str) -> str:
+    # The marker as the arguments' one key, spelled as sent, as in _args_json.
+    return json.dumps({marker: "UTC"}, ensure_ascii=False)
+
+
+# Where a channel puts its marker: in a string value, as a key of an object the
+# request carries, as a key inside a JSON string the server parses into an
+# object, or in a template keyword argument. A sanitizer may treat each apart.
+VALUE = "value"
+KEY_OBJECT = "key-object"
+KEY_STRING = "key-string"
+KWARG = "kwarg"
+PLACEMENTS = (VALUE, KEY_OBJECT, KEY_STRING, KWARG)
+
+
 @dataclass(frozen=True)
 class Channel:
     """One request field that can carry marker text into the prompt."""
@@ -164,6 +179,12 @@ class Channel:
     # (llama-server's /apply-template, Ollama's _debug_render_only), so the
     # observed tokens can be cross-checked against a re-tokenization of it.
     templated_chat: bool = False
+    # Where the marker sits, one of PLACEMENTS.
+    placement: str = VALUE
+
+    def __post_init__(self) -> None:
+        if self.placement not in PLACEMENTS:
+            raise ValueError(f"unknown placement {self.placement!r}")
 
 
 CHANNELS: tuple[Channel, ...] = (
