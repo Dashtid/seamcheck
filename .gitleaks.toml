@@ -1,0 +1,17 @@
+# gitleaks reads this file on top of its default rules ([extend] useDefault).
+#
+# A seamcheck record keeps the SHA-256 of each model file it read, keyed by the
+# file's name. Names such as tokenizer.json and special_tokens_map.json make the
+# generic-api-key rule read those digests as keys. They are hashes of public
+# files. This allows a value that is exactly 64 lowercase hex digits, in a
+# record under results/, and nothing else.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "SHA-256 digests of model files in seamcheck records"
+condition = "AND"
+paths = ['''^results/[^/]+\.json$''']
+regexTarget = "secret"
+regexes = ['''^[0-9a-f]{64}$''']

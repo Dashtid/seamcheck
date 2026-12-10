@@ -601,6 +601,9 @@ def test_cached_counts_show_the_slot_held_the_previous_prompt(path):
     if path in PREDATES_CACHED_AND_SPELLING:
         assert "reported_cached_tokens" not in record["channels"][0]["control"]
         return
+    source = prompt_source(record)
+    if source != FROM_SLOT_FILE:
+        pytest.skip(f"no slot: the record's prompt IDs come from {source}")
     missing = walk_premises_missing(record)
     if missing is not None:
         pytest.skip(f"the slot walk's premises are not on record: {missing}")
@@ -741,6 +744,62 @@ def test_readme_table_is_generated_from_the_third_record():
 def test_readme_compares_the_ollama_records_side_by_side():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert compare([_load(path) for path in OLLAMA_PAIR], markdown=True) in readme
+
+
+# The fourth result: transformers 5.25.1 as a library and as `transformers serve`, each model
+# with the sanitizer off (serve: the tokenizer's default) and on. The README compares each
+# engine's four records side by side, under these column names.
+_RESULTS = ROOT / "results"
+FOURTH_LIBRARY = {
+    "Qwen3 off": _RESULTS / "2026-12-10-transformers-5.25.1-qwen3-0.6b-sanitizer-off.json",
+    "Qwen3 on": _RESULTS / "2026-12-10-transformers-5.25.1-qwen3-0.6b-sanitizer-on.json",
+    "SmolLM3 off": _RESULTS
+    / "2026-12-10-transformers-5.25.1-smollm3-3b-tokenizer-sanitizer-off.json",
+    "SmolLM3 on": _RESULTS
+    / "2026-12-10-transformers-5.25.1-smollm3-3b-tokenizer-sanitizer-on.json",
+}
+FOURTH_SERVE = {
+    "Qwen3 default": _RESULTS
+    / "2026-12-10-transformers-serve-5.25.1-qwen3-0.6b-sanitizer-default.json",
+    "Qwen3 on": _RESULTS / "2026-12-10-transformers-serve-5.25.1-qwen3-0.6b-sanitizer-on.json",
+    "tiny SmolLM3 default": _RESULTS
+    / "2026-12-10-transformers-serve-5.25.1-tiny-smollm3-sanitizer-default.json",
+    "tiny SmolLM3 on": _RESULTS
+    / "2026-12-10-transformers-serve-5.25.1-tiny-smollm3-sanitizer-on.json",
+}
+
+
+def test_the_transformers_records_are_committed():
+    for group, engine, modes in (
+        (FOURTH_LIBRARY, "transformers", ["sanitizer:off", "sanitizer:on"] * 2),
+        (FOURTH_SERVE, "transformers-serve", ["sanitizer:default", "sanitizer:on"] * 2),
+    ):
+        assert set(group.values()) <= set(RECORDS)
+        records = [_load(path) for path in group.values()]
+        assert [record["engine"]["name"] for record in records] == [engine] * 4
+        assert [record["engine"]["mode"] for record in records] == modes
+        assert {record["engine"]["version"] for record in records} == {"5.25.1"}
+    # The library ran on SmolLM3-3B's tokenizer and template files alone; serve, which loads
+    # weights, on a tiny test model whose tokenizer and template files are those, byte for byte.
+    smollm3 = _load(FOURTH_LIBRARY["SmolLM3 on"])["model"]
+    tiny = _load(FOURTH_SERVE["tiny SmolLM3 on"])["model"]
+    assert (smollm3["repo"], smollm3["weights"]) == ("HuggingFaceTB/SmolLM3-3B", "absent")
+    assert tiny["files"] == smollm3["files"]
+    assert tiny["template_sha256"] == smollm3["template_sha256"]
+
+
+@pytest.mark.parametrize("group", [FOURTH_LIBRARY, FOURTH_SERVE], ids=["library", "serve"])
+def test_readme_compares_the_transformers_records_side_by_side(group):
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    records = [_load(path) for path in group.values()]
+    assert compare(records, labels=list(group), markdown=True) in readme
+
+
+def test_readme_cites_every_reference_a_committed_record_names():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for path in RECORDS:
+        for url in (_load(path).get("disclosure") or {}).get("references", []):
+            assert url in readme, (path.name, url)
 
 
 def _tracked_text_files():

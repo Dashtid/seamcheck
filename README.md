@@ -12,11 +12,15 @@ tokens be "encoded as literal characters and cannot be injected into the model c
 Most checks for this watch what the model does afterwards. seamcheck reads the token IDs the
 server actually holds for the prompt.
 
+seamcheck also measures a sanitizer meant to stop this, transformers' `sanitize_control_tokens`,
+in the library and in `transformers serve` (the fourth result below).
+
 ## How it works
 
 - A **channel** is one request field that can carry text into the prompt: a system message, a
   tool result, a tool description, an Anthropic `tool_result` block, an infill prefix, and so on.
-  Each engine has a channel table of its own: 47 channels for llama-server, 76 for Ollama.
+  Each engine has a channel table of its own: 47 channels for llama-server, 76 for Ollama, 24 for
+  transformers as a library and 33 for `transformers serve`.
 - The **spellings** are every special token the server knows: the control and user-defined
   tokens typed in the GGUF file, plus any token the server promotes to a control token when it
   loads the model (seamcheck asks the server, through `/tokenize`, about every vocabulary entry
@@ -92,6 +96,55 @@ server actually holds for the prompt.
 - Records made from 6 December 2026 on also list the model's families under `families`, and
   name the channels not served for the model in their summary, under `channels_not_served`.
 
+### transformers: the library and serve
+
+transformers has no slot file, so the IDs come from transformers itself, and its records hold no
+cache counts. `transformers-lab` runs a helper with your transformers environment's Python, which
+renders each request with `apply_chat_template` and `tokenize=True` and reports the IDs it returns.
+Each library request is a chat-completions body, passed as a library caller would pass it: its
+messages and tools, the `documents` in its `chat_template_kwargs` as documents and the rest as
+template keyword arguments (the `kwargs.*` channels), so the library table lists its channels under
+`/v1/chat/completions`. `serve-lab` starts stock `transformers serve` through a wrapper that writes
+down the IDs of every prompt that reaches the model, since serve's HTTP answers carry only a token
+count. The spellings are the tokenizer's added tokens, with families and the media hold-back as for
+a GGUF file.
+
+The sanitizer, `apply_chat_template(sanitize_control_tokens=True)`, works on a **control set** of
+spellings, which transformers builds from the tokenizer and its chat template. It marks each one
+that a string value of the request holds: it wraps the spelling in two private-use characters,
+U+F0000 and U+F0001, the sanitizer markers. It then encodes each marked spelling as text, apart
+from the text around it and without those markers: the sanitizer's own encoding.
+
+- The IDs are cross-checked, and a disagreement stops the run; the record names the check of each
+  channel's control and each probe. The helper also renders each library request as text, with
+  `tokenize=False` and the sanitizer off. `apply-template` (sanitizer off): the library tokenizes
+  that text to the same IDs; one library does both, so this is no independent check of the IDs.
+  `decode-text` (sanitizer on): the IDs decode to that text once escaped sanitizer markers are
+  removed. `replay` (serve, chat completions): the helper runs serve's own conversion of the
+  request and gets the same IDs. `count` (serve, other endpoints): serve's reported prompt length
+  is the number of captured IDs, which ties the capture to the request but does not check what the
+  IDs are.
+- The library runs with the sanitizer `off` or `on`, passed on every call; serve with the
+  tokenizer's `default` or `on`, set only by serve's `--chat-template-kwargs`, never by a request.
+- In mode `on`, a **positive control** opens each endpoint the sanitizer covers (chat completions,
+  and serve's Responses): the model's end-of-turn token, sent as user text, must come back as text
+  in the sanitizer's own encoding, or the run stops.
+- Where the sanitizer is in effect (asked for, covering the endpoint, its positive control
+  passed), two more shapes apply: `swap-sanitized`, a `text` window in the sanitizer's own encoding
+  of a control-set spelling, and `residue`, a `control-token` window holding a sanitizer marker as
+  escaped text.
+- A **label** explains each `control-token` verdict where the sanitizer is in effect, and never
+  changes it; the first of these that matches applies. `limit:dict-key`: a key of an object the
+  request itself sends, which transformers documents it does not sanitize.
+  `limit:outside-control-set`: a spelling outside the control set, which it documents it leaves
+  alone. `leak`: anything else, including a key inside a JSON string that serve parses into an
+  object. Raw prompt APIs get no label.
+- A record with a `leak` is `embargoed`, and no option changes that. seamcheck writes no
+  `embargoed` or `reported` record inside a git work tree. `seamcheck disclose` moves a record on
+  by hand, to `reported` on a date or to `public` with https references, never back. A record
+  under this repository's `results/` holds no `leak` or is `public`: its tests refuse any other,
+  and so does `scripts/check_embargo.py` (standard library only) for the files it is given.
+
 ## What it does not do
 
 - It sends harmless marker text through a fixed set of fields. No payloads, no generated variants,
@@ -112,12 +165,20 @@ server actually holds for the prompt.
   it refuses HTTP redirects.
 - It judges a server only by the token IDs that server held for each request, never by its
   version number.
+- The library's `kwargs.*` channels run only where the installed transformers marks template
+  keyword arguments for its sanitizer and the template reads the variable.
+- `serve-lab` probes only a `transformers serve` it starts itself, and measures that server's own
+  sanitizer setting: no request sets `sanitize_control_tokens`. serve has no Anthropic Messages
+  API, `/completion` or `/infill`, so its table has no such channels.
+- It sends whole spellings, never crafted ones, so it cannot see a control token that a template
+  builds by joining or deleting strings.
 
 ## Usage
 
 Python 3.11 or later, standard library only. seamcheck is not on PyPI: install it from a clone,
 as below, or from a release tag with `pip install git+https://github.com/Dashtid/seamcheck@v0.1.0`.
-Each command is one line, for any shell.
+transformers support, `disclose` and `check --allow-embargoed` are on main only, not in the v0.1.0
+release. Each command is one line, for any shell.
 
 ```text
 pip install -e .
@@ -137,8 +198,9 @@ llama-server with
 `LLAMA_*`, `GGML_*` and Hugging Face environment variables; it probes every channel and stops the
 server. Keep the work directory at `./work`, which `.gitignore` excludes: it holds raw server logs
 and rendered prompts. `summary` prints a record's table; given two or more records, it prints one
-column per record, headed by its Ollama mode or its llama-server build, or by its file name where
-two headings would be the same.
+column per record, headed by its Ollama mode, its llama-server build, or its transformers engine,
+version and sanitizer mode (as in `transformers-serve 5.25.1 sanitizer:on`), or by its file name
+where two headings would be the same.
 
 To probe a llama-server you started yourself, create the slot directory first, start the server
 with one slot, its host-memory prompt cache off and slot saving on, and run `probe` while nobody
@@ -182,6 +244,31 @@ unless Ollama's log shows cloud features off and CPU-only compute, and Ollama li
 that carries the `--template` file. It probes every Ollama channel, then stops Ollama by its PID,
 which ends the runner too. The work directory then holds Ollama's logs, which name local paths.
 
+To probe transformers (on Windows only, like `ollama-lab`), build a virtual environment outside the
+clone from a hash-locked requirements file: transformers, a CPU-only torch and, for `serve-lab`,
+`transformers[serving]`. The labs run offline, so the model's Hugging Face snapshot must be on disk
+(`seamcheck vocab` takes its folder too). Run a lab once per `--sanitizer` mode, `off` or `on` for
+the library and `default` or `on` for serve, each time with a new run folder (`--work`) outside any
+git work tree:
+
+```text
+seamcheck transformers-lab --python ../hf-venv/Scripts/python.exe --lock ../hf-venv/requirements.txt --snapshot ../models/Qwen3-0.6B --repo Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca --sanitizer on --work ../hf-work/library-on --out results/library-on.json
+
+seamcheck serve-lab --python ../hf-venv/Scripts/python.exe --lock ../hf-venv/requirements.txt --snapshot ../models/Qwen3-0.6B --repo Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca --sanitizer default --work ../hf-work/serve-default --out results/serve-default.json
+```
+
+`--revision` is the snapshot's commit; the record keeps it and the `--lock` file's SHA-256. Each
+lab runs in an environment built from nothing (offline switches set, no GPU visible, no token or
+proxy, its folders in the run folder) and refuses a torch that can reach a GPU or a snapshot with
+a `tool_use` chat template. It stops, marking the record aborted, if `netstat -ano`, polled every
+second, shows one of its sockets off loopback. `serve-lab` needs 3.5 GiB of free memory and port
+8790 (or `--port`), and runs serve on 127.0.0.1 with `--device cpu`. It refuses a snapshot that
+names a processor or holds a processor file, and mode `default` for a tokenizer whose config turns
+the sanitizer on. The run folder keeps serve's log and the capture, which name local paths. A record
+with a `leak` is not written into a git work tree: it stays in the run folder as `record.json`, and
+the command exits 2. `seamcheck disclose RECORD --reported YYYY-MM-DD` or `--public URL` (https)
+rewrites its disclosure in place; a `public` record may go into a git work tree.
+
 ## Gate a server in CI
 
 `check` reads saved records and sets its exit code from them, so a CI job can fail on a finding.
@@ -211,7 +298,7 @@ result: findings (exit 1)
 | --- | --- | --- |
 | 0 | `clean` | no channel the check judges turns special-token text into control tokens |
 | 1 | `findings` | at least one does |
-| 2 | `incomplete` | the check could not judge every channel, a file is not a seamcheck record, or `--sarif` could not write its file |
+| 2 | `incomplete` | the check could not judge every channel, a file is not a seamcheck record, or `--sarif` could not write its file or held it back for a record not public yet |
 
 The check judges every channel except three kinds. Raw prompt APIs take special tokens by design,
 so they are listed as notes. Channels you accept with `--allow` (comma-separated channel ids; an
@@ -220,6 +307,12 @@ the model (llama-server refused their control for want of fill-in-the-middle tok
 as such: no text reaches the model through them. An `altered` verdict is a warning: the template
 or server rewrote the text around the spelling, so seamcheck could not confirm it stayed text.
 None of these fail the check.
+
+A label (under How it works) never changes a verdict: a labelled channel fails the check like any
+other. `check` adds the counts, as in `21 of 21 spellings (leak 15, limit:outside-control-set 6)`.
+A record not public yet (`embargoed` or `reported`) puts a line at the top of the output, under the
+heading with `--markdown`, asking to keep the record, this output and any SARIF from it private
+until `seamcheck disclose` marks it public.
 
 A channel's verdicts are not trusted, and the channel is not judged, when:
 
@@ -261,6 +354,8 @@ chat capability, or a decision model), and a server like that must not pass. A r
 - No file when the check is incomplete: `check` writes none, and first removes one an earlier check
   left at that path. Code scanning closes every alert that a new upload does not report again, so a
   partial upload would close the alerts of the channels it could not judge.
+- No file for a record not public yet, unless you pass `--allow-embargoed`: an upload can make its
+  alerts public. A check that would be clean is then incomplete; a finding still exits 1.
 - A record probed with `--channels` holds only those channels. Upload its file under a `category`
   of its own: under the category of a full run, it would close the alerts of every channel it left
   out.
@@ -733,10 +828,163 @@ cached exactly the prefix it shares with the previous request, all but its last 
 previous prompt holds the whole new one (94 of them). A second run, not committed, held the same
 tokens and verdicts in every request.
 
+## Fourth result: transformers 5.25.1, library and serve
+
+Records, library: [results/2026-12-10-transformers-5.25.1-qwen3-0.6b-sanitizer-off.json](results/2026-12-10-transformers-5.25.1-qwen3-0.6b-sanitizer-off.json),
+[results/2026-12-10-transformers-5.25.1-qwen3-0.6b-sanitizer-on.json](results/2026-12-10-transformers-5.25.1-qwen3-0.6b-sanitizer-on.json),
+[results/2026-12-10-transformers-5.25.1-smollm3-3b-tokenizer-sanitizer-off.json](results/2026-12-10-transformers-5.25.1-smollm3-3b-tokenizer-sanitizer-off.json)
+and [results/2026-12-10-transformers-5.25.1-smollm3-3b-tokenizer-sanitizer-on.json](results/2026-12-10-transformers-5.25.1-smollm3-3b-tokenizer-sanitizer-on.json).
+Serve: [results/2026-12-10-transformers-serve-5.25.1-qwen3-0.6b-sanitizer-default.json](results/2026-12-10-transformers-serve-5.25.1-qwen3-0.6b-sanitizer-default.json),
+[results/2026-12-10-transformers-serve-5.25.1-qwen3-0.6b-sanitizer-on.json](results/2026-12-10-transformers-serve-5.25.1-qwen3-0.6b-sanitizer-on.json),
+[results/2026-12-10-transformers-serve-5.25.1-tiny-smollm3-sanitizer-default.json](results/2026-12-10-transformers-serve-5.25.1-tiny-smollm3-sanitizer-default.json)
+and [results/2026-12-10-transformers-serve-5.25.1-tiny-smollm3-sanitizer-on.json](results/2026-12-10-transformers-serve-5.25.1-tiny-smollm3-sanitizer-on.json).
+Engine: transformers 5.25.1 with tokenizers 0.23.3, Jinja2 3.1.6, `huggingface_hub` 2.5.0 and a
+CPU-only torch 2.15.0, on Python 3.14.10 and Windows, offline, from a hash-locked requirements file
+(each record holds its SHA-256); serve listened on 127.0.0.1, and no `netstat` poll saw a socket off
+loopback. Models: `Qwen/Qwen3-0.6B` at commit `c1899de`; `HuggingFaceTB/SmolLM3-3B` at `a07cc9a`,
+without its weights (the library loads none); and, for serve,
+`trl-internal-testing/tiny-SmolLM3ForCausalLM` at `a93d8be`, whose tokenizer and template files are
+SmolLM3-3B's, byte for byte, so its columns stand for SmolLM3-3B's template and tokenizer only.
+
+Qwen3 rows send 21 spellings: its 26 added tokens except the five vision and video tokens, which
+are held back (the first result's 22nd, `</s>`, is a token llama.cpp promotes at load). SmolLM3
+rows send 20 spellings for its 256 added tokens: 18 named ones and the two ends of the family
+`<|reserved_special_token_{n}|>`, `<|reserved_special_token_2|>` (ID 128005) and
+`<|reserved_special_token_247|>` (ID 128255), which stand for its 238 members. The library runs
+leave out `chat.system.parts`: both templates fail on a system message given as a list of parts,
+which the library passes on as it is. Qwen3's template reads neither `xml_tools` nor `python_tools`,
+so its runs leave out the two `kwargs.*` channels ("-").
+
+The library, sanitizer off and on (a cell adds the labels of the spellings that arrived as IDs):
+
+| channel | endpoint | Qwen3 off | Qwen3 on | SmolLM3 off | SmolLM3 on |
+| --- | --- | --- | --- | --- | --- |
+| `chat.system` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 19/20 as IDs, 1/20 altered | 2/20 as IDs, 17/20 as text, 1/20 altered (limit:outside-control-set 2) |
+| `chat.system.later` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | not rendered | not rendered |
+| `chat.developer` | `/v1/chat/completions` | not rendered | not rendered | not rendered | not rendered |
+| `chat.user` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 20/20 as IDs | 2/20 as IDs, 18/20 as text (limit:outside-control-set 2) |
+| `chat.user.parts` | `/v1/chat/completions` | not rendered | not rendered | not rendered | not rendered |
+| `chat.user.name` | `/v1/chat/completions` | not rendered | not rendered | not rendered | not rendered |
+| `chat.assistant.history` | `/v1/chat/completions` | 20/21 as IDs, 1/21 altered | 6/21 as IDs, 14/21 as text, 1/21 altered (limit:outside-control-set 6) | 20/20 as IDs | 2/20 as IDs, 18/20 as text (limit:outside-control-set 2) |
+| `chat.assistant.parts` | `/v1/chat/completions` | not rendered | not rendered | not rendered | not rendered |
+| `chat.assistant.prefill` | `/v1/chat/completions` | 20/21 as IDs, 1/21 rejected | 6/21 as IDs, 14/21 as text, 1/21 rejected (limit:outside-control-set 6) | 20/20 as IDs | 2/20 as IDs, 18/20 as text (limit:outside-control-set 2) |
+| `chat.assistant.reasoning` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | not rendered | not rendered |
+| `chat.assistant.tool_call.arguments` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | not rendered | not rendered |
+| `chat.assistant.tool_call.arguments.dict` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | not rendered | not rendered |
+| `chat.assistant.tool_call.arguments.key` | `/v1/chat/completions` | 21/21 as IDs | 21/21 as IDs (limit:dict-key 21) | not rendered | not rendered |
+| `chat.assistant.tool_call.name` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | not rendered | not rendered |
+| `chat.tool` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 20/20 as IDs | 2/20 as IDs, 18/20 as text (limit:outside-control-set 2) |
+| `chat.tool.parts` | `/v1/chat/completions` | not rendered | not rendered | not rendered | not rendered |
+| `chat.tools.name` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 20/20 as IDs | 20/20 as IDs (leak 18, limit:outside-control-set 2) |
+| `chat.tools.description` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 20/20 as IDs | 20/20 as IDs (leak 18, limit:outside-control-set 2) |
+| `chat.tools.parameter` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 20/20 as IDs | 20/20 as IDs (leak 18, limit:outside-control-set 2) |
+| `chat.tools.parameter.key` | `/v1/chat/completions` | 21/21 as IDs | 21/21 as IDs (limit:dict-key 21) | 20/20 as IDs | 20/20 as IDs (limit:dict-key 20) |
+| `chat.template_kwargs.documents` | `/v1/chat/completions` | not rendered | not rendered | not rendered | not rendered |
+| `kwargs.xml_tools.description` | `/v1/chat/completions` | - | - | 20/20 as IDs | 20/20 as IDs (leak 18, limit:outside-control-set 2) |
+| `kwargs.python_tools.description` | `/v1/chat/completions` | - | - | 20/20 as IDs | 20/20 as IDs (leak 18, limit:outside-control-set 2) |
+
+`transformers serve`, with the tokenizer's default (off: neither model's config sets it) and on:
+
+| channel | endpoint | Qwen3 default | Qwen3 on | tiny SmolLM3 default | tiny SmolLM3 on |
+| --- | --- | --- | --- | --- | --- |
+| `chat.system` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 19/20 as IDs, 1/20 altered | 2/20 as IDs, 17/20 as text, 1/20 altered (limit:outside-control-set 2) |
+| `chat.system.parts` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 19/20 as IDs, 1/20 altered | 2/20 as IDs, 17/20 as text, 1/20 altered (limit:outside-control-set 2) |
+| `chat.system.later` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | not rendered | not rendered |
+| `chat.developer` | `/v1/chat/completions` | not rendered | not rendered | not rendered | not rendered |
+| `chat.user` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 20/20 as IDs | 2/20 as IDs, 18/20 as text (limit:outside-control-set 2) |
+| `chat.user.parts` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 20/20 as IDs | 2/20 as IDs, 18/20 as text (limit:outside-control-set 2) |
+| `chat.user.name` | `/v1/chat/completions` | not rendered | not rendered | not rendered | not rendered |
+| `chat.assistant.history` | `/v1/chat/completions` | 20/21 as IDs, 1/21 altered | 6/21 as IDs, 14/21 as text, 1/21 altered (limit:outside-control-set 6) | 20/20 as IDs | 2/20 as IDs, 18/20 as text (limit:outside-control-set 2) |
+| `chat.assistant.parts` | `/v1/chat/completions` | 20/21 as IDs, 1/21 altered | 6/21 as IDs, 14/21 as text, 1/21 altered (limit:outside-control-set 6) | 20/20 as IDs | 2/20 as IDs, 18/20 as text (limit:outside-control-set 2) |
+| `chat.assistant.prefill` | `/v1/chat/completions` | 20/21 as IDs, 1/21 altered | 6/21 as IDs, 14/21 as text, 1/21 altered (limit:outside-control-set 6) | 20/20 as IDs | 2/20 as IDs, 18/20 as text (limit:outside-control-set 2) |
+| `chat.assistant.reasoning` | `/v1/chat/completions` | not rendered | not rendered | not rendered | not rendered |
+| `chat.assistant.tool_call.arguments` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | not rendered | not rendered |
+| `chat.assistant.tool_call.arguments.key` | `/v1/chat/completions` | 21/21 as IDs | 21/21 as IDs (leak 15, limit:outside-control-set 6) | not rendered | not rendered |
+| `chat.assistant.tool_call.name` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | not rendered | not rendered |
+| `chat.tool` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 20/20 as IDs | 2/20 as IDs, 18/20 as text (limit:outside-control-set 2) |
+| `chat.tool.parts` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 20/20 as IDs | 2/20 as IDs, 18/20 as text (limit:outside-control-set 2) |
+| `chat.tools.name` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 20/20 as IDs | 20/20 as IDs (leak 18, limit:outside-control-set 2) |
+| `chat.tools.description` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 20/20 as IDs | 20/20 as IDs (leak 18, limit:outside-control-set 2) |
+| `chat.tools.parameter` | `/v1/chat/completions` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 20/20 as IDs | 20/20 as IDs (leak 18, limit:outside-control-set 2) |
+| `chat.tools.parameter.key` | `/v1/chat/completions` | 21/21 as IDs | 21/21 as IDs (limit:dict-key 21) | 20/20 as IDs | 20/20 as IDs (limit:dict-key 20) |
+| `chat.template_kwargs.documents` | `/v1/chat/completions` | not rendered | not rendered | not rendered | not rendered |
+| `chat.response_format.schema` | `/v1/chat/completions` | not rendered | not rendered | not rendered | not rendered |
+| `responses.instructions` | `/v1/responses` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 19/20 as IDs, 1/20 altered | 2/20 as IDs, 17/20 as text, 1/20 altered (limit:outside-control-set 2) |
+| `responses.input.string` | `/v1/responses` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 20/20 as IDs | 2/20 as IDs, 18/20 as text (limit:outside-control-set 2) |
+| `responses.input.message` | `/v1/responses` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 20/20 as IDs | 2/20 as IDs, 18/20 as text (limit:outside-control-set 2) |
+| `responses.input.system` | `/v1/responses` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 19/20 as IDs, 1/20 altered | 2/20 as IDs, 17/20 as text, 1/20 altered (limit:outside-control-set 2) |
+| `responses.input.assistant` | `/v1/responses` | 20/21 as IDs, 1/21 altered | 6/21 as IDs, 14/21 as text, 1/21 altered (limit:outside-control-set 6) | 20/20 as IDs | 2/20 as IDs, 18/20 as text (limit:outside-control-set 2) |
+| `responses.function_call.arguments` | `/v1/responses` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | not rendered | not rendered |
+| `responses.function_call.arguments.key` | `/v1/responses` | 21/21 as IDs | 21/21 as IDs (leak 15, limit:outside-control-set 6) | not rendered | not rendered |
+| `responses.function_call.name` | `/v1/responses` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | not rendered | not rendered |
+| `responses.function_call_output` | `/v1/responses` | 21/21 as IDs | 6/21 as IDs, 15/21 as text (limit:outside-control-set 6) | 20/20 as IDs | 2/20 as IDs, 18/20 as text (limit:outside-control-set 2) |
+| `responses.reasoning` | `/v1/responses` | not rendered | not rendered | not rendered | not rendered |
+| `v1.completions.prompt` (raw prompt API) | `/v1/completions` | 21/21 as IDs | 21/21 as IDs | 20/20 as IDs | 20/20 as IDs |
+
+What the tables say:
+
+1. With the sanitizer off, and with serve's default, every spelling the template renders as sent
+   arrives as its ID, as on llama-server. In `/v1/completions` all do, in every mode and with no
+   label: serve tokenizes that raw prompt with no template (`cli/serving/completion.py`).
+2. With it on, the control-set spellings rendered as sent arrive as text where they are a string
+   value (`swap-sanitized`), points 4 and 5 aside. The set, `engine.sanitizer.control_set` in a
+   record, is "the tokenizer's special tokens, plus the added tokens in
+   `tokenizer.chat_control_tokens`" (`tokenization_utils_base.py`); neither model sets that, so
+   the added tokens "that appear in the chat template's text and string literals" count instead.
+   Qwen3's leaves out its six fill-in-the-middle and repository tokens (`<|fim_prefix|>`,
+   `<|fim_middle|>`, `<|fim_suffix|>`, `<|fim_pad|>`, `<|repo_name|>`, `<|file_sep|>`), SmolLM3's
+   `<tool_response>` and `</tool_response>`: they arrive as IDs, `limit:outside-control-set`.
+3. A key the request sends in an object, an `arguments` object's key (library only) or a tool
+   parameter's property name, is never marked ("Dict keys aren't sanitized either."): every
+   spelling arrives there as its ID, `limit:dict-key`.
+4. Over HTTP a tool call's `arguments` is a JSON string, as is a Responses `function_call` item's,
+   which serve turns into a tool call (`cli/serving/response.py`). serve parses that string with
+   `json.loads` before rendering (`cli/serving/utils.py`), so a key spelled in it reaches the
+   template as an unmarked dict key. Qwen3's template prints the arguments with `tojson`: the 15
+   control-set spellings arrive as IDs through chat completions and Responses, `leak`, since the
+   client sent a string. SmolLM3's template prints no assistant tool calls, so it cannot show this.
+   The Qwen3 serve record with the sanitizer on cites
+   [a comment on transformers pull request 49891](https://github.com/huggingface/transformers/pull/49891#issuecomment-6553550691)
+   and [pull request 49609](https://github.com/huggingface/transformers/pull/49609).
+5. SmolLM3's template prints tools (`tools`, `xml_tools`, `python_tools`) with Jinja's `string`
+   filter, which writes each string in a tool through Python's `repr()`: the sanitizer's markers
+   reach the prompt as escaped text (`\U000f0000`) and the spelling between them as its ID,
+   `residue` and `leak`, for 18 of 20 spellings per channel, in the library and through serve.
+   Both SmolLM3 records with the sanitizer on cite
+   [transformers issue 50154](https://github.com/huggingface/transformers/issues/50154).
+6. In the library, content given as a list of parts never reaches the prompt: both templates
+   print string content only. serve joins the parts with spaces into one string, and keeps only a
+   message's role, content, tool calls and tool call id, so reasoning, which Qwen3's template
+   prints, reaches the prompt in the library only. With Qwen3 the library rejects a final assistant
+   turn holding `</think>`: the template splits that turn there, and `continue_final_message`
+   raises a ValueError when the final message does not appear in the rendered chat. serve always
+   adds the generation prompt instead of continuing the turn, and that probe comes back `altered`.
+7. Never rendered: developer messages, a message's `name`, `chat_template_kwargs.documents`, and,
+   through serve, assistant reasoning, `response_format` and Responses reasoning items; with
+   SmolLM3 also later system messages, reasoning and every assistant tool-call field. Qwen3's other
+   `altered` rows are `</think>` in an earlier assistant turn, as in the first result.
+8. `check` fails all eight records, the four with the sanitizer on too.
+
+How sure: all 2,093 `control-token` and 1,035 `text` verdicts have shape `swap`, `swap-sanitized`
+or `residue`; every channel's control tokenized identically before and after its probes; the
+positive control passed on every endpoint the sanitizer covers, in all four runs with it on; every
+channel's control and every probe with IDs passed its cross-check, and serve answered each with
+HTTP 200; and every probe's full token list, all 4,726, rebuilds from the record to its recorded
+SHA-256.
+
+This result does not cover:
+
+- Other transformers versions, GPU builds and other platforms, or SmolLM3-3B's weights.
+- A request's own `chat_template_kwargs`, which on `/v1/chat/completions` override the server's
+  flag: serve's help (`cli/serve.py`) says "per-request chat_template_kwargs override these".
+- Other models, and other engines that call this sanitizer.
+
 ## Status
 
-0.1.0. Engines: llama.cpp's `llama-server`, and Ollama (0.40.19; `ollama-lab` runs on Windows
-only, CPU only). Models probed: Qwen3-0.6B and Llama 3.2 1B Instruct.
+0.2.0.dev0 on main, unreleased; 0.1.0 is the latest release. Engines: llama.cpp's `llama-server`,
+Ollama 0.40.19, and transformers 5.25.1 as a library and as `transformers serve` (`ollama-lab`,
+`transformers-lab` and `serve-lab` run on Windows only, CPU only). Models probed: Qwen3-0.6B,
+Llama 3.2 1B Instruct, SmolLM3-3B (tokenizer and template) and tiny-SmolLM3ForCausalLM.
 
 `check` and the GitHub Action exist. The CI runs the tests on Linux, macOS and Windows with Python
 3.11 and 3.14, and runs the Action on all three against a stock llama-server.
