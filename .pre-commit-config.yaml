@@ -54,11 +54,14 @@ default_install_hook_types: [pre-commit, commit-msg, pre-push]
 #     A commit then needs SKIP= or --no-verify, and a gate that forces its own
 #     bypass is worse than no gate.
 #
-# So file hooks default to the stages where a file list means something. The two
-# hooks that genuinely belong elsewhere name their stage themselves:
-# conventional-pre-commit (commit-msg) and gitleaks-history (manual).
+# So file hooks default to the stages where a file list means something. The
+# hooks that belong elsewhere name their stages themselves:
+# conventional-pre-commit (commit-msg), gitleaks-history (manual), and gitleaks,
+# which reads the staged diff and so runs at the commit only.
 default_stages: [pre-commit, pre-push]
-minimum_pre_commit_version: "3.0.0"
+# 3.2.0 is the first release that accepts the stage names used here
+# (pre-commit, pre-push); older ones reject this file.
+minimum_pre_commit_version: "3.2.0"
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -102,10 +105,18 @@ repos:
   # keeps it. This is the hook that stops the commit, and it is the reason the
   # hooks are worth having even in a repository that holds only notes.
   #
-  # [i] The top-level exclude does NOT apply here: the hook ignores the
-  # filenames pre-commit passes and scans the content itself. That is the right
+  # [i] pre-commit passes this hook no filenames (its manifest sets
+  # pass_filenames: false): gitleaks reads the staged diff from git itself, so
+  # the top-level exclude does not narrow what it scans. That is the right
   # behaviour - a real secret in a fixture is still a real secret - and a
-  # deliberately planted canary belongs in the repo's own .gitleaks.toml.
+  # deliberately planted canary belongs in an allowlist in the repo's own
+  # .gitleaks.toml, which keeps the default rules only with
+  # `[extend] useDefault = true`. pre-commit runs a hook only when a file
+  # survives the exclude and the hook's filters, unless the hook sets
+  # always_run. This one does, so a commit that stages only excluded files is
+  # scanned, not reported as "Skipped", and so is a merge finished with
+  # `git commit`, where pre-commit checks merge-conflict files only. It runs at
+  # the commit only: it reads the staged diff, never the commits a push sends.
   #
   # [!] TWO hooks, because one of them cannot do the other's job. Upstream's
   # entry is `gitleaks git --pre-commit --staged`, which scans what is about to
@@ -120,6 +131,8 @@ repos:
     rev: v8.30.1
     hooks:
       - id: gitleaks
+        always_run: true
+        stages: [pre-commit]
       - id: gitleaks
         alias: gitleaks-history
         name: gitleaks (full history)
