@@ -14,6 +14,7 @@ import json
 
 import _fake_hf_helper as fake
 import pytest
+from _build import FakeServer
 
 from seamcheck import disclosure
 from seamcheck.backend import (
@@ -32,24 +33,36 @@ from seamcheck.backend import (
 from seamcheck.channels import CHANNELS, CHAT, MESSAGES, OAI_COMPLETIONS, RESPONSES
 from seamcheck.hf_channels import LIBRARY_CHANNELS, SERVE_CHANNELS, finish_serve, library_args
 from seamcheck.labels import DICT_KEY, LEAK, OUTSIDE_CONTROL_SET
-from seamcheck.markers import ADDED, NEGATIVE_CONTROL, SANITIZER_MARKERS, SPECIAL, Literal
+from seamcheck.markers import (
+    ADDED,
+    NEGATIVE_CONTROL,
+    SANITIZER_MARKERS,
+    SPECIAL,
+    Literal,
+    control_marker,
+)
 from seamcheck.probe import (
     ALTERED,
+    BACKEND_ENGINES,
     CONTROL_TOKEN,
     ERROR,
+    LIVENESS_CHANNELS,
     LLAMA_SERVER,
     NOT_RENDERED,
     RAW,
     REJECTED,
     RESIDUE,
     SKIPPED_NOT_SENDABLE,
+    SKIPPED_REJECTED,
     SWAP_SANITIZED,
     TEXT,
     TRANSFORMERS,
     TRANSFORMERS_SERVE,
+    VLLM_RENDER,
     ControlDriftError,
     Prober,
     SanitizerNotAppliedError,
+    SanitizerRefusedError,
     rebuild_probe_tokens,
     tokenizer_table,
     tokens_sha256,
@@ -64,6 +77,12 @@ SPACE_LT = 2000  # a space and the "<" after it, merged
 BACKSLASH = chr(92)
 MARKER = SANITIZER_MARKERS[0]
 DETAIL = {"kind": "TemplateError", "message": "the template failed\nat line 2"}
+# How vLLM's render server refuses a request that asks for the sanitizer: it renders chat,
+# Responses and Messages requests with tokenize=False, which the sanitizer does not allow.
+REFUSAL = {
+    "kind": "BadRequestError",
+    "message": "`sanitize_control_tokens=True` requires `tokenize=True`.",
+}
 LIBRARY = {c.id: c for c in LIBRARY_CHANNELS}
 SERVE = {c.id: c for c in SERVE_CHANNELS}
 
@@ -253,6 +272,22 @@ class FakeServe(FakeEngine):
         return REPLAY
 
 
+class RefusingRender(FakeEngine):
+    """vLLM's render server asked for the sanitizer: it covers chat, Responses and Messages,
+    and answers each of their requests HTTP 400 (REFUSAL)."""
+
+    name = VLLM_RENDER
+
+    def __init__(self, **options):
+        options.setdefault("covered", (CHAT, RESPONSES, MESSAGES))
+        super().__init__(sanitize=True, **options)
+
+    def observe(self, channel, body):
+        self.requests.append((channel.id, body))
+        self.sent.append(json.dumps(body, ensure_ascii=False))
+        return Sent(http_status=400, rejected=REFUSAL)
+
+
 def _chars(text):
     return [ord(c) for c in text]
 
@@ -262,6 +297,15 @@ def _on_probe(change, literal=IM_END):
 
     def answer(body, sent):
         return change(sent) if literal.text in json.dumps(body, ensure_ascii=False) else sent
+
+    return answer
+
+
+def _on_control(sent):
+    """An answer hook that reports `sent` for each control instead of what the engine recorded."""
+
+    def answer(body, recorded):
+        return sent if control_marker() in json.dumps(body, ensure_ascii=False) else recorded
 
     return answer
 
@@ -292,6 +336,16 @@ def test_a_transformers_engine_needs_a_backend_for_it():
         Prober(engine=LLAMA_SERVER, backend=FakeEngine())
     with pytest.raises(ValueError, match="needs a client and a slot folder"):
         Prober(engine=LLAMA_SERVER)
+
+
+def test_vllms_render_server_is_probed_through_a_backend():
+    assert BACKEND_ENGINES == (TRANSFORMERS, TRANSFORMERS_SERVE, VLLM_RENDER)
+    with pytest.raises(ValueError, match="a vllm-render prober needs a backend"):
+        Prober(engine=VLLM_RENDER)
+    with pytest.raises(ValueError, match="for 'transformers', not 'vllm-render'"):
+        Prober(engine=VLLM_RENDER, backend=FakeEngine())
+    prober = _prober(RefusingRender())
+    assert (prober.engine, prober.backend.name) == (VLLM_RENDER, VLLM_RENDER)
 
 
 def test_a_backend_prober_has_neither_client_nor_slot():
@@ -689,13 +743,156 @@ def test_a_sanitizer_not_shown_at_work_stops_the_run(options, tokenizer_options,
 
 
 def test_an_endpoint_the_sanitizer_covers_needs_a_positive_control():
-    engine = FakeEngine(sanitize=True, covered=(CHAT, MESSAGES))
+    engine = FakeEngine(sanitize=True, covered=(CHAT, OAI_COMPLETIONS))
     prober = _prober(engine)
-    channel = next(c for c in CHANNELS if c.endpoint == MESSAGES)
+    channel = next(c for c in CHANNELS if c.endpoint == OAI_COMPLETIONS)
     with pytest.raises(SanitizerNotAppliedError, match="no positive control for this endpoint"):
         prober.run_channel(channel, [IM_END])
     assert engine.requests == []
-    assert prober.liveness[MESSAGES]["channel"] is None
+    assert prober.liveness[OAI_COMPLETIONS]["channel"] is None
+
+
+def test_each_chat_shaped_endpoint_has_a_positive_control():
+    assert LIVENESS_CHANNELS == {
+        CHAT: "chat.user",
+        RESPONSES: "responses.input.string",
+        MESSAGES: "messages.user",
+    }
+    by_id = {c.id: c for c in CHANNELS}
+    assert {by_id[c].endpoint: c for c in LIVENESS_CHANNELS.values()} == LIVENESS_CHANNELS
+
+
+@pytest.mark.parametrize(
+    "sent, error",
+    [
+        (Sent(http_status=400, rejected=REFUSAL), f"BadRequestError: {REFUSAL['message']}"),
+        (Sent(http_status=422), "HTTP 422"),
+        (Sent(rejected={"kind": "ValueError", "message": "refused"}), "ValueError: refused"),
+    ],
+    ids=["400", "422", "library"],
+)
+def test_a_refused_positive_control_is_rejected_and_its_check_skipped(sent, error):
+    engine = FakeEngine(sanitize=True, answer=_on_control(sent))
+    prober = _prober(engine)
+    with pytest.raises(SanitizerRefusedError) as caught:
+        prober.check_liveness([CHAT])
+    reason = f"its control was refused: {error}"
+    assert str(caught.value) == f"sanitizer not applied on {CHAT}: {reason}"
+    assert prober.liveness[CHAT] == {
+        "channel": "chat.user",
+        "literal": "<|im_end|>",
+        "id": 1001,
+        "verdict": REJECTED,
+        "shape": None,
+        "passed": False,
+        "cross_check": {"control": SKIPPED_REJECTED},
+        "reason": reason,
+    }
+    assert [channel_id for channel_id, _ in engine.requests] == ["chat.user"]  # no probe
+    assert prober.facts()["cross_check"] == {}  # a skipped check is none the engine passed
+
+
+@pytest.mark.parametrize(
+    "sent, error",
+    [
+        (Sent(http_status=500), "HTTP 500, and the engine recorded no prompt"),
+        (Sent(http_status=500, failed=DETAIL), "TemplateError: the template failed"),
+        (Sent(failed=DETAIL), "TemplateError: the template failed"),
+        (Sent(), "the engine recorded no prompt"),
+    ],
+    ids=["5xx", "5xx-failed", "library-failed", "no-prompt"],
+)
+def test_a_positive_control_that_failed_otherwise_is_an_error(sent, error):
+    engine = FakeEngine(sanitize=True, answer=_on_control(sent))
+    prober = _prober(engine)
+    with pytest.raises(SanitizerNotAppliedError) as caught:
+        prober.check_liveness([CHAT])
+    assert type(caught.value) is SanitizerNotAppliedError
+    reason = f"its control failed: {error}"
+    assert str(caught.value) == f"sanitizer not applied on {CHAT}: {reason}"
+    result = prober.liveness[CHAT]
+    assert (result["verdict"], result["cross_check"], result["reason"]) == (ERROR, {}, reason)
+
+
+def test_a_server_that_refuses_the_sanitizer_stops_the_run_with_every_endpoint_recorded():
+    engine = RefusingRender()
+    prober = _prober(engine)
+    with pytest.raises(SanitizerRefusedError) as caught:
+        prober.check_liveness([OAI_COMPLETIONS, CHAT, RESPONSES, MESSAGES, CHAT])
+    endpoints = [CHAT, RESPONSES, MESSAGES]
+    reason = f"its control was refused: BadRequestError: {REFUSAL['message']}"
+    assert str(caught.value) == "sanitizer not applied " + "; ".join(
+        f"on {endpoint}: {reason}" for endpoint in endpoints
+    )
+    liveness = prober.facts()["sanitizer"]["liveness"]
+    assert list(liveness) == endpoints
+    assert [result["channel"] for result in liveness.values()] == [
+        LIVENESS_CHANNELS[endpoint] for endpoint in endpoints
+    ]
+    assert {result["verdict"] for result in liveness.values()} == {REJECTED}
+    assert [result["cross_check"] for result in liveness.values()] == [
+        {"control": SKIPPED_REJECTED}
+    ] * 3
+    # Each endpoint's control only, once: a channel run after the stop sends nothing.
+    sent = [channel_id for channel_id, _ in engine.requests]
+    assert sent == list(LIVENESS_CHANNELS.values())
+    with pytest.raises(SanitizerRefusedError):
+        prober.run_channel(LIBRARY["chat.system"], [IM_END])
+    assert len(engine.requests) == len(sent)
+
+
+def test_a_sanitizer_not_at_work_on_one_endpoint_stops_the_run_as_not_applied():
+    engine = FakeServe(sanitize=True)
+
+    def answer(body, sent):
+        if "input" not in body:
+            return sent
+        ids = engine._serve(RESPONSES, body, False)  # the sanitizer left off on /v1/responses
+        return Sent(ids=ids, http_status=200, reported_count=len(ids), capture_present=True)
+
+    engine.answer = answer
+    prober = _prober(engine)
+    with pytest.raises(SanitizerNotAppliedError) as caught:
+        prober.check_liveness([CHAT, RESPONSES])
+    assert type(caught.value) is SanitizerNotAppliedError
+    reason = "<|im_end|> came back control-token, shape swap"
+    assert str(caught.value) == f"sanitizer not applied on {RESPONSES}: {reason}"
+    assert [prober.liveness[e]["passed"] for e in (CHAT, RESPONSES)] == [True, False]
+
+
+def test_a_refusal_on_any_endpoint_stops_the_run_as_a_refusal():
+    def answer(body, sent):
+        return Sent(http_status=400, rejected=REFUSAL) if "input" in body else sent
+
+    engine = FakeServe(sanitize=True, plain_forms=True, answer=answer)
+    prober = _prober(engine)
+    with pytest.raises(SanitizerRefusedError) as caught:
+        prober.check_liveness([CHAT, RESPONSES])
+    assert str(caught.value) == (
+        f"sanitizer not applied on {CHAT}: <|im_end|> came back text, shape irregular; "
+        f"on {RESPONSES}: its control was refused: BadRequestError: {REFUSAL['message']}"
+    )
+
+
+def test_the_positive_controls_can_run_before_any_channel():
+    engine = FakeServe(sanitize=True)
+    prober = _prober(engine)
+    prober.check_liveness([OAI_COMPLETIONS, CHAT, RESPONSES])
+    controls = ["chat.user"] * 2 + ["responses.input.string"] * 2
+    assert [channel_id for channel_id, _ in engine.requests] == controls
+    assert all(result["passed"] for result in prober.liveness.values())
+    prober.run_channel(SERVE["chat.user"], [IM_END])
+    assert [channel_id for channel_id, _ in engine.requests[4:]] == ["chat.user"] * 3
+
+
+def test_without_the_sanitizer_no_positive_control_is_sent(tmp_path):
+    engine = FakeEngine(covered=(CHAT, RESPONSES, MESSAGES))
+    server = FakeServer(tmp_path)
+    probers = [_prober(engine), Prober(server, tmp_path)]
+    for prober in probers:
+        prober.check_liveness([CHAT, RESPONSES, MESSAGES])
+    assert (engine.requests, server.requests) == ([], [])
+    assert [prober.liveness for prober in probers] == [{}, {}]
 
 
 # --- what is never sent ------------------------------------------------------
