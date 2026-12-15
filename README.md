@@ -970,12 +970,27 @@ How sure: all 2,093 `control-token` and 1,035 `text` verdicts have shape `swap`,
 or `residue`; every channel's control tokenized identically before and after its probes; the
 positive control passed on every endpoint the sanitizer covers, in all four runs with it on; every
 channel's control and every probe with IDs passed its cross-check, and serve answered each with
-HTTP 200; and every probe's full token list, all 4,726, rebuilds from the record to its recorded
-SHA-256.
+HTTP 200; and every probe's full token list, all 4,726 (the two `rejected` probes have none),
+rebuilds from the record to its recorded SHA-256.
+
+Re-check, 2026-12-15: the same eight runs on transformers 5.27.0, from a new hash-locked
+requirements file. Of the other libraries a record lists, `huggingface_hub` moved to 2.6.0, and
+tokenizers, Jinja2, torch and Python stayed. Every probe, all 4,728, got the same verdict, label
+and shape as on 5.25.1, and the three records with a `leak` hold the same leaks and cite the same
+references.
+Records, library: [results/2026-12-15-transformers-5.27.0-qwen3-0.6b-sanitizer-off.json](results/2026-12-15-transformers-5.27.0-qwen3-0.6b-sanitizer-off.json),
+[results/2026-12-15-transformers-5.27.0-qwen3-0.6b-sanitizer-on.json](results/2026-12-15-transformers-5.27.0-qwen3-0.6b-sanitizer-on.json),
+[results/2026-12-15-transformers-5.27.0-smollm3-3b-tokenizer-sanitizer-off.json](results/2026-12-15-transformers-5.27.0-smollm3-3b-tokenizer-sanitizer-off.json)
+and [results/2026-12-15-transformers-5.27.0-smollm3-3b-tokenizer-sanitizer-on.json](results/2026-12-15-transformers-5.27.0-smollm3-3b-tokenizer-sanitizer-on.json).
+Serve: [results/2026-12-15-transformers-serve-5.27.0-qwen3-0.6b-sanitizer-default.json](results/2026-12-15-transformers-serve-5.27.0-qwen3-0.6b-sanitizer-default.json),
+[results/2026-12-15-transformers-serve-5.27.0-qwen3-0.6b-sanitizer-on.json](results/2026-12-15-transformers-serve-5.27.0-qwen3-0.6b-sanitizer-on.json),
+[results/2026-12-15-transformers-serve-5.27.0-tiny-smollm3-sanitizer-default.json](results/2026-12-15-transformers-serve-5.27.0-tiny-smollm3-sanitizer-default.json)
+and [results/2026-12-15-transformers-serve-5.27.0-tiny-smollm3-sanitizer-on.json](results/2026-12-15-transformers-serve-5.27.0-tiny-smollm3-sanitizer-on.json).
 
 This result does not cover:
 
-- Other transformers versions, GPU builds and other platforms, or SmolLM3-3B's weights.
+- Other transformers versions than 5.25.1 and 5.27.0, GPU builds and other platforms, or
+  SmolLM3-3B's weights.
 - A request's own `chat_template_kwargs`, which on `/v1/chat/completions` override the server's
   flag: serve's help (`cli/serve.py`) says "per-request chat_template_kwargs override these".
 - Other models, and other engines that call this sanitizer.
@@ -983,9 +998,10 @@ This result does not cover:
 ## Status
 
 0.2.0.dev0 on main, unreleased; 0.1.0 is the latest release. Engines: llama.cpp's `llama-server`,
-Ollama 0.40.19, and transformers 5.25.1 as a library and as `transformers serve` (`ollama-lab`,
-`transformers-lab` and `serve-lab` run on Windows only, CPU only). Models probed: Qwen3-0.6B,
-Llama 3.2 1B Instruct, SmolLM3-3B (tokenizer and template) and tiny-SmolLM3ForCausalLM.
+Ollama 0.40.19, and transformers 5.25.1 (re-checked on 5.27.0) as a library and as
+`transformers serve` (`ollama-lab`, `transformers-lab` and `serve-lab` run on Windows only, CPU
+only). Models probed: Qwen3-0.6B, Llama 3.2 1B Instruct, SmolLM3-3B (tokenizer and template) and
+tiny-SmolLM3ForCausalLM.
 
 `check` and the GitHub Action exist. The CI runs the tests on Linux, macOS and Windows with Python
 3.11 and 3.14, and runs the Action on all three against a stock llama-server.

@@ -802,6 +802,72 @@ def test_readme_cites_every_reference_a_committed_record_names():
             assert url in readme, (path.name, url)
 
 
+# The same eight runs on transformers 5.27.0, on 2026-12-15: each 5.25.1 record, and the
+# record of its re-check.
+RECHECK = {
+    path: path.with_name(
+        path.name.replace("2026-12-10-", "2026-12-15-").replace("-5.25.1-", "-5.27.0-")
+    )
+    for path in (*FOURTH_LIBRARY.values(), *FOURTH_SERVE.values())
+}
+
+
+def _probe_facts(record):
+    """Each probe's channel and the fields the re-check compares, in record order."""
+    keys = ("id", "spelling", "type", "verdict", "label", "shape", "injected")
+    return [
+        (channel["id"], *(probe.get(key) for key in keys))
+        for channel in record["channels"]
+        for probe in channel["probes"]
+    ]
+
+
+@pytest.mark.parametrize("before", list(RECHECK), ids=[path.name for path in RECHECK])
+def test_the_5_27_0_recheck_gives_every_probe_the_same_verdict(before):
+    # The README says so: the same verdict, label and shape for every probe, and the same leaks
+    # and references, from the same models through the same tool.
+    assert RECHECK[before] in RECORDS
+    old, new = _load(before), _load(RECHECK[before])
+    assert new["engine"]["version"] == "5.27.0"
+    for key in ("name", "mode"):
+        assert new["engine"][key] == old["engine"][key]
+    # Of the libraries a record lists, only transformers and huggingface_hub moved; tokenizers,
+    # Jinja2, torch and Python did not.
+    old_libraries, new_libraries = old["engine"]["libraries"], new["engine"]["libraries"]
+    assert new_libraries.keys() == old_libraries.keys()
+    moved = {name for name in old_libraries if new_libraries[name] != old_libraries[name]}
+    assert moved == {"transformers", "huggingface_hub"}
+    assert new["model"] == old["model"]
+    assert new["tool"]["source_sha256"] == old["tool"]["source_sha256"]
+    assert _probe_facts(new) == _probe_facts(old)
+    assert [c["control"]["ok"] for c in new["channels"]] == [
+        c["control"]["ok"] for c in old["channels"]
+    ]
+    old_disclosure, new_disclosure = old.get("disclosure") or {}, new.get("disclosure") or {}
+    for key in ("state", "leaks", "references"):
+        assert new_disclosure.get(key) == old_disclosure.get(key)
+
+
+def test_readme_describes_the_5_27_0_recheck():
+    # Whitespace folded, so a phrase holds across the paragraph's line breaks.
+    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    records = [_load(path) for path in RECHECK.values()]
+    probes = sum(len(_probe_facts(record)) for record in records)
+    assert f"Every probe, all {probes:,}, got the same verdict, label and shape" in readme
+    # "A new hash-locked requirements file": one lock for all eight, and not 5.25.1's.
+    locks = {record["engine"]["lock_sha256"] for record in records}
+    assert len(locks) == 1
+    assert locks.isdisjoint(_load(path)["engine"]["lock_sha256"] for path in RECHECK)
+    hubs = {record["engine"]["libraries"]["huggingface_hub"] for record in records}
+    assert len(hubs) == 1
+    assert f"`huggingface_hub` moved to {hubs.pop()}" in readme
+    leaky = [record for record in records if (record.get("disclosure") or {}).get("leaks")]
+    assert len(leaky) == 3
+    assert "the three records with a `leak` hold the same leaks" in readme
+    for path in RECHECK.values():
+        assert f"(results/{path.name})" in readme, path.name
+
+
 def _tracked_text_files():
     git = shutil.which("git")
     if git is None or not (ROOT / ".git").exists():
