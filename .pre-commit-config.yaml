@@ -210,3 +210,16 @@ repos:
   # standard's source, and a hand edit here is lost when the file is
   # regenerated. Change the source, not this copy.
   # ---------------------------------------------------------------------------
+
+  # A result record that holds a leak stays embargoed until its owner moves it on
+  # to public, and a commit publishes whatever it adds: the repository is public,
+  # and its history keeps every record. scripts/check_embargo.py refuses each
+  # record under results/ that is not publishable yet and names the reason. It
+  # uses the standard library alone, so the hook needs no dependencies.
+  - repo: local
+    hooks:
+      - id: check-embargo
+        name: refuse seamcheck records not public yet
+        entry: python -I scripts/check_embargo.py
+        language: python
+        files: ^results/.*\.json$
