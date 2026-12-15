@@ -1,0 +1,1173 @@
+"""The launcher vllm-lab runs in the lab's distro (_vllm_render.py) and its facts script
+(_vllm_facts.py), each loaded by path: no module of seamcheck imports them.
+
+The watch, the server's command and the protocol are tested everywhere, over a fake /proc that
+prints its tables as the kernel does, in this machine's byte order. Starting and stopping a
+server takes Linux, its /proc and a free port 8791: those tests run there only, against a fake
+vllm that serves /health.
+"""
+
+import base64
+import contextlib
+import hashlib
+import importlib.util
+import io
+import ipaddress
+import json
+import os
+import platform
+import queue
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import UTC, datetime, timedelta, timezone
+from types import ModuleType, SimpleNamespace
+
+import pytest
+from test_results import ROOT
+
+from seamcheck import vllm_channels
+
+SRC = ROOT / "src" / "seamcheck"
+LINUX_ONLY = pytest.mark.skipif(sys.platform != "linux", reason="the launcher runs on Linux only")
+VENV = "/lab/venv"
+RUN = "/lab/runs/r1"
+ANY4 = "0.0.0.0"  # noqa: S104 - test data, nothing binds here
+ANY6 = "::"
+# ::ffff:127.0.0.1 as this Python prints it.
+MAPPED = str(ipaddress.ip_address("::ffff:127.0.0.1"))
+LISTEN, ESTABLISHED, TIME_WAIT, CLOSE = 0x0A, 0x01, 0x06, 0x07
+SERVER, CHILD = 100, 101
+START = 5000
+# Socket inodes: the launcher's own listener, the server's listener and the one its child holds.
+OWN, SERVED, HELD = 9000, 7001, 7002
+LOG_LINE = "INFO the fake server logs a line before it listens"
+
+
+def _load(stem):
+    spec = importlib.util.spec_from_file_location(f"lab_script{stem}", SRC / f"{stem}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _module(name, **attributes):
+    module = ModuleType(name)
+    module.__dict__.update(attributes)
+    return module
+
+
+render = _load("_vllm_render")
+facts = _load("_vllm_facts")
+
+
+# --- a fake /proc ----------------------------------------------------------------------
+
+
+def hexip(address):
+    """An IP as /proc/net prints it: each 32-bit word in hex, in this machine's byte order."""
+    packed = ipaddress.ip_address(address).packed
+    words = (packed[i : i + 4] for i in range(0, len(packed), 4))
+    return "".join(f"{int.from_bytes(word, sys.byteorder):08X}" for word in words)
+
+
+def row(local, port, remote=None, remote_port=0, state=LISTEN, inode=0):
+    """One row of a /proc/net table, its remote end unspecified unless given."""
+    if remote is None:
+        remote = ANY6 if ipaddress.ip_address(local).version == 6 else ANY4
+    return (
+        f"   0: {hexip(local)}:{port:04X} {hexip(remote)}:{remote_port:04X} {state:02X} "
+        f"00000000:00000000 00:00000000 00000000  1000        0 {inode} 1 0000000000000000 "
+        "100 0 0 10 0"
+    )
+
+
+def table(*rows):
+    header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid"
+    return "\n".join([f"{header}  timeout inode", *rows]) + "\n"
+
+
+def stat(pid, ppid, start, session, state="S", vsize=4096000):
+    """A /proc/<pid>/stat line, its command holding parentheses and spaces as a command may."""
+    fields = [state, ppid, session, session, 0, -1, 4194560, *[0] * 10, 1, 0, start, vsize, 100]
+    return f"{pid} (vllm (render) x) " + " ".join(map(str, fields)) + "\n"
+
+
+class FakeProc(render.Proc):
+    """/proc as data: files by their parts, processes by PID, and what a read raises."""
+
+    def __init__(self):
+        self.files = {("net", name): table() for name in render.TABLES}
+        self.files[("meminfo",)] = "MemTotal:  6000000 kB\nMemAvailable:  4000000 kB\n"
+        self.stats = {}
+        self.links = {}
+        # Keyed by a read's parts, by ("fd", pid), by ("link", pid, fd) or by "pids".
+        self.errors = {}
+        # A PID to the stat it has once its fd folder is read: another process's, or None.
+        self.exiting = {}
+
+    def add(self, pid, ppid, start, session=SERVER, state="S", fds=()):
+        self.stats[pid] = stat(pid, ppid, start, session, state)
+        self.links[pid] = {str(fd): target for fd, target in enumerate(fds)}
+
+    def read(self, *parts):
+        if parts in self.errors:
+            raise self.errors[parts]
+        if parts[1:] == ("stat",):
+            if int(parts[0]) not in self.stats:
+                raise FileNotFoundError(parts[0])
+            return self.stats[int(parts[0])]
+        if parts not in self.files:
+            raise FileNotFoundError("/".join(parts))
+        return self.files[parts]
+
+    def pids(self):
+        if "pids" in self.errors:
+            raise self.errors["pids"]
+        return sorted(self.stats)
+
+    def fds(self, pid):
+        if ("fd", pid) in self.errors:
+            raise self.errors[("fd", pid)]
+        if pid in self.exiting:
+            replaced = self.exiting.pop(pid)
+            if replaced is None:
+                del self.stats[pid]
+            else:
+                self.stats[pid] = replaced
+            raise PermissionError(f"the fd folder of {pid}")
+        if pid not in self.stats:
+            raise FileNotFoundError(str(pid))
+        return list(self.links[pid])
+
+    def link(self, pid, fd):
+        if ("link", pid, fd) in self.errors:
+            raise self.errors[("link", pid, fd)]
+        return self.links[pid][fd]
+
+
+SERVER_ROW = row("127.0.0.1", 8791, inode=SERVED)
+
+
+def fake(tcp=(SERVER_ROW,), tcp6=(), udp=(), udp6=(), own=True):
+    """The server, PID 100, listening on 127.0.0.1:8791, and its child, PID 101, holding socket
+    HELD; the launcher's own listener shows in tcp unless `own` is false."""
+    proc = FakeProc()
+    own_rows = [row("127.0.0.1", 41000, inode=OWN)] if own else []
+    proc.files[("net", "tcp")] = table(*own_rows, *tcp)
+    proc.files[("net", "tcp6")] = table(*tcp6)
+    proc.files[("net", "udp")] = table(*udp)
+    proc.files[("net", "udp6")] = table(*udp6)
+    proc.add(SERVER, 1, START, fds=["/dev/null", "pipe:[7]", f"socket:[{SERVED}]"])
+    proc.add(CHILD, SERVER, START + 50, fds=["/dev/null", f"socket:[{HELD}]", "anon_inode:[x]"])
+    return proc
+
+
+def watching(proc, listening=True):
+    """A watch over the server's tree, once the server is ready unless `listening` is false."""
+    watch = render.Watch(proc, OWN)
+    watch.trees = (render.Tree(proc, SERVER, START),)
+    watch.server_listening = listening
+    return watch
+
+
+def look_with(name, sock):
+    """One look of the ready server's watch, with the row `sock` added to /proc/net/`name`."""
+    tables = {"tcp": [SERVER_ROW]}
+    tables.setdefault(name, []).append(sock)
+    return watching(fake(**tables)).look()
+
+
+# --- reading /proc -------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.byteorder != "little", reason="rows as a little-endian kernel prints them")
+def test_rows_read_as_a_little_endian_kernel_prints_them():
+    header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid"
+    v4 = (
+        "   0: 0100007F:2257 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000"
+        "        0 4242 1 0000000000000000 100 0 0 10 0"
+    )
+    v6 = (
+        "   0: 0000000000000000FFFF00000100007F:2257 00000000000000000000000001000000:0050 01"
+        " 00000000:00000000 00:00000000 00000000  1000        0 4343 1 0000000000000000 20 4 0"
+    )
+    loopback, mapped = ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address(MAPPED)
+    assert render.parse_table("tcp", f"{header}\n{v4}\n") == [
+        render.Socket("tcp", loopback, 8791, ipaddress.ip_address(ANY4), 0, LISTEN, 4242)
+    ]
+    assert render.parse_table("tcp6", f"{header}\n{v6}\n") == [
+        render.Socket("tcp6", mapped, 8791, ipaddress.ip_address("::1"), 80, ESTABLISHED, 4343)
+    ]
+
+
+@pytest.mark.parametrize("name", ["tcp", "tcp6", "udp", "udp6"])
+def test_each_table_reads_its_rows(name):
+    v6 = name.endswith("6")
+    local = ipaddress.ip_address(MAPPED if v6 else "127.0.0.1")
+    remote = ipaddress.ip_address("2001:db8::7" if v6 else "192.0.2.7")
+    unspecified = ipaddress.ip_address(ANY6 if v6 else ANY4)
+    text = table(
+        row(str(local), 8791, inode=7), row(str(local), 50000, str(remote), 443, ESTABLISHED, 8)
+    )
+    assert render.parse_table(name, text) == [
+        render.Socket(name, local, 8791, unspecified, 0, LISTEN, 7),
+        render.Socket(name, local, 50000, remote, 443, ESTABLISHED, 8),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "message"),
+    [
+        ("tcp", "", "has no header"),
+        ("tcp", "local_address rem_address\n", "has no header"),
+        ("tcp", table("   0: 0100007F:2257 00000000:0000 0A"), "a line that cannot be read"),
+        ("tcp", table(row("127.0.0.1", 80).replace(" 0A ", " XY ")), "a line that cannot be read"),
+        ("tcp", table(row("127.0.0.1", 80, inode=5).replace(" 5 1 ", " x 1 ")), "cannot be read"),
+        ("tcp", table(row("::1", 80)), "not an IPv4 address"),
+        ("tcp6", table(row("127.0.0.1", 80)), "not an IPv6 address"),
+        ("udp", table(row("127.0.0.1", 80).replace(":0050 ", ":50 ")), "not an IPv4 address"),
+        ("raw", table(), "no such table"),
+    ],
+)
+def test_text_that_is_not_a_table_raises(name, text, message):
+    with pytest.raises(ValueError, match=message):
+        render.parse_table(name, text)
+
+
+def test_a_stat_line_reads_after_the_commands_last_parenthesis():
+    assert render.parse_stat(stat(4242, 1, 777, 4242, "Z", 0)) == render.Stat(
+        "Z", 1, 4242, 4242, 777, 0
+    )
+    with pytest.raises(ValueError, match="cannot be read"):
+        render.parse_stat("4242 (vllm S 1 2 3")
+    with pytest.raises(ValueError, match="not a number"):
+        render.parse_stat(stat(4242, "x", 777, 4242))
+    with pytest.raises(ValueError, match="not a number"):
+        render.parse_stat(stat(4242, 1, 777, 4242, vsize=-1))
+
+
+def test_memory_is_read_in_bytes():
+    assert render.mem_available("MemTotal: 2 kB\nMemAvailable:   3 kB\n") == 3 * 1024
+    assert render.status_bytes("Name:\tx\nVmHWM:\t  10 kB\n", "VmHWM") == 10 * 1024
+    assert render.status_bytes("Name:\tzombie\n", "VmRSS") == 0
+    with pytest.raises(ValueError, match="no MemAvailable"):
+        render.mem_available("MemTotal: 2 kB\n")
+    with pytest.raises(ValueError, match="cannot read"):
+        render.mem_available("MemAvailable: 3 MB\n")
+
+
+# --- the rules -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "sock", "problem"),
+    [
+        ("tcp", row(ANY4, 8791, inode=HELD), "process 101 listens on 0.0.0.0:8791"),
+        ("tcp", row("127.0.0.2", 8000, inode=HELD), "process 101 listens on 127.0.0.2:8000"),
+        # A TCP socket with no remote end is held to a listener's rule, whatever its state.
+        (
+            "tcp",
+            row("10.0.0.5", 8000, state=CLOSE, inode=HELD),
+            "process 101 listens on 10.0.0.5:8000",
+        ),
+        ("tcp6", row(ANY6, 8791, inode=HELD), "process 101 listens on [::]:8791"),
+        ("tcp6", row("::1", 8791, inode=HELD), "process 101 listens on [::1]:8791"),
+        (
+            "tcp",
+            row("10.0.0.5", 50000, "192.0.2.7", 443, ESTABLISHED, HELD),
+            "process 101 has a connection to 192.0.2.7:443",
+        ),
+        (
+            "tcp6",
+            row("2001:db8::5", 50000, "2001:db8::7", 443, ESTABLISHED, HELD),
+            "process 101 has a connection to [2001:db8::7]:443",
+        ),
+        (
+            "udp",
+            row(ANY4, 5353, state=CLOSE, inode=HELD),
+            "process 101 has a UDP socket on 0.0.0.0:5353",
+        ),
+        (
+            "udp",
+            row("127.0.0.1", 40000, "192.0.2.53", 53, ESTABLISHED, HELD),
+            "process 101 has a UDP connection to 192.0.2.53:53",
+        ),
+        (
+            "udp6",
+            row(ANY6, 5353, state=CLOSE, inode=HELD),
+            "process 101 has a UDP socket on [::]:5353",
+        ),
+        (
+            "udp6",
+            row("::1", 5353, state=CLOSE, inode=HELD),
+            "process 101 has a UDP socket on [::1]:5353",
+        ),
+    ],
+)
+def test_a_socket_the_rules_refuse_trips_the_watch(name, sock, problem):
+    assert look_with(name, sock).problems == [problem]
+
+
+@pytest.mark.parametrize(
+    ("name", "sock"),
+    [
+        ("tcp6", row(MAPPED, 8792, inode=HELD)),
+        ("tcp", row("127.0.0.1", 50000, "127.0.0.5", 80, ESTABLISHED, HELD)),
+        ("tcp6", row("::1", 50000, "::1", 80, ESTABLISHED, HELD)),
+        ("tcp6", row(MAPPED, 50000, "::ffff:127.0.0.9", 80, ESTABLISHED, HELD)),
+        ("udp", row("127.0.0.1", 40000, state=CLOSE, inode=HELD)),
+        ("udp", row("127.0.0.1", 40000, "127.0.0.53", 53, ESTABLISHED, HELD)),
+        ("udp6", row(MAPPED, 40000, state=CLOSE, inode=HELD)),
+        # Another distro's sockets, which the shared namespace shows: not the tree's inodes.
+        ("tcp", row(ANY4, 9999, inode=555)),
+        ("udp", row(ANY4, 53, state=CLOSE, inode=556)),
+        # A closed connection waiting out its time holds no inode at all.
+        ("tcp", row("10.0.0.5", 50000, "192.0.2.7", 443, TIME_WAIT, 0)),
+    ],
+)
+def test_a_socket_the_rules_accept_leaves_the_watch_quiet(name, sock):
+    assert look_with(name, sock).problems == []
+
+
+# --- the watch -----------------------------------------------------------------------
+
+
+def test_a_clean_look_finds_nothing_and_names_the_trees_listeners():
+    connection = row("127.0.0.1", 50000, "127.0.0.1", 8791, ESTABLISHED, HELD)
+    mapped = row(MAPPED, 8792, inode=HELD)
+    watch = watching(fake(tcp=[SERVER_ROW, connection], tcp6=[mapped]))
+    assert watch.look() == render.Look([], ["127.0.0.1:8791", f"[{MAPPED}]:8792"])
+    assert watch.look().problems == []
+    assert watch.report() == (2, [])
+
+
+def test_each_problem_is_kept_once_however_often_it_is_seen():
+    watch = watching(fake(tcp=[SERVER_ROW, row(ANY4, 8791, inode=HELD)]))
+    for _ in range(3):
+        assert watch.look().problems == ["process 101 listens on 0.0.0.0:8791"]
+    assert watch.report() == (3, ["process 101 listens on 0.0.0.0:8791"])
+
+
+@pytest.mark.parametrize("name", ["tcp", "tcp6", "udp", "udp6"])
+def test_a_table_that_cannot_be_read_trips_the_watch(name):
+    proc = fake()
+    proc.errors[("net", name)] = PermissionError("denied")
+    assert watching(proc).look().problems == [
+        "the network watch could not look: PermissionError: denied"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("how", "problem"),
+    [
+        ("table", "ValueError: /proc/net/udp6 has no header"),
+        ("fd folder", "PermissionError: denied"),
+        ("link", "PermissionError: denied"),
+        ("stat", "ValueError: a process's stat cannot be read"),
+        ("pids", "FileNotFoundError: /proc"),
+    ],
+)
+def test_a_look_that_fails_trips_the_watch(how, problem):
+    proc = fake()
+    if how == "table":
+        proc.files[("net", "udp6")] = "garbage\n"
+    elif how == "fd folder":
+        # A live process whose fd folder cannot be listed.
+        proc.errors[("fd", CHILD)] = PermissionError("denied")
+    elif how == "link":
+        proc.errors[("link", CHILD, "1")] = PermissionError("denied")
+    elif how == "stat":
+        proc.stats[CHILD] = "101 (vllm) S 100\n"
+    else:
+        proc.errors["pids"] = FileNotFoundError("/proc")
+    assert watching(proc).look().problems == [f"the network watch could not look: {problem}"]
+
+
+@pytest.mark.parametrize("how", ["stat", "fd folder", "reused", "exiting", "link", "zombie"])
+def test_a_process_that_exits_while_it_is_read_is_skipped(how):
+    proc = fake(tcp=[SERVER_ROW, row(ANY4, 9000, inode=HELD)])
+    if how == "stat":
+        # Listed, then gone before its stat is read.
+        proc.errors[(str(CHILD), "stat")] = FileNotFoundError("gone")
+    elif how == "fd folder":
+        proc.exiting[CHILD] = None
+    elif how == "reused":
+        # Gone, and its PID another process's, by the time its fd folder is read.
+        proc.exiting[CHILD] = stat(CHILD, 1, START + 900, 999)
+    elif how == "exiting":
+        # Still running by its stat, its memory let go: its fd folder is root's now.
+        proc.exiting[CHILD] = stat(CHILD, SERVER, START + 50, SERVER, "R", vsize=0)
+    elif how == "link":
+        # A file closed between the folder's listing and its link.
+        proc.errors[("link", CHILD, "1")] = FileNotFoundError("closed")
+    else:
+        # A zombie holds no files any more, and only root may list its fd folder.
+        proc.add(CHILD, SERVER, START + 50, state="Z", fds=[f"socket:[{HELD}]"])
+        proc.errors[("fd", CHILD)] = PermissionError("root's")
+    assert watching(proc).look() == render.Look([], ["127.0.0.1:8791"])
+
+
+def test_a_look_that_does_not_find_the_launchers_own_listener_trips_the_watch():
+    assert watching(fake(own=False)).look().problems == [
+        "the network watch could not look: /proc/net/tcp does not show its socket"
+    ]
+
+
+@pytest.mark.parametrize(
+    "tcp",
+    [
+        [],
+        # Another distro's listener on the same address is not the server's.
+        [row("127.0.0.1", 8791, inode=777)],
+        # Nor is the server listening elsewhere.
+        [row("127.0.0.1", 8792, inode=SERVED)],
+    ],
+)
+def test_after_ready_a_look_without_the_servers_listener_trips_the_watch(tcp):
+    assert watching(fake(tcp=tcp)).look().problems == [
+        "the server's processes do not listen on 127.0.0.1:8791"
+    ]
+    assert watching(fake(tcp=tcp), listening=False).look().problems == []
+
+
+def test_the_servers_listener_may_show_in_tcp6_on_mapped_loopback():
+    proc = fake(tcp=[], tcp6=[row(MAPPED, 8791, inode=SERVED)])
+    assert watching(proc).look() == render.Look([], [f"[{MAPPED}]:8791"])
+
+
+def test_the_tree_takes_in_the_session_and_what_started_after_the_root():
+    proc = FakeProc()
+    proc.add(100, 1, 5000)
+    proc.add(101, 100, 5100)
+    proc.add(102, 101, 5200)
+    proc.add(103, 1, 5300)  # reparented, still in the session
+    proc.add(104, 101, 5150, session=777)  # a session of its own, under a member
+    proc.add(200, 100, 4000, session=200)  # older than the root: its parent was another 100
+    proc.add(201, 1, 4999)  # older than the root, in a session of the same number
+    proc.add(202, 101, 5050, session=202)  # older than its parent
+    proc.add(300, 1, 9000, session=300)
+    tree = render.Tree(proc, 100, 5000)
+    assert set(tree.refresh()) == {100, 101, 102, 103, 104}
+    del proc.stats[100]
+    proc.add(105, 1, 9100)  # in the session once the root is gone, whose ID may be reused
+    proc.add(106, 101, 9200)
+    proc.add(102, 1, 9300, session=999)  # PID 102 reused
+    assert set(tree.refresh()) == {101, 103, 104, 106}
+    assert tree.members() == {101: 5100, 103: 5300, 104: 5150, 106: 9200}
+
+
+def test_memory_is_summed_over_the_trees_processes():
+    proc = FakeProc()
+    proc.add(SERVER, 1, START)
+    proc.add(CHILD, SERVER, START + 1)
+    proc.files[(str(SERVER), "status")] = "Name:\tvllm\nVmHWM:\t  2000 kB\nVmRSS:\t  1500 kB\n"
+    proc.files[(str(CHILD), "status")] = "Name:\tx\nVmHWM:\t  100 kB\nVmRSS:\t  50 kB\n"
+    tree = render.Tree(proc, SERVER, START)
+    tree.refresh()
+    launcher = render.Launcher(io.BytesIO(), io.BytesIO(), proc=proc)
+    assert launcher._memory(tree) == {
+        "available": 4000000 * 1024,
+        "rss": 1550 * 1024,
+        "hwm": 2100 * 1024,
+        "processes": 2,
+    }
+    proc.errors[("meminfo",)] = PermissionError("denied")
+    del proc.files[(str(CHILD), "status")]
+    assert launcher._memory(tree) == {
+        "available": None,
+        "rss": 1500 * 1024,
+        "hwm": 2000 * 1024,
+        "processes": 1,
+    }
+
+
+def test_a_port_is_held_by_any_live_socket_on_it():
+    sockets = render.parse_table(
+        "tcp",
+        table(
+            row("127.0.0.1", 8791, "127.0.0.1", 50000, TIME_WAIT, 0),
+            row("127.0.0.1", 8792, inode=3),
+        ),
+    )
+    assert render.port_holders(sockets, 8791) == []
+    assert render.port_holders(sockets, 8792) == ["127.0.0.1:8792"]
+
+
+# --- the server's command ------------------------------------------------------------
+
+
+def test_the_environment_is_built_from_nothing(monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "not-a-token")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/lab/elsewhere")
+    env = render.server_env(VENV, RUN, iomp=False)
+    assert env == {
+        "PATH": "/lab/venv/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "TZ": "UTC",
+        "TOKENIZERS_PARALLELISM": "false",
+        "HOME": "/lab/runs/r1/home",
+        "XDG_CACHE_HOME": "/lab/runs/r1/cache",
+        "HF_HOME": "/lab/runs/r1/hf-home",
+        "TMPDIR": "/lab/runs/r1/temp",
+        "VLLM_CACHE_ROOT": "/lab/runs/r1/vllm-cache",
+        "VLLM_CONFIG_ROOT": "/lab/runs/r1/vllm-config",
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+        "HF_HUB_DISABLE_UPDATE_CHECK": "1",
+        "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",
+        "USE_HUB_KERNELS": "NO",
+        "DO_NOT_TRACK": "1",
+        "VLLM_NO_USAGE_STATS": "1",
+        "VLLM_DO_NOT_TRACK": "1",
+        "VLLM_PLUGINS": "",
+        "VLLM_TARGET_DEVICE": "cpu",
+        "CUDA_VISIBLE_DEVICES": "",
+        "HIP_VISIBLE_DEVICES": "",
+        "VLLM_LOGGING_LEVEL": "INFO",
+    }
+    assert render.server_env(VENV, RUN, iomp=True) == {
+        **env,
+        "LD_PRELOAD": "/lab/venv/lib/libiomp5.so",
+    }
+
+
+def test_the_argv_is_fixed_and_only_server_mode_adds_the_sanitizer():
+    base = [
+        "/lab/venv/bin/vllm",
+        "launch",
+        "render",
+        "/lab/runs/r1/snapshot",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8791",
+        "--served-model-name",
+        "seamcheck",
+    ]
+    assert render.server_args(VENV, RUN, "off") == base
+    assert render.server_args(VENV, RUN, "request") == base
+    assert render.server_args(VENV, RUN, "server") == [
+        *base,
+        "--default-chat-template-kwargs",
+        '{"sanitize_control_tokens": true}',
+    ]
+    with pytest.raises(ValueError, match="mode must be one of off, request, server"):
+        render.server_args(VENV, RUN, "--host")
+
+
+def test_the_facts_script_runs_isolated_with_the_lock_beside_the_venv():
+    assert render.facts_args(VENV, RUN) == [
+        "/lab/venv/bin/python",
+        "-I",
+        "/lab/runs/r1/_vllm_facts.py",
+        "--lock",
+        "/lab/requirements.lock",
+    ]
+
+
+def test_the_launcher_names_the_modes_model_and_sanitizer_as_seamcheck_does():
+    assert render.MODES == vllm_channels.RENDER_MODES
+    assert render.SERVED_MODEL == vllm_channels.SERVED_MODEL
+    assert list(render.SANITIZE_KWARGS) == [vllm_channels.SANITIZE_KEY]
+
+
+@pytest.mark.parametrize(
+    ("given", "name", "kind", "message"),
+    [
+        ({"n": True}, "n", int, "n must be an integer"),
+        ({"n": "3"}, "n", int, "n must be an integer"),
+        ({}, "files", dict, "files must be an object"),
+        ({"mode": None}, "mode", str, "mode must be a string"),
+    ],
+)
+def test_an_argument_must_have_its_json_kind(given, name, kind, message):
+    assert render.argument({"n": 3}, "n", int) == 3
+    with pytest.raises(render.BadRequest, match=message):
+        render.argument(given, name, kind)
+
+
+# --- the protocol --------------------------------------------------------------------
+
+
+class Lines:
+    """The stdout of a launcher in this process: each line it writes goes to `lines`, parsed."""
+
+    def __init__(self, lines):
+        self.lines = lines
+        self.ascii = True
+        self._pending = b""
+
+    def write(self, data):
+        self.ascii = self.ascii and data.isascii()
+        self._pending += data
+        *complete, self._pending = self._pending.split(b"\n")
+        for line in complete:
+            self.lines.put(json.loads(line))
+        return len(data)
+
+    def flush(self):
+        pass
+
+
+class Session:
+    """The test's ends of a launcher's pipes: send writes a request line to its stdin, next
+    returns the next line it wrote, parsed."""
+
+    def __init__(self, write_end):
+        self.lines = queue.Queue()
+        self._write_end = write_end
+        self._writing = threading.Lock()
+
+    def send(self, message):
+        data = message if isinstance(message, bytes) else (json.dumps(message) + "\n").encode()
+        with self._writing:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(self._write_end, view) :]
+
+    def close(self):
+        """End the launcher's stdin, once."""
+        with self._writing:
+            if self._write_end is not None:
+                os.close(self._write_end)
+                self._write_end = None
+
+    def next(self, timeout=60):
+        return self.lines.get(timeout=timeout)
+
+    def until_end(self, timeout=60):
+        """Every line up to the end event, which is the last."""
+        lines = [self.next(timeout)]
+        while lines[-1].get("event") != "end":
+            lines.append(self.next(timeout))
+        return lines
+
+
+class InProcess(Session):
+    """A Launcher running in a thread of this process; code is what its run returned."""
+
+    def __init__(self, **options):
+        read_end, write_end = os.pipe()
+        super().__init__(write_end)
+        self.stdin = os.fdopen(read_end, "rb")
+        self.out = Lines(self.lines)
+        self.launcher = render.Launcher(self.stdin, self.out, **options)
+        self.code = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        self.code = self.launcher.run()
+
+    def until_end(self, timeout=60):
+        lines = super().until_end(timeout)
+        self.thread.join(timeout)
+        assert not self.thread.is_alive()
+        return lines
+
+
+@pytest.fixture
+def session():
+    """Starts launchers in this process; after the test, ends each one's stdin and waits."""
+    started = []
+
+    def start(**options):
+        started.append(InProcess(**options))
+        return started[-1]
+
+    yield start
+    for each in started:
+        each.close()
+        each.thread.join(60)
+        each.stdin.close()
+
+
+@contextlib.contextmanager
+def pinging(s, every):
+    """Ping the launcher every `every` seconds, as vllm-lab does, while the block runs."""
+    done = threading.Event()
+
+    def ping():
+        while not done.wait(every):
+            s.send({"op": "ping"})
+
+    thread = threading.Thread(target=ping, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join(10)
+
+
+def ended(why):
+    """The end line of a launcher that started nothing."""
+    return {"event": "end", "why": why, "code": None, "polls": 0, "problems": [], "left": []}
+
+
+def test_requests_are_answered_line_by_line_and_the_end_of_stdin_ends_the_launcher(session):
+    s = session()
+    s.send(b"not json\n")
+    assert s.next()["error"].startswith("a request line is not JSON")
+    s.send(b"\n[1]\n")
+    assert s.next() == {"id": None, "error": "a request must be a JSON object"}
+    s.send({"op": "hello"})
+    assert s.next() == {"id": None, "error": "a request needs an integer id"}
+    s.send({"id": True, "op": "hello"})
+    assert s.next() == {"id": None, "error": "a request needs an integer id"}
+    s.send({"id": 1, "op": "files", "files": {}})
+    assert s.next() == {"id": 1, "error": "bad files request: hello must come first"}
+    s.send({"id": 2, "op": "http", "method": "GET", "path": "/health"})
+    assert s.next() == {"id": 2, "error": "unknown op 'http'"}
+    # A ping gets no answer: the next line answers the request after it.
+    s.send({"op": "ping"})
+    s.send({"id": 3, "op": "start", "mode": "off", "min_available": 0})
+    assert s.next() == {"id": 3, "error": "bad start request: hello must come first"}
+    # Requests are read as UTF-8, answers written as ASCII.
+    cafe = "caf" + chr(0xE9)
+    s.send(json.dumps({"id": 4, "op": cafe}, ensure_ascii=False).encode() + b"\n")
+    assert s.next() == {"id": 4, "error": f"unknown op {cafe!r}"}
+    s.send(b"\xff\n")
+    assert s.next()["error"].startswith("a request line is not JSON")
+    s.close()
+    assert s.until_end() == [ended("eof")]
+    assert s.code == 0 and s.out.ascii
+
+
+@pytest.mark.parametrize(
+    ("arguments", "problem"),
+    [
+        ({"venv": "lab/venv"}, "venv must be an absolute, normalized path"),
+        ({"run_root": "/lab/runs/../x"}, "run_root must be an absolute, normalized path"),
+        ({"run_id": "../r1"}, "run_id must be a name of letters, digits, '.', '_' and '-'"),
+        ({"run_id": 1}, "run_id must be a string"),
+    ],
+)
+def test_hello_refuses_a_path_or_run_id_it_cannot_trust(session, arguments, problem):
+    s = session()
+    request = {"id": 1, "op": "hello", "venv": VENV, "run_root": "/lab/runs", "run_id": "r1"}
+    s.send(request | arguments)
+    assert s.next() == {"id": 1, "error": f"bad hello request: {problem}"}
+    s.close()
+    assert s.until_end() == [ended("eof")]
+
+
+def test_stop_ends_the_launcher_while_stdin_stays_open(session):
+    s = session()
+    s.send({"id": 1, "op": "stop"})
+    assert s.until_end() == [ended("stop")]
+    assert s.code == 0
+
+
+def test_a_lost_heartbeat_ends_the_launcher(session):
+    s = session(heartbeat=0.3)
+    assert s.until_end(timeout=10) == [ended("heartbeat")]
+    assert s.code == 1
+
+
+def test_pings_keep_the_launcher_alive(session):
+    s = session(heartbeat=1.0)
+    with pinging(s, 0.1):
+        time.sleep(2.5)
+        assert s.thread.is_alive() and s.lines.empty()
+    assert s.until_end(timeout=10) == [ended("heartbeat")]
+
+
+def test_a_signal_ends_the_launcher(session):
+    s = session()
+    s.launcher.on_signal(signal.SIGTERM, None)
+    assert s.until_end(timeout=10) == [ended("signal")]
+    assert s.code == 1
+
+
+def test_a_stdout_that_fails_ends_the_launcher_as_the_end_of_stdin():
+    class Broken:
+        writes = 0
+
+        def write(self, data):
+            Broken.writes += 1
+            raise BrokenPipeError("vllm-lab is gone")
+
+        def flush(self):
+            pass
+
+    read_end, write_end = os.pipe()
+    with os.fdopen(read_end, "rb") as stdin:
+        launcher = render.Launcher(stdin, Broken())
+        os.write(write_end, b'{"id": 1, "op": "nope"}\n')
+        try:
+            assert launcher.run() == 0
+        finally:
+            os.close(write_end)
+    assert Broken.writes == 1
+
+
+@pytest.mark.skipif(sys.platform == "linux", reason="the launcher runs on Linux")
+def test_the_launcher_refuses_to_run_off_linux(capsys):
+    assert render.main() == 2
+    assert "Linux distro only" in capsys.readouterr().err
+
+
+# --- the facts script ----------------------------------------------------------------
+
+
+def test_the_facts_name_vllms_platform_and_torchs_devices(monkeypatch):
+    torch = _module(
+        "torch",
+        version=SimpleNamespace(cuda="12.4", hip=None),
+        cuda=SimpleNamespace(is_available=lambda: True),
+        xpu=SimpleNamespace(is_available=lambda: False),
+    )
+    platforms = _module("vllm.platforms", current_platform=SimpleNamespace(device_type="cpu"))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "vllm", _module("vllm"))
+    monkeypatch.setitem(sys.modules, "vllm.platforms", platforms)
+    assert facts.device_type(True) == "cpu"
+    assert facts.device_type(False) is None
+    assert facts.torch_facts(True) == {
+        "torch_cuda": "12.4",
+        "torch_hip": None,
+        "cuda_available": True,
+        "xpu_available": False,
+    }
+    assert facts.torch_facts(False) == {
+        "torch_cuda": None,
+        "torch_hip": None,
+        "cuda_available": False,
+        "xpu_available": False,
+    }
+
+
+def test_entry_points_are_listed_by_distribution_and_group(monkeypatch):
+    def dist(name, *points):
+        entry_points = [SimpleNamespace(group=group, name=point) for group, point in points]
+        return SimpleNamespace(name=name, entry_points=entry_points)
+
+    dists = [
+        dist("vllm", ("vllm.general_plugins", "b"), ("vllm.general_plugins", "a")),
+        dist("other", ("vllm.platform_plugins", "gpu"), ("console_scripts", "other")),
+        dist("plain", ("console_scripts", "plain")),
+    ]
+    monkeypatch.setattr(facts.importlib.metadata, "distributions", lambda: dists)
+    assert facts.entry_points() == {
+        "other": {"vllm.platform_plugins": ["gpu"]},
+        "vllm": {"vllm.general_plugins": ["a", "b"]},
+    }
+
+
+def test_the_date_is_given_as_a_template_renders_it(monkeypatch):
+    monkeypatch.setenv("TZ", "UTC")
+    assert facts.date_facts(datetime(2026, 12, 16, 23, 45, 7, tzinfo=UTC)) == {
+        "date": "16 December 2026",
+        "now": "2026-12-16T23:45:07+00:00",
+        "tz": "UTC",
+    }
+    later = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(hours=1)))
+    assert facts.date_facts(later)["now"] == "2026-01-02T03:04:05+01:00"
+
+
+def test_the_lab_only_facts_read_the_distro(tmp_path, monkeypatch):
+    (tmp_path / "cpuinfo").write_text("processor\t: 0\nflags\t\t: fpu avx2 sse\n", encoding="utf-8")
+    (tmp_path / "dxg").write_bytes(b"")
+    (tmp_path / "interop").write_text("enabled\ninterpreter /lab/init\n", encoding="utf-8")
+    (tmp_path / "lib").mkdir()
+    for name in ("libdxcore.so", "libcuda.so"):
+        (tmp_path / "lib" / name).write_bytes(b"")
+    paths = {"CPUINFO": "cpuinfo", "DXG": "dxg", "WSL_INTEROP": "interop", "WSL_LIB": "lib"}
+    for constant, name in paths.items():
+        monkeypatch.setattr(facts, constant, str(tmp_path / name))
+    found = facts.lab_facts()
+    assert found["cpu_flags"] == {"avx2": True, "avx512f": False}
+    assert (found["dxg"], found["wsl_interop"]) == (True, "enabled")
+    assert found["wsl_lib"] == ["libcuda.so", "libdxcore.so"]
+    for constant in paths:
+        monkeypatch.setattr(facts, constant, str(tmp_path / "missing"))
+    found = facts.lab_facts()
+    assert [found[key] for key in ("cpu_flags", "dxg", "wsl_interop", "wsl_lib")] == [
+        None,
+        False,
+        None,
+        None,
+    ]
+
+
+def test_the_lock_is_hashed_when_it_is_a_file(tmp_path):
+    lock = tmp_path / "requirements.lock"
+    lock.write_bytes(b"pins\n")
+    assert facts.lock_sha256(str(lock)) == hashlib.sha256(b"pins\n").hexdigest()
+    assert facts.lock_sha256(str(tmp_path / "missing")) is None
+    assert facts.lock_sha256(str(tmp_path)) is None
+
+
+@pytest.mark.skipif(
+    any(importlib.util.find_spec(name) for name in ("vllm", "torch")),
+    reason="vllm or torch is installed",
+)
+def test_the_real_facts_script_runs_isolated_on_the_standard_library(tmp_path):
+    lock = tmp_path / "requirements.lock"
+    lock.write_bytes(b"pins\n")
+    out = subprocess.run(  # noqa: S603 - this test's own Python, fixed arguments
+        [sys.executable, "-I", str(SRC / "_vllm_facts.py"), "--lock", str(lock)],
+        capture_output=True,
+        check=True,
+        timeout=120,
+    )
+    answer = json.loads(out.stdout)
+    assert answer["versions"]["python"] == platform.python_version()
+    assert (answer["versions"]["vllm"], answer["versions"]["torch"]) == (None, None)
+    assert (answer["device"], answer["torch_cuda"], answer["cuda_available"]) == (None, None, False)
+    assert answer["zentorch"] is False
+    assert answer["lock_sha256"] == hashlib.sha256(b"pins\n").hexdigest()
+    assert re.fullmatch(r"[0-9]{2} [A-Z][a-z]+ [0-9]{4}", answer["date"])
+
+
+# --- a server, on Linux --------------------------------------------------------------
+
+# The fake vllm. The launcher's argv puts the snapshot third, so its config.json steers it.
+FAKE_VLLM = f"""
+import http.server
+import json
+import os
+import socket
+import subprocess
+import sys
+
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+print("pids", os.getpid(), child.pid, flush=True)
+with open(os.path.join(sys.argv[3], "config.json"), encoding="utf-8") as fh:
+    config = json.load(fh)
+if config.get("listen_also"):
+    also = socket.socket()
+    also.bind((config["listen_also"], 0))
+    also.listen()
+print({LOG_LINE!r}, flush=True)
+
+
+class Health(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path == "/health" else 404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+http.server.HTTPServer(("127.0.0.1", 8791), Health).serve_forever()
+"""
+
+# What the lab's boot script does: read the source from stdin, check its hash, run it as __main__.
+BOOT = (
+    "import hashlib, sys\n"
+    "digest, length = sys.argv[1], int(sys.argv[2])\n"
+    "source = sys.stdin.buffer.read(length)\n"
+    "if hashlib.sha256(source).hexdigest() != digest:\n"
+    "    sys.exit('the source does not match its hash')\n"
+    "exec(compile(source, '_vllm_render.py', 'exec'), {'__name__': '__main__'})\n"
+)
+
+
+def fake_venv(tmp_path):
+    """A venv in `tmp_path` whose vllm runs FAKE_VLLM and whose python is this test's, and the
+    lock beside it. A Python built as a shared library may find libpython only through
+    LD_LIBRARY_PATH, which the server's environment never has: the venv's scripts set it."""
+    folder = tmp_path / "venv" / "bin"
+    folder.mkdir(parents=True)
+    script = tmp_path / "fake_vllm.py"
+    script.write_text(FAKE_VLLM, encoding="utf-8")
+    head = "#!/bin/sh\n"
+    if "LD_LIBRARY_PATH" in os.environ:
+        head += f"export LD_LIBRARY_PATH={shlex.quote(os.environ['LD_LIBRARY_PATH'])}\n"
+    python = shlex.quote(sys.executable)
+    runs = {"vllm": f"{python} {shlex.quote(str(script))}", "python": python}
+    for name, command in runs.items():
+        (folder / name).write_text(f'{head}exec {command} "$@"\n', encoding="utf-8")
+        (folder / name).chmod(0o755)
+    (tmp_path / "requirements.lock").write_bytes(b"pins\n")
+    return str(tmp_path / "venv")
+
+
+class Booted(Session):
+    """The launcher as the lab runs it: a Python under -I -S that runs the source sent first on
+    its stdin. Its stderr goes to launcher.err in `tmp_path`."""
+
+    def __init__(self, tmp_path):
+        source = (SRC / "_vllm_render.py").read_bytes()
+        digest = hashlib.sha256(source).hexdigest()
+        read_end, write_end = os.pipe()
+        super().__init__(write_end)
+        self.errors = tmp_path / "launcher.err"
+        with open(self.errors, "wb") as err:
+            self.proc = subprocess.Popen(  # noqa: S603 - this test's own Python, fixed arguments
+                [sys.executable, "-I", "-S", "-c", BOOT, digest, str(len(source))],
+                stdin=read_end,
+                stdout=subprocess.PIPE,
+                stderr=err,
+            )
+        os.close(read_end)
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+        self.send(source)
+
+    def _read(self):
+        for line in self.proc.stdout:
+            self.lines.put(json.loads(line))
+
+    def _stderr(self):
+        return self.errors.read_text(encoding="utf-8", errors="replace")
+
+    def next(self, timeout=60):
+        try:
+            return super().next(timeout)
+        except queue.Empty:
+            raise AssertionError(
+                f"no line from the launcher; its stderr: {self._stderr()}"
+            ) from None
+
+    def wait(self, timeout=120):
+        """The launcher's exit status; one that does not exit in time is killed."""
+        try:
+            code = self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+            raise AssertionError(
+                f"the launcher did not exit; its stderr: {self._stderr()}"
+            ) from None
+        self._reader.join(timeout)
+        self.proc.stdout.close()
+        return code
+
+
+def encoded(files):
+    return {name: base64.b64encode(data).decode("ascii") for name, data in files.items()}
+
+
+def ask(s, request_id, op, **arguments):
+    """Send a request; return its answer, which must be ok."""
+    s.send({"id": request_id, "op": op, **arguments})
+    reply = s.next()
+    assert reply.get("id") == request_id and "ok" in reply, reply
+    return reply["ok"]
+
+
+def hello(s, tmp_path):
+    """Say hello with a fake venv in `tmp_path`; return the venv and the run folder."""
+    venv = fake_venv(tmp_path)
+    run = ask(s, 1, "hello", venv=venv, run_root=str(tmp_path / "runs"), run_id="r1")["run"]
+    return venv, run
+
+
+def logged(ready, lines):
+    """Every line the server logged: those the ready answer holds, then the log events."""
+    return ready["log"] + [line["line"] for line in lines if line.get("event") == "log"]
+
+
+def logged_pids(log):
+    """The PIDs FAKE_VLLM logs: its own and its child's."""
+    for line in log:
+        match = re.fullmatch(r"pids ([0-9]+) ([0-9]+)", line)
+        if match:
+            return [int(match.group(1)), int(match.group(2))]
+    pytest.fail(f"no PIDs in {log}")
+
+
+def gone(pid):
+    """True when `pid` has exited: it has no stat, or a zombie's."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            text = fh.read().decode("ascii", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return render.parse_stat(text).state in render.DEAD
+
+
+@LINUX_ONLY
+def test_the_launcher_runs_from_its_source_and_stops_the_group_when_stdin_ends(tmp_path):
+    s = Booted(tmp_path)
+    try:
+        with pinging(s, 1.0):
+            venv, run = hello(s, tmp_path)
+            files = {"_vllm_facts.py": (SRC / "_vllm_facts.py").read_bytes(), "config.json": b"{}"}
+            sha256 = ask(s, 2, "files", files=encoded(files))["sha256"]
+            found = ask(s, 3, "facts")["facts"]
+            ready = ask(s, 4, "start", mode="server", min_available=0)
+    finally:
+        s.close()
+        code = s.wait()
+    assert sha256 == {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    assert os.path.isfile(os.path.join(run, "vllm-config", "do_not_track"))
+    assert (found["versions"]["vllm"], found["tz"]) == (None, "UTC")
+    assert found["lock_sha256"] == hashlib.sha256(b"pins\n").hexdigest()
+    assert ready["args"] == render.server_args(venv, run, "server")
+    assert ready["env"] == render.server_env(venv, run, iomp=False)
+    assert ready["listeners"] == ["127.0.0.1:8791"]
+    lines = s.until_end()
+    end = lines[-1]
+    assert (end["why"], end["code"], end["problems"], end["left"]) == (
+        "eof",
+        -signal.SIGTERM,
+        [],
+        [],
+    )
+    pids = logged_pids(logged(ready, lines))
+    assert ready["pid"] == pids[0]
+    assert all(gone(pid) for pid in pids)
+    assert code == 0
+
+
+@LINUX_ONLY
+def test_a_lost_heartbeat_stops_the_server_and_its_group(tmp_path, session):
+    s = session(heartbeat=2.0, grace=2.0, interval=0.2, memory_interval=0.2)
+    with pinging(s, 0.2):
+        hello(s, tmp_path)
+        sha256 = ask(s, 2, "files", files=encoded({"config.json": b"{}"}))["sha256"]
+        ready = ask(s, 3, "start", mode="off", min_available=0)
+    assert sha256 == {"config.json": hashlib.sha256(b"{}").hexdigest()}
+    lines = s.until_end()
+    end = lines[-1]
+    assert (end["why"], end["code"], end["problems"], end["left"]) == (
+        "heartbeat",
+        -signal.SIGTERM,
+        [],
+        [],
+    )
+    assert end["polls"] > 0
+    log = logged(ready, lines)
+    assert LOG_LINE in log
+    memory = [line for line in lines if line.get("event") == "memory"]
+    assert memory and memory[0]["available"] > 0 and memory[0]["processes"] == 2
+    assert all(gone(pid) for pid in logged_pids(log))
+    assert s.code == 1
+
+
+@LINUX_ONLY
+def test_a_listener_off_127_0_0_1_trips_the_watch_and_kills_the_group(tmp_path, session):
+    s = session(heartbeat=60.0, interval=0.2)
+    hello(s, tmp_path)
+    s.send({"id": 2, "op": "files", "files": encoded({"model.safetensors": b"weights"})})
+    assert s.next() == {
+        "id": 2,
+        "error": "bad files request: 'model.safetensors' is not a file the server may get",
+    }
+    s.send({"id": 3, "op": "files", "files": {"config.json": "@@"}})
+    assert s.next() == {"id": 3, "error": "bad files request: config.json is not base64"}
+    ask(s, 4, "files", files=encoded({"config.json": b'{"listen_also": "127.0.0.2"}'}))
+    s.send({"id": 5, "op": "start", "mode": "off", "min_available": 0})
+    lines = s.until_end()
+    [reply] = [line for line in lines if line.get("id") == 5]
+    assert "error" in reply
+    end = lines[-1]
+    assert (end["why"], end["left"]) == ("net", [])
+    listens = re.compile(r"process [0-9]+ listens on 127\.0\.0\.2:[0-9]+")
+    assert any(listens.fullmatch(problem) for problem in end["problems"])
+    log = [line["line"] for line in lines if line.get("event") == "log"]
+    assert all(gone(pid) for pid in logged_pids(log))
+    assert s.code == 1

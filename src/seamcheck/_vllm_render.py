@@ -1,0 +1,1243 @@
+"""Start vLLM's render server inside the lab's WSL distro, watch it and stop it, for vllm-lab.
+
+seamcheck never imports this file: vllm-lab sends its source to the distro's boot script, which
+runs it as __main__ under /usr/bin/python3 -I -S once its sha256 matches. It ships in the package
+so that every record's source hash covers it. It needs only the standard library, has no
+__file__, and runs on Linux only.
+
+Usage: /usr/bin/python3 -I -S <boot> <sha256> <length>, with this file's source as the first
+<length> bytes of stdin.
+
+Protocol, on the rest of stdin and on stdout:
+
+- One JSON object per line in each direction, written with ensure_ascii=True and read as UTF-8.
+- Request: {"id": n, "op": NAME, ...arguments}, n an integer. Requests are answered one at a
+  time, in order: {"id": n, "ok": {...}}, or {"id": n, "error": "text"} for a request outside
+  the protocol (the text starts "bad NAME request") or one that could not be done. A line that
+  cannot be read gets {"id": null, "error": ...}.
+- {"op": "ping"} gets no reply: vllm-lab sends one every second, and with none for
+  HEARTBEAT_TIMEOUT seconds the launcher ends. {"op": "stop"} and the end of stdin end it too.
+  These three are read as they come, while an op runs.
+- Events, unasked: {"event": "log", "line": ...} for each line the server writes, held back
+  until ready; {"event": "memory", "available", "rss", "hwm", "processes"} every
+  MEMORY_INTERVAL seconds after ready: the VM's MemAvailable (null when /proc/meminfo cannot be
+  read) and VmRSS and VmHWM summed over the server's processes, in bytes; and the end event,
+  always the last line.
+
+Ops:
+
+  hello {venv, run_root, run_id} -> {run, python, pid}: makes the new run folder run_root/run_id
+      with the folders server_env names, the snapshot folder and vllm-config/do_not_track; opens
+      the watch's own listener on 127.0.0.1 and starts the watch. Once, before any other op.
+  files {files: {name: base64}} -> {sha256: {name: hex}}: writes each of SNAPSHOT_FILES into the
+      snapshot folder and FACTS_SCRIPT into the run folder, each a new file, and hashes them as
+      read back.
+  facts -> {facts, log}: runs FACTS_SCRIPT with the venv's Python, the server's environment and
+      the lock beside the venv, watched as the server is; facts is its answer, log its stderr.
+      Once, before start.
+  start {mode, min_available} -> {pid, args, env, listeners, log}: refuses below min_available
+      bytes of MemAvailable, or while a socket holds port PORT; starts the server with
+      server_args and server_env in a session of its own, waits for /health to answer 200, and
+      answers once a look of the watch finds nothing and finds the server listening on
+      127.0.0.1:PORT: listeners are its tree's TCP listeners, log the lines it wrote until then.
+      Once.
+
+The end: {"event": "end", "why", "code", "polls", "problems", "left"}. why is stop, eof (stdin
+ended, or stdout could not be written), heartbeat, net (the watch tripped), exit (the server
+exited), signal (SIGTERM, SIGINT or SIGHUP) or error; code is the server's exit status, or null;
+polls counts the watch's looks and problems lists what they found; left names the PIDs still
+running after the stop. Problems name addresses: they go to vllm-lab's terminal, never into a
+record. The stop sends SIGTERM to the server's process group and to each process of its tree,
+and SIGKILL STOP_GRACE seconds later; when the watch trips, SIGKILL at once.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+import platform
+import posixpath
+import queue
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import types
+from collections.abc import Callable, Iterable, Mapping
+from typing import IO, Any, NamedTuple, TypeAlias, TypeVar
+
+HOST = "127.0.0.1"
+PORT = 8791
+SERVED_MODEL = "seamcheck"
+OFF = "off"
+REQUEST = "request"
+SERVER = "server"
+MODES = (OFF, REQUEST, SERVER)
+# Server mode's only way to the sanitizer: a default chat_template_kwargs on the command line.
+SANITIZE_KWARGS = {"sanitize_control_tokens": True}
+
+POLL_INTERVAL = 1.0
+HEARTBEAT_TIMEOUT = 10.0
+STOP_GRACE = 10.0
+KILL_TIMEOUT = 5.0
+MEMORY_INTERVAL = 5.0
+READY_TIMEOUT = 300.0
+FACTS_TIMEOUT = 300.0
+# Between /health's first 200 and ready: time for the pump to read what the server logged before.
+SETTLE = 0.5
+WAIT_STEP = 0.5
+STOP_STEP = 0.1
+MESSAGE_LIMIT = 200
+LINUX_ONLY = "the launcher runs on Linux only"
+
+# The snapshot's files the server may get: tokenizer and config, never weights.
+SNAPSHOT_FILES = frozenset(
+    {
+        "config.json",
+        "generation_config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "chat_template.jinja",
+        "vocab.json",
+        "merges.txt",
+    }
+)
+FACTS_SCRIPT = "_vllm_facts.py"
+SNAPSHOT = "snapshot"
+# The venv's hash lock lies beside the venv.
+LOCK_NAME = "requirements.lock"
+# vLLM's CPU wheels want Intel's OpenMP preloaded, from the venv's lib folder.
+IOMP = "libiomp5.so"
+# The folders server_env names, inside the run folder; hello makes them.
+RUN_FOLDERS = {
+    "HOME": "home",
+    "XDG_CACHE_HOME": "cache",
+    "HF_HOME": "hf-home",
+    "TMPDIR": "temp",
+    "VLLM_CACHE_ROOT": "vllm-cache",
+    "VLLM_CONFIG_ROOT": "vllm-config",
+}
+FIXED_ENV = {
+    "LANG": "C.UTF-8",
+    "TZ": "UTC",
+    "TOKENIZERS_PARALLELISM": "false",
+    # Round 1's offline switches.
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1",
+    "HF_HUB_DISABLE_TELEMETRY": "1",
+    "HF_HUB_DISABLE_UPDATE_CHECK": "1",
+    "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",
+    "USE_HUB_KERNELS": "NO",
+    # No usage stats, which vLLM would otherwise send to its stats server.
+    "DO_NOT_TRACK": "1",
+    "VLLM_NO_USAGE_STATS": "1",
+    "VLLM_DO_NOT_TRACK": "1",
+    # No plugins, the CPU only, and the INFO lines vllm-lab reads.
+    "VLLM_PLUGINS": "",
+    "VLLM_TARGET_DEVICE": "cpu",
+    "CUDA_VISIBLE_DEVICES": "",
+    "HIP_VISIBLE_DEVICES": "",
+    "VLLM_LOGGING_LEVEL": "INFO",
+}
+
+LISTEN = 0x0A  # TCP_LISTEN, as the st column of /proc/net/tcp has it
+TCP_TABLES = ("tcp", "tcp6")
+TABLES = (*TCP_TABLES, "udp", "udp6")
+# A process that has exited: it holds no files any more.
+DEAD = frozenset({"Z", "X", "x"})
+
+IPAddress: TypeAlias = ipaddress.IPv4Address | ipaddress.IPv6Address
+LOOPBACK = ipaddress.IPv4Address(HOST)
+_ADDRESS = re.compile(r"([0-9A-Fa-f]{8}|[0-9A-Fa-f]{32}):([0-9A-Fa-f]{4})")
+_STATE = re.compile(r"[0-9A-Fa-f]{2}")
+_NUMBER = re.compile(r"[0-9]+")
+_SOCKET = re.compile(r"socket:\[([0-9]+)\]")
+_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+
+Op = Callable[[dict[str, Any]], dict[str, Any] | None]
+_T = TypeVar("_T")
+
+
+class BadRequest(Exception):
+    """A request outside the protocol: a missing or mistyped argument, or an op out of turn."""
+
+
+class LauncherError(RuntimeError):
+    """An op that could not be done: a refusal, or a process that did not do its part."""
+
+
+def first_line(exc: BaseException) -> str:
+    """An exception's message as a reply carries it: the first line, at most MESSAGE_LIMIT long."""
+    lines = str(exc).splitlines()
+    return lines[0][:MESSAGE_LIMIT] if lines else ""
+
+
+def argument(request: Mapping[str, Any], name: str, kind: type[_T]) -> _T:
+    """The request's argument `name`, which must be a `kind`; a bool never passes for an int."""
+    value = request.get(name)
+    if not isinstance(value, kind) or (isinstance(value, bool) and kind is not bool):
+        json_kind = {int: "an integer", str: "a string", dict: "an object"}.get(kind, kind.__name__)
+        raise BadRequest(f"{name} must be {json_kind}")
+    return value
+
+
+def _absolute(request: Mapping[str, Any], name: str) -> str:
+    value = argument(request, name, str)
+    if not value.startswith("/") or posixpath.normpath(value) != value or "\0" in value:
+        raise BadRequest(f"{name} must be an absolute, normalized path")
+    return value
+
+
+def _is_id(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+# --- the server's command ------------------------------------------------------------
+
+
+def server_args(venv: str, run: str, mode: str) -> list[str]:
+    """The server's fixed argv: the mode chooses, a request never adds a flag."""
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {', '.join(MODES)}")
+    args = [
+        posixpath.join(venv, "bin", "vllm"),
+        "launch",
+        "render",
+        posixpath.join(run, SNAPSHOT),
+        "--host",
+        HOST,
+        "--port",
+        str(PORT),
+        "--served-model-name",
+        SERVED_MODEL,
+    ]
+    if mode == SERVER:
+        # One argv element, which vLLM reads with json.loads.
+        args += ["--default-chat-template-kwargs", json.dumps(SANITIZE_KWARGS)]
+    return args
+
+
+def server_env(venv: str, run: str, *, iomp: bool) -> dict[str, str]:
+    """The whole environment of the server and of the facts script, built from nothing.
+
+    PATH is the venv's bin folder, then /usr/bin and /bin; the home, cache, temp, Hugging Face
+    and vLLM folders lie in the run folder; FIXED_ENV sets the offline switches, turns usage
+    stats and plugins off and keeps every GPU out of sight. LD_PRELOAD names the venv's Intel
+    OpenMP when `iomp` says it is there. Nothing is inherited: no token, no proxy.
+    """
+    env = {"PATH": f"{posixpath.join(venv, 'bin')}:/usr/bin:/bin"}
+    env.update({key: posixpath.join(run, folder) for key, folder in RUN_FOLDERS.items()})
+    env.update(FIXED_ENV)
+    if iomp:
+        env["LD_PRELOAD"] = posixpath.join(venv, "lib", IOMP)
+    return env
+
+
+def facts_args(venv: str, run: str) -> list[str]:
+    """The facts script's command: the venv's Python, isolated, and the lock beside the venv."""
+    return [
+        posixpath.join(venv, "bin", "python"),
+        "-I",
+        posixpath.join(run, FACTS_SCRIPT),
+        "--lock",
+        posixpath.join(posixpath.dirname(venv), LOCK_NAME),
+    ]
+
+
+# --- /proc ---------------------------------------------------------------------------
+
+
+class Proc:
+    """Reads /proc. The watch reads nothing else, so a test can stand in for it."""
+
+    def read(self, *parts: str) -> str:
+        with open(posixpath.join("/proc", *parts), "rb") as fh:
+            return fh.read().decode("utf-8", errors="replace")
+
+    def pids(self) -> list[int]:
+        return [int(name) for name in os.listdir("/proc") if _NUMBER.fullmatch(name)]
+
+    def fds(self, pid: int) -> list[str]:
+        return os.listdir(posixpath.join("/proc", str(pid), "fd"))
+
+    def link(self, pid: int, fd: str) -> str:
+        return os.readlink(posixpath.join("/proc", str(pid), "fd", fd))
+
+
+class Stat(NamedTuple):
+    """The fields of /proc/<pid>/stat the tree and the watch read: start is in clock ticks after
+    boot; vsize is 0 only once an exiting process has let its memory go."""
+
+    state: str
+    ppid: int
+    pgrp: int
+    session: int
+    start: int
+    vsize: int
+
+
+def parse_stat(text: str) -> Stat:
+    """/proc/<pid>/stat, split after the command's closing parenthesis, which it may contain."""
+    _, paren, tail = text.rpartition(")")
+    fields = tail.split()
+    if not paren or len(fields) < 21:
+        raise ValueError("a process's stat cannot be read")
+    numbers = (*fields[1:4], *fields[19:21])
+    if not all(_NUMBER.fullmatch(field) for field in numbers):
+        raise ValueError("a process's stat holds a field that is not a number")
+    ppid, pgrp, session, start, vsize = map(int, numbers)
+    return Stat(fields[0], ppid, pgrp, session, start, vsize)
+
+
+class Socket(NamedTuple):
+    """One row of /proc/net/tcp, tcp6, udp or udp6."""
+
+    table: str
+    local: IPAddress
+    local_port: int
+    remote: IPAddress
+    remote_port: int
+    state: int
+    inode: int
+
+
+def _address(field: str, v6: bool) -> tuple[IPAddress, int]:
+    """An address as /proc/net prints it: the IP's 32-bit words in hex, each in the machine's
+    byte order, then a colon and the port in hex."""
+    match = _ADDRESS.fullmatch(field)
+    if match is None or len(match.group(1)) != (32 if v6 else 8):
+        raise ValueError(f"not an IPv{6 if v6 else 4} address: {field[:60]!r}")
+    words = match.group(1)
+    packed = b"".join(
+        int(words[i : i + 8], 16).to_bytes(4, sys.byteorder) for i in range(0, len(words), 8)
+    )
+    address: IPAddress = ipaddress.IPv6Address(packed) if v6 else ipaddress.IPv4Address(packed)
+    return address, int(match.group(2), 16)
+
+
+def parse_table(table: str, text: str) -> list[Socket]:
+    """The sockets of /proc/net/`table`. Text that is not such a table raises ValueError, so that
+    the watch fails closed."""
+    if table not in TABLES:
+        raise ValueError(f"no such table: {table}")
+    lines = text.splitlines()
+    if not lines or lines[0].split()[:1] != ["sl"]:
+        raise ValueError(f"/proc/net/{table} has no header")
+    v6 = table.endswith("6")
+    sockets = []
+    for line in lines[1:]:
+        fields = line.split()
+        if not fields:
+            continue
+        if (
+            len(fields) < 10
+            or not fields[0].endswith(":")
+            or not _STATE.fullmatch(fields[3])
+            or not _NUMBER.fullmatch(fields[9])
+        ):
+            raise ValueError(f"/proc/net/{table} has a line that cannot be read")
+        local, local_port = _address(fields[1], v6)
+        remote, remote_port = _address(fields[2], v6)
+        state, inode = int(fields[3], 16), int(fields[9])
+        sockets.append(Socket(table, local, local_port, remote, remote_port, state, inode))
+    return sockets
+
+
+def _v4(address: IPAddress) -> IPAddress:
+    """An IPv4-mapped IPv6 address as the IPv4 address it maps; any other as it is."""
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
+def _show(address: IPAddress, port: int) -> str:
+    return f"[{address}]:{port}" if address.version == 6 else f"{address}:{port}"
+
+
+def net_problems(sockets: Iterable[Socket], owners: Mapping[int, int]) -> list[str]:
+    """What the watched sockets (`owners`: inode to PID) may not have, by round 1's rules.
+
+    A TCP socket with no remote end listens, and may do so on 127.0.0.1 only (in tcp6 as
+    ::ffff:127.0.0.1); one with a remote end must have it on loopback. A UDP socket may be bound
+    to 127.0.0.1 only, and a connected one must have its remote end on loopback.
+    """
+    problems: list[str] = []
+    for sock in sockets:
+        pid = owners.get(sock.inode)
+        if pid is None:
+            continue
+        local = _show(sock.local, sock.local_port)
+        remote = _show(sock.remote, sock.remote_port)
+        connected = not _v4(sock.remote).is_unspecified
+        if sock.table in TCP_TABLES:
+            if not connected:
+                if _v4(sock.local) != LOOPBACK:
+                    problems.append(f"process {pid} listens on {local}")
+            elif not _v4(sock.remote).is_loopback:
+                problems.append(f"process {pid} has a connection to {remote}")
+        elif _v4(sock.local) != LOOPBACK:
+            problems.append(f"process {pid} has a UDP socket on {local}")
+        elif connected and not _v4(sock.remote).is_loopback:
+            problems.append(f"process {pid} has a UDP connection to {remote}")
+    return problems
+
+
+def listening(sockets: Iterable[Socket], owners: Mapping[int, int]) -> list[str]:
+    """The addresses the watched TCP sockets listen on."""
+    return sorted(
+        {
+            _show(sock.local, sock.local_port)
+            for sock in sockets
+            if sock.table in TCP_TABLES and sock.state == LISTEN and sock.inode in owners
+        }
+    )
+
+
+def port_holders(sockets: Iterable[Socket], port: int) -> list[str]:
+    """The live TCP sockets on local `port`: a TIME_WAIT row has no inode and holds nothing."""
+    return sorted(
+        {
+            _show(sock.local, sock.local_port)
+            for sock in sockets
+            if sock.table in TCP_TABLES and sock.local_port == port and sock.inode != 0
+        }
+    )
+
+
+def _own_listener(sock: Socket, inode: int) -> bool:
+    return (
+        sock.table == "tcp"
+        and sock.inode == inode
+        and sock.state == LISTEN
+        and sock.local == LOOPBACK
+    )
+
+
+def _server_listener(sock: Socket, owners: Mapping[int, int]) -> bool:
+    return (
+        sock.table in TCP_TABLES
+        and sock.inode in owners
+        and sock.state == LISTEN
+        and _v4(sock.local) == LOOPBACK
+        and sock.local_port == PORT
+    )
+
+
+def _kib(line: str) -> int:
+    fields = line.split()
+    if len(fields) != 3 or fields[2] != "kB" or not _NUMBER.fullmatch(fields[1]):
+        raise ValueError(f"cannot read {line[:60]!r}")
+    return int(fields[1]) * 1024
+
+
+def mem_available(meminfo: str) -> int:
+    """MemAvailable from /proc/meminfo, in bytes."""
+    for line in meminfo.splitlines():
+        if line.startswith("MemAvailable:"):
+            return _kib(line)
+    raise ValueError("/proc/meminfo has no MemAvailable")
+
+
+def status_bytes(status: str, key: str) -> int:
+    """A Vm line of /proc/<pid>/status in bytes; 0 when there is none, as for a zombie."""
+    for line in status.splitlines():
+        if line.startswith(f"{key}:"):
+            return _kib(line)
+    return 0
+
+
+# --- the tree and the watch ----------------------------------------------------------
+
+
+class Tree:
+    """The processes of one start: the root; every process in its session while the root is
+    unreaped, so that the session's ID is still its own; and every process whose parent is a
+    member. Each started no earlier than the root and its parent (ruling S5: a process whose
+    PID was reused stays out). A member that is gone leaves the tree.
+    """
+
+    def __init__(self, proc: Proc, root: int, start: int) -> None:
+        self.proc = proc
+        self.root = root
+        self.start = start
+        self._members = {root: start}
+        self._lock = threading.Lock()
+
+    def members(self) -> dict[int, int]:
+        """PID to start time, as the last refresh left them."""
+        with self._lock:
+            return dict(self._members)
+
+    def refresh(self) -> dict[int, Stat]:
+        """Read every process, drop the members that are gone and take in the new ones; return
+        the members' stats. A process that vanishes while it is read is skipped; any other
+        failure raises."""
+        with self._lock:
+            stats: dict[int, Stat] = {}
+            for pid in self.proc.pids():
+                try:
+                    stats[pid] = parse_stat(self.proc.read(str(pid), "stat"))
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+            members = {
+                pid: start
+                for pid, start in self._members.items()
+                if pid in stats and stats[pid].start == start
+            }
+            grew = True
+            while grew:
+                grew = False
+                for pid, stat in stats.items():
+                    if pid in members or stat.start < self.start:
+                        continue
+                    parent = members.get(stat.ppid)
+                    by_parent = parent is not None and stat.start >= parent
+                    if by_parent or (self.root in members and stat.session == self.root):
+                        members[pid] = stat.start
+                        grew = True
+            self._members = members
+            return {pid: stats[pid] for pid in members}
+
+
+class Look(NamedTuple):
+    problems: list[str]
+    listeners: list[str]
+
+
+class Watch:
+    """The distro watch over `trees`: a look reads their processes, the sockets in their fd
+    folders and /proc/net's four tables, which hold every distro's sockets, so only the trees'
+    inodes count.
+
+    Whatever net_problems finds trips the watch, and so does a look that fails: any read or
+    parse error, but for a process that exits while it is read (ruling S3). Every look must
+    also find the launcher's own listener (`own`, its inode) on 127.0.0.1 in /proc/net/tcp,
+    and, once server_listening is set, a listener of the trees on 127.0.0.1:PORT.
+    """
+
+    def __init__(self, proc: Proc, own: int) -> None:
+        self.proc = proc
+        self.own = own
+        self.trees: tuple[Tree, ...] = ()
+        self.server_listening = False
+        self._polls = 0
+        self._problems: list[str] = []
+        self._lock = threading.Lock()
+
+    def report(self) -> tuple[int, list[str]]:
+        """The looks so far, and every problem they found, each once."""
+        with self._lock:
+            return self._polls, list(self._problems)
+
+    def look(self) -> Look:
+        """One look, in the caller's thread."""
+        with self._lock:
+            try:
+                members: dict[int, Stat] = {}
+                for tree in self.trees:
+                    members.update(tree.refresh())
+                owners = self._owners(members)
+                sockets = [
+                    sock
+                    for table in TABLES
+                    for sock in parse_table(table, self.proc.read("net", table))
+                ]
+                found = net_problems(sockets, owners)
+                if not any(_own_listener(sock, self.own) for sock in sockets):
+                    found.append(
+                        "the network watch could not look: /proc/net/tcp does not show its socket"
+                    )
+                if self.server_listening and not any(
+                    _server_listener(sock, owners) for sock in sockets
+                ):
+                    found.append(f"the server's processes do not listen on {HOST}:{PORT}")
+                listeners = listening(sockets, owners)
+            except Exception as err:
+                # A look that fails trips the watch: it fails closed.
+                failed = f"{type(err).__name__}: {first_line(err)}"
+                found = [f"the network watch could not look: {failed}"]
+                listeners = []
+            self._polls += 1
+            for problem in found:
+                if problem not in self._problems:
+                    self._problems.append(problem)
+            return Look(found, listeners)
+
+    def _owners(self, members: Mapping[int, Stat]) -> dict[int, int]:
+        """Socket inode to PID, from the members' fd folders."""
+        owners: dict[int, int] = {}
+        for pid, stat in members.items():
+            if stat.state in DEAD:
+                continue
+            try:
+                fds = self.proc.fds(pid)
+            except OSError:
+                if self._gone(pid, stat):
+                    continue
+                raise
+            for fd in fds:
+                try:
+                    target = self.proc.link(pid, fd)
+                except FileNotFoundError:
+                    continue  # closed since the folder was read
+                except OSError:
+                    if self._gone(pid, stat):
+                        break
+                    raise
+                match = _SOCKET.fullmatch(target)
+                if match is not None:
+                    owners[int(match.group(1))] = pid
+        return owners
+
+    def _gone(self, pid: int, stat: Stat) -> bool:
+        """True when `pid` has exited, or names another process, since `stat` was read; or is
+        exiting: once it has let its memory go, the kernel gives its fd folder to root, while
+        its stat still says it runs."""
+        try:
+            now = parse_stat(self.proc.read(str(pid), "stat"))
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+        return now.start != stat.start or now.state in DEAD or now.vsize == 0
+
+
+# --- processes -----------------------------------------------------------------------
+
+
+def _wait_unreaped(pid: int) -> None:
+    """Wait until child `pid` exits, leaving it unreaped: until it is reaped, its PID and its
+    process group's ID stay its own."""
+    if sys.platform != "linux":
+        raise OSError(LINUX_ONLY)
+    with contextlib.suppress(ChildProcessError):
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+
+
+def _signal_group(pgid: int, sig: int) -> None:
+    if sys.platform != "linux":
+        raise OSError(LINUX_ONLY)
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pgid, sig)
+
+
+def _signal_process(proc: Proc, pid: int, start: int, sig: int) -> None:
+    """Signal `pid` through a pidfd opened before its start time is checked again: the signal
+    reaches the process that start time names, or none."""
+    if sys.platform != "linux":
+        raise OSError(LINUX_ONLY)
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            if parse_stat(proc.read(str(pid), "stat")).start == start:
+                signal.pidfd_send_signal(fd, sig)
+    finally:
+        os.close(fd)
+
+
+def _kill_unreaped(popen: subprocess.Popen[bytes]) -> None:
+    """SIGKILL a child's group and reap the child, before any thread waits for it."""
+    if sys.platform != "linux":
+        raise OSError(LINUX_ONLY)
+    _signal_group(popen.pid, signal.SIGKILL)
+    popen.wait()
+
+
+class Group:
+    """A process the launcher started in a session of its own, and the tree found under it.
+
+    Only the thread it starts reaps the process, once it has exited; until then the group is
+    signalled through its ID, which cannot yet name another group. Each member is signalled
+    on its own as well, through _signal_process.
+    """
+
+    def __init__(
+        self,
+        popen: subprocess.Popen[bytes],
+        tree: Tree,
+        on_exit: Callable[[], None] | None = None,
+    ) -> None:
+        self.popen = popen
+        self.tree = tree
+        self.code: int | None = None
+        self.exited = threading.Event()
+        self._on_exit = on_exit
+        self._lock = threading.Lock()
+        name = f"seamcheck-wait-{popen.pid}"
+        threading.Thread(target=self._wait, name=name, daemon=True).start()
+
+    def _wait(self) -> None:
+        _wait_unreaped(self.popen.pid)
+        with self._lock:
+            self.code = self.popen.wait()
+        self.exited.set()
+        if self._on_exit is not None:
+            self._on_exit()
+
+    def _to_group(self, sig: int) -> None:
+        with self._lock, contextlib.suppress(OSError):
+            if self.code is None:
+                _signal_group(self.popen.pid, sig)
+
+    def _to_member(self, pid: int, start: int, sig: int) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            _signal_process(self.tree.proc, pid, start, sig)
+
+    def kill(self) -> None:
+        """SIGKILL the group and every member, at once."""
+        if sys.platform != "linux":
+            raise OSError(LINUX_ONLY)
+        self._to_group(signal.SIGKILL)
+        for pid, start in self.tree.members().items():
+            self._to_member(pid, start, signal.SIGKILL)
+
+    def running(self) -> dict[int, int]:
+        """The members still running, PID to start time; a zombie counts as gone. When the
+        processes cannot be read, every member counts as running."""
+        try:
+            stats = self.tree.refresh()
+        except Exception:
+            return self.tree.members()
+        return {pid: stat.start for pid, stat in stats.items() if stat.state not in DEAD}
+
+    def _until_gone(self, sig: int, timeout: float, hurry: threading.Event | None) -> list[int]:
+        """Send `sig` to the group, and to each running member once, until none runs, `timeout`
+        seconds have passed or `hurry` is set; return the members still running."""
+        deadline = time.monotonic() + timeout
+        self._to_group(sig)
+        sent: set[int] = set()
+        while True:
+            running = self.running()
+            for pid, start in running.items():
+                if pid not in sent:
+                    self._to_member(pid, start, sig)
+                    sent.add(pid)
+            hurried = hurry is not None and hurry.is_set()
+            if not running or hurried or time.monotonic() >= deadline:
+                return sorted(running)
+            time.sleep(STOP_STEP)
+
+    def stop(self, grace: float, hurry: threading.Event) -> list[int]:
+        """SIGTERM, then SIGKILL once `grace` seconds have passed or `hurry` is set, at once if
+        it is already. Returns the PIDs still running KILL_TIMEOUT seconds after SIGKILL."""
+        if sys.platform != "linux":
+            raise OSError(LINUX_ONLY)
+        if not hurry.is_set() and not self._until_gone(signal.SIGTERM, grace, hurry):
+            self.exited.wait(KILL_TIMEOUT)
+            return []
+        left = self._until_gone(signal.SIGKILL, KILL_TIMEOUT, None)
+        self.exited.wait(KILL_TIMEOUT)
+        return left
+
+
+def _healthy() -> bool:
+    """True when 127.0.0.1:PORT answers GET /health with 200."""
+    connection = http.client.HTTPConnection(HOST, PORT, timeout=2.0)
+    try:
+        connection.request("GET", "/health")
+        return connection.getresponse().status == 200
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def _read_text(path: str) -> str:
+    with open(path, "rb") as fh:
+        return fh.read().decode("utf-8", errors="replace")
+
+
+# --- the launcher --------------------------------------------------------------------
+
+
+class Unreadable(NamedTuple):
+    """A request line that is not JSON, queued so that its error goes out in turn."""
+
+    message: str
+
+
+class Launcher:
+    """One run of the protocol over `stdin` and `stdout`: run() answers requests until the end,
+    stops whatever was started and sends the end line."""
+
+    def __init__(
+        self,
+        stdin: IO[bytes],
+        stdout: IO[bytes],
+        *,
+        proc: Proc | None = None,
+        heartbeat: float = HEARTBEAT_TIMEOUT,
+        grace: float = STOP_GRACE,
+        interval: float = POLL_INTERVAL,
+        memory_interval: float = MEMORY_INTERVAL,
+        ready_timeout: float = READY_TIMEOUT,
+    ) -> None:
+        self.proc = proc if proc is not None else Proc()
+        self.heartbeat = heartbeat
+        self.grace = grace
+        self.interval = interval
+        self.memory_interval = memory_interval
+        self.ready_timeout = ready_timeout
+        self._stdin = stdin
+        self._stdout = stdout
+        self._requests: queue.Queue[Any] = queue.Queue()
+        self._state = threading.Lock()
+        self._why: str | None = None
+        self._signalled = False
+        self._stopping = False
+        self._last_ping = time.monotonic()
+        self._out = threading.Lock()
+        self._broken = False
+        # Set when the end begins: waits return early, background loops stop.
+        self._wake = threading.Event()
+        # Set when the watch trips: every stop goes straight to SIGKILL.
+        self._hurry = threading.Event()
+        self._watch_stop = threading.Event()
+        self._log = threading.Lock()
+        self._early: list[str] = []
+        self._streaming = False
+        self._run: str | None = None
+        self._venv: str | None = None
+        self._own: socket.socket | None = None
+        self._watch: Watch | None = None
+        self._watcher: threading.Thread | None = None
+        self._groups: list[Group] = []
+        self._server: Group | None = None
+        self._pump: threading.Thread | None = None
+
+    def ops(self) -> dict[str, Op]:
+        return {"hello": self.hello, "files": self.files, "facts": self.facts, "start": self.start}
+
+    def on_signal(self, signum: int, frame: types.FrameType | None) -> None:
+        """A signal handler: the main loop ends the launcher at its next turn."""
+        self._signalled = True
+
+    def run(self) -> int:
+        """Answer requests until the end; return 0 when it ended on stop or on the end of stdin,
+        with nothing found and nothing left running, and 1 otherwise."""
+        self._last_ping = time.monotonic()
+        threading.Thread(target=self._read, name="seamcheck-read", daemon=True).start()
+        threading.Thread(target=self._beat, name="seamcheck-heartbeat", daemon=True).start()
+        try:
+            while not self._ending():
+                try:
+                    request = self._requests.get(timeout=WAIT_STEP)
+                except queue.Empty:
+                    continue
+                if request is not None and not self._ending():
+                    self._handle(request)
+        except Exception as exc:
+            traceback.print_exception(exc)  # to stderr, for whoever reads the lab's log
+            self._end("error")
+        if self._signalled:
+            self._end("signal")
+        return self._finish()
+
+    def _ending(self) -> bool:
+        return self._why is not None or self._signalled
+
+    def _end(self, why: str) -> None:
+        """Begin the end, for the first reason given."""
+        with self._state:
+            if self._why is None:
+                self._why = why
+        self._wake.set()
+        self._requests.put(None)
+
+    def _send(self, message: Mapping[str, Any]) -> None:
+        line = json.dumps(message, ensure_ascii=True).encode("ascii") + b"\n"
+        with self._out:
+            if not self._broken:
+                try:
+                    self._stdout.write(line)
+                    self._stdout.flush()
+                except (OSError, ValueError):
+                    self._broken = True
+            broken = self._broken
+        if broken:
+            self._end("eof")
+
+    def _read(self) -> None:
+        """Read requests as they come: ping and stop at once, the rest for the main loop."""
+        with contextlib.suppress(OSError, ValueError):
+            for raw in iter(self._stdin.readline, b""):
+                if not raw.strip():
+                    continue
+                try:
+                    request = json.loads(raw.decode("utf-8"))
+                except ValueError as exc:  # UnicodeDecodeError included
+                    self._requests.put(Unreadable(f"a request line is not JSON: {first_line(exc)}"))
+                    continue
+                op = request.get("op") if isinstance(request, dict) else None
+                if op == "ping":
+                    self._last_ping = time.monotonic()
+                elif op == "stop":
+                    self._end("stop")
+                else:
+                    self._requests.put(request)
+        self._end("eof")
+
+    def _beat(self) -> None:
+        step = min(WAIT_STEP, self.heartbeat / 4)
+        while not self._wake.wait(step):
+            if time.monotonic() - self._last_ping > self.heartbeat:
+                self._end("heartbeat")
+                return
+
+    def _handle(self, request: Any) -> None:
+        if isinstance(request, Unreadable):
+            self._send({"id": None, "error": request.message})
+            return
+        if not isinstance(request, dict):
+            self._send({"id": None, "error": "a request must be a JSON object"})
+            return
+        request_id = request.get("id")
+        if not _is_id(request_id):
+            self._send({"id": None, "error": "a request needs an integer id"})
+            return
+        op = request.get("op")
+        handler = self.ops().get(op) if isinstance(op, str) else None
+        if handler is None:
+            self._send({"id": request_id, "error": f"unknown op {op!r}"})
+            return
+        try:
+            result = handler(request)
+        except BadRequest as exc:
+            self._send({"id": request_id, "error": f"bad {op} request: {first_line(exc)}"})
+        except LauncherError as exc:
+            self._send({"id": request_id, "error": first_line(exc)})
+        except Exception as exc:
+            self._send({"id": request_id, "error": f"{type(exc).__name__}: {first_line(exc)}"})
+        else:
+            if result is not None:
+                self._send({"id": request_id, "ok": result})
+
+    def _hello_done(self) -> tuple[str, str, Watch]:
+        if self._run is None or self._venv is None or self._watch is None:
+            raise BadRequest("hello must come first")
+        return self._run, self._venv, self._watch
+
+    def hello(self, request: dict[str, Any]) -> dict[str, Any]:
+        if self._run is not None:
+            raise BadRequest("hello came twice")
+        venv = _absolute(request, "venv")
+        run_root = _absolute(request, "run_root")
+        run_id = argument(request, "run_id", str)
+        if not _RUN_ID.fullmatch(run_id):
+            raise BadRequest("run_id must be a name of letters, digits, '.', '_' and '-'")
+        run = posixpath.join(run_root, run_id)
+        os.makedirs(run_root, mode=0o700, exist_ok=True)
+        os.mkdir(run, 0o700)
+        for folder in sorted({*RUN_FOLDERS.values(), SNAPSHOT}):
+            os.mkdir(posixpath.join(run, folder), 0o700)
+        # vLLM sends no usage stats while this file is in VLLM_CONFIG_ROOT.
+        with open(posixpath.join(run, RUN_FOLDERS["VLLM_CONFIG_ROOT"], "do_not_track"), "xb"):
+            pass
+        own = socket.create_server((HOST, 0))
+        watch = Watch(self.proc, os.fstat(own.fileno()).st_ino)
+        self._own, self._watch = own, watch
+        self._run, self._venv = run, venv
+        self._watcher = threading.Thread(
+            target=self._look, args=(watch,), name="seamcheck-watch", daemon=True
+        )
+        self._watcher.start()
+        return {"run": run, "python": platform.python_version(), "pid": os.getpid()}
+
+    def files(self, request: dict[str, Any]) -> dict[str, Any]:
+        run, _, _ = self._hello_done()
+        if self._server is not None:
+            raise BadRequest("files come before start")
+        files = argument(request, "files", dict)
+        decoded: dict[str, bytes] = {}
+        for name, text in files.items():
+            if name not in SNAPSHOT_FILES and name != FACTS_SCRIPT:
+                raise BadRequest(f"{name!r} is not a file the server may get")
+            if not isinstance(text, str):
+                raise BadRequest(f"{name} must be base64 text")
+            try:
+                decoded[name] = base64.b64decode(text, validate=True)
+            except ValueError as exc:
+                raise BadRequest(f"{name} is not base64") from exc
+        hashes: dict[str, str] = {}
+        for name, data in sorted(decoded.items()):
+            folder = run if name == FACTS_SCRIPT else posixpath.join(run, SNAPSHOT)
+            path = posixpath.join(folder, name)
+            with open(path, "xb") as fh:
+                fh.write(data)
+            hashes[name] = file_sha256(path)
+        return {"sha256": hashes}
+
+    def facts(self, request: dict[str, Any]) -> dict[str, Any]:
+        run, venv, watch = self._hello_done()
+        if self._server is not None:
+            raise BadRequest("facts come before start")
+        if not os.path.isfile(posixpath.join(run, FACTS_SCRIPT)):
+            raise BadRequest(f"send {FACTS_SCRIPT} with files first")
+        answer, log = posixpath.join(run, "facts.json"), posixpath.join(run, "facts.log")
+        if os.path.exists(answer):
+            raise BadRequest("facts came twice")
+        with open(answer, "xb") as out, open(log, "xb") as err:
+            group = self._spawn(facts_args(venv, run), self._env(venv, run), out, err)
+        self._groups.append(group)
+        watch.trees = tuple(g.tree for g in self._groups)
+        try:
+            deadline = time.monotonic() + FACTS_TIMEOUT
+            while not group.exited.wait(WAIT_STEP):
+                if self._ending():
+                    break
+                if time.monotonic() >= deadline:
+                    raise LauncherError(
+                        f"the facts script did not end within {FACTS_TIMEOUT:.0f} s"
+                    )
+        finally:
+            left = group.stop(0.0, self._hurry)
+        if self._ending():
+            raise LauncherError("the facts script was stopped: the launcher is ending")
+        if left:
+            raise LauncherError(f"the facts script left processes running: {left}")
+        lines = _read_text(log).splitlines()
+        if group.code != 0:
+            last = lines[-1] if lines else "no output"
+            raise LauncherError(f"the facts script exited with code {group.code}: {last}")
+        try:
+            facts = json.loads(_read_text(answer))
+        except ValueError as exc:
+            raise LauncherError(
+                f"the facts script's answer is not JSON: {first_line(exc)}"
+            ) from exc
+        if not isinstance(facts, dict):
+            raise LauncherError("the facts script's answer is not an object")
+        return {"facts": facts, "log": lines}
+
+    def start(self, request: dict[str, Any]) -> None:
+        run, venv, watch = self._hello_done()
+        if self._server is not None:
+            raise BadRequest("start came twice")
+        mode = argument(request, "mode", str)
+        if mode not in MODES:
+            raise BadRequest(f"mode must be one of {', '.join(MODES)}")
+        floor = argument(request, "min_available", int)
+        if floor < 0:
+            raise BadRequest("min_available must not be negative")
+        available = mem_available(self.proc.read("meminfo"))
+        if available < floor:
+            raise LauncherError(f"the VM has {available} bytes available, below {floor}")
+        tables = [s for t in TCP_TABLES for s in parse_table(t, self.proc.read("net", t))]
+        holders = port_holders(tables, PORT)
+        if holders:
+            raise LauncherError(f"port {PORT} is busy in the distro: {', '.join(holders)}")
+        args = server_args(venv, run, mode)
+        env = self._env(venv, run)
+        group = self._spawn(args, env, subprocess.PIPE, subprocess.STDOUT, self._exited)
+        self._server = group
+        self._groups.append(group)
+        watch.trees = tuple(g.tree for g in self._groups)
+        if group.popen.stdout is not None:
+            self._pump = threading.Thread(
+                target=self._pump_log, args=(group.popen.stdout,), name="seamcheck-log", daemon=True
+            )
+            self._pump.start()
+        try:
+            self._wait_ready(group)
+            watch.server_listening = True
+            look = watch.look()
+            if look.problems:
+                self._trip()
+                raise LauncherError(
+                    "the network watch tripped at ready: " + "; ".join(look.problems)
+                )
+        except LauncherError:
+            self._release_log()
+            raise
+        ready: dict[str, Any] = {
+            "pid": group.popen.pid,
+            "args": args,
+            "env": env,
+            "listeners": look.listeners,
+        }
+        with self._log:
+            # The reply goes out before any line the server writes after it.
+            ready["log"], self._early = self._early, []
+            self._streaming = True
+            self._send({"id": request["id"], "ok": ready})
+        threading.Thread(
+            target=self._report_memory, args=(group,), name="seamcheck-memory", daemon=True
+        ).start()
+
+    def _env(self, venv: str, run: str) -> dict[str, str]:
+        return server_env(venv, run, iomp=os.path.isfile(posixpath.join(venv, "lib", IOMP)))
+
+    def _spawn(
+        self,
+        args: list[str],
+        env: dict[str, str],
+        stdout: int | IO[bytes],
+        stderr: int | IO[bytes],
+        on_exit: Callable[[], None] | None = None,
+    ) -> Group:
+        """Start `args` in a session of its own, in the run folder, and hold it as a Group."""
+        popen = subprocess.Popen(  # noqa: S603 - a fixed argv: a request names a mode, never a flag
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+            env=env,
+            cwd=self._run,
+            start_new_session=True,
+        )
+        try:
+            start = parse_stat(self.proc.read(str(popen.pid), "stat")).start
+        except Exception:
+            _kill_unreaped(popen)
+            raise
+        return Group(popen, Tree(self.proc, popen.pid, start), on_exit)
+
+    def _wait_ready(self, group: Group) -> None:
+        """Wait for /health to answer 200, then SETTLE seconds for the pump."""
+        deadline = time.monotonic() + self.ready_timeout
+        while not _healthy():
+            if group.exited.is_set():
+                raise LauncherError(f"the server exited with code {group.code} before ready")
+            if self._ending():
+                raise LauncherError(
+                    f"the server was stopped before ready ({self._why or 'signal'})"
+                )
+            if time.monotonic() >= deadline:
+                raise LauncherError(f"/health did not answer 200 within {self.ready_timeout:.0f} s")
+            self._wake.wait(WAIT_STEP)
+        self._wake.wait(SETTLE)
+        if self._ending():
+            raise LauncherError(f"the server was stopped before ready ({self._why or 'signal'})")
+
+    def _exited(self) -> None:
+        if not self._stopping:
+            self._end("exit")
+
+    def _pump_log(self, stream: IO[bytes]) -> None:
+        """Hold each line the server writes until ready, and send it as a log event after."""
+        with contextlib.suppress(OSError, ValueError):
+            for raw in iter(stream.readline, b""):
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                with self._log:
+                    if self._streaming:
+                        self._send({"event": "log", "line": line})
+                    else:
+                        self._early.append(line)
+
+    def _release_log(self) -> None:
+        """Send the lines held back as log events, and stream from then on."""
+        with self._log:
+            early, self._early = self._early, []
+            self._streaming = True
+            for line in early:
+                self._send({"event": "log", "line": line})
+
+    def _report_memory(self, group: Group) -> None:
+        while not self._wake.wait(self.memory_interval):
+            self._send({"event": "memory", **self._memory(group.tree)})
+
+    def _memory(self, tree: Tree) -> dict[str, int | None]:
+        try:
+            available: int | None = mem_available(self.proc.read("meminfo"))
+        except (OSError, ValueError):
+            available = None
+        rss = hwm = processes = 0
+        for pid in tree.members():
+            try:
+                status = self.proc.read(str(pid), "status")
+                rss += status_bytes(status, "VmRSS")
+                hwm += status_bytes(status, "VmHWM")
+            except (OSError, ValueError):
+                continue  # gone, or unreadable: the watch answers for the rest
+            processes += 1
+        return {"available": available, "rss": rss, "hwm": hwm, "processes": processes}
+
+    def _look(self, watch: Watch) -> None:
+        while not self._watch_stop.is_set():
+            if watch.look().problems:
+                self._trip()
+            self._watch_stop.wait(self.interval)
+
+    def _trip(self) -> None:
+        """The watch found a problem: end, and SIGKILL every group at once. The end comes first,
+        so that the server's exit, which the kill causes, cannot take its place as the reason."""
+        self._hurry.set()
+        self._end("net")
+        if self._watch is not None:
+            # A killed server listens nowhere: that is no further problem.
+            self._watch.server_listening = False
+        for group in list(self._groups):
+            with contextlib.suppress(OSError):
+                group.kill()
+
+    def _finish(self) -> int:
+        """Stop every group, the server's after STOP_GRACE, while the watch looks on; send the
+        lines still held back and the end line."""
+        why = self._why or "error"
+        self._stopping = True
+        watch = self._watch
+        if watch is not None:
+            watch.server_listening = False
+        left: list[int] = []
+        for group in self._groups:
+            left += group.stop(self.grace if group is self._server else 0.0, self._hurry)
+        self._release_log()
+        if self._pump is not None:
+            self._pump.join(KILL_TIMEOUT)
+        self._watch_stop.set()
+        if self._watcher is not None:
+            self._watcher.join(KILL_TIMEOUT + self.interval)
+        if self._own is not None:
+            self._own.close()
+        polls, problems = watch.report() if watch is not None else (0, [])
+        server = self._server
+        self._send(
+            {
+                "event": "end",
+                "why": why,
+                "code": server.code if server is not None else None,
+                "polls": polls,
+                "problems": problems,
+                "left": sorted(left),
+            }
+        )
+        return 0 if why in ("stop", "eof") and not problems and not left else 1
+
+
+def main() -> int:
+    """Run the launcher on this process's stdin and stdout. It takes no arguments: sys.argv is
+    the boot script's."""
+    if sys.platform != "linux":
+        print("_vllm_render.py runs inside the lab's Linux distro only", file=sys.stderr)
+        return 2
+    launcher = Launcher(sys.stdin.buffer, sys.stdout.buffer)
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, launcher.on_signal)
+    code = launcher.run()
+    # Leave without the interpreter's shut-down: the reader may still block on stdin, whose
+    # buffer the shut-down would try to close.
+    os._exit(code)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

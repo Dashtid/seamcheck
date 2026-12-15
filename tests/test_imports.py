@@ -1,7 +1,8 @@
 """The package stays standard library only at run time.
 
-Only the lab scripts, which the lab venv's Python runs by path, reach transformers or torch, and
-only through importlib inside functions. No module imports them, not even each other.
+Only the lab scripts, which a lab's Python runs by path or from its source, reach transformers,
+vllm or torch, and only through importlib inside functions; the launcher reaches nothing beyond
+the standard library. No module imports them, not even each other.
 """
 
 import ast
@@ -10,7 +11,7 @@ import sys
 from test_results import ROOT
 
 PACKAGE = ROOT / "src" / "seamcheck"
-LAB_SCRIPTS = frozenset({"_hf_helper.py", "_hf_serve.py"})
+LAB_SCRIPTS = frozenset({"_hf_helper.py", "_hf_serve.py", "_vllm_render.py", "_vllm_facts.py"})
 STDLIB = frozenset(sys.stdlib_module_names)
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 
@@ -97,6 +98,15 @@ def test_the_lab_scripts_import_the_standard_library_and_load_the_rest_inside_fu
     assert hits == []
     loaded = {module for module, _ in _dynamic_imports(_tree(PACKAGE / "_hf_helper.py"))}
     assert {"transformers", "torch"} <= loaded
+    loaded = {module for module, _ in _dynamic_imports(_tree(PACKAGE / "_vllm_facts.py"))}
+    assert {"vllm.platforms", "torch"} <= loaded
+
+
+def test_the_launcher_loads_nothing_but_the_standard_library():
+    # The distro's /usr/bin/python3 runs it under -I -S, beside no package at all.
+    tree = _tree(PACKAGE / "_vllm_render.py")
+    assert [module for module in _imports(tree) if _outside(module, STDLIB)] == []
+    assert _dynamic_imports(tree) == []
 
 
 def test_no_module_imports_the_lab_scripts():
