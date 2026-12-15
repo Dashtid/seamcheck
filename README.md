@@ -177,9 +177,8 @@ from the text around it and without those markers: the sanitizer's own encoding.
 ## Usage
 
 Python 3.11 or later, standard library only. seamcheck is not on PyPI: install it from a clone,
-as below, or from a release tag with `pip install git+https://github.com/Dashtid/seamcheck@v0.1.0`.
-transformers support, `disclose` and `check --allow-embargoed` are on main only, not in the v0.1.0
-release. Each command is one line, for any shell.
+as below, or from a release tag with `pip install git+https://github.com/Dashtid/seamcheck@v0.2.0`.
+Each command is one line, for any shell.
 
 ```text
 pip install -e .
@@ -997,11 +996,10 @@ This result does not cover:
 
 ## Status
 
-0.2.0.dev0 on main, unreleased; 0.1.0 is the latest release. Engines: llama.cpp's `llama-server`,
-Ollama 0.40.19, and transformers 5.25.1 (re-checked on 5.27.0) as a library and as
-`transformers serve` (`ollama-lab`, `transformers-lab` and `serve-lab` run on Windows only, CPU
-only). Models probed: Qwen3-0.6B, Llama 3.2 1B Instruct, SmolLM3-3B (tokenizer and template) and
-tiny-SmolLM3ForCausalLM.
+0.2.0. Engines: llama.cpp's `llama-server`, Ollama 0.40.19, and transformers 5.25.1 (re-checked on
+5.27.0) as a library and as `transformers serve` (`ollama-lab`, `transformers-lab` and `serve-lab`
+run on Windows only, CPU only). Models probed: Qwen3-0.6B, Llama 3.2 1B Instruct, SmolLM3-3B
+(tokenizer and template) and tiny-SmolLM3ForCausalLM.
 
 `check` and the GitHub Action exist. The CI runs the tests on Linux, macOS and Windows with Python
 3.11 and 3.14, and runs the Action on all three against a stock llama-server.
