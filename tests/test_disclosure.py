@@ -2,6 +2,7 @@
 
 import ast
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -833,3 +834,20 @@ def test_the_commit_check_imports_the_standard_library_only():
             imported.add(node.module.split(".")[0])
     assert imported
     assert imported <= set(sys.stdlib_module_names) | {"__future__"}
+
+
+def test_a_commit_hook_runs_the_commit_check():
+    # .pre-commit-config.yaml is generated from a standard kept outside this repository.
+    # Without this hook, nothing refuses a record that is not public yet at the commit.
+    config = ROOT / ".pre-commit-config.yaml"
+    if not config.is_file():
+        pytest.skip("no pre-commit config")
+    hook = re.search(
+        r"-\s+id:\s*check-embargo\b(.*?)(?=\n\s*-\s+(?:id|repo):|\Z)",
+        config.read_text(encoding="utf-8"),
+        re.DOTALL,
+    )
+    assert hook is not None, "the pre-commit config has no check-embargo hook"
+    lines = {line.strip() for line in hook.group(1).splitlines()}
+    assert "entry: python -I scripts/check_embargo.py" in lines
+    assert r"files: ^results/.*\.json$" in lines

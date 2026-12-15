@@ -143,7 +143,8 @@ from the text around it and without those markers: the sanitizer's own encoding.
   `embargoed` or `reported` record inside a git work tree. `seamcheck disclose` moves a record on
   by hand, to `reported` on a date or to `public` with https references, never back. A record
   under this repository's `results/` holds no `leak` or is `public`: its tests refuse any other,
-  and so does `scripts/check_embargo.py` (standard library only) for the files it is given.
+  and so does the `check-embargo` commit hook, which runs `scripts/check_embargo.py` (standard
+  library only) on each record a commit adds or changes.
 
 ## What it does not do
 
