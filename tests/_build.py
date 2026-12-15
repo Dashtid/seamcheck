@@ -1,4 +1,5 @@
-"""Builders for synthetic GGUF headers, slot save files, a fake llama-server, Ollama and serve."""
+"""Builders for synthetic GGUF headers, slot save files, and fake llama-server, Ollama, serve
+and vLLM render servers."""
 
 from __future__ import annotations
 
@@ -6,8 +7,10 @@ import functools
 import importlib.util
 import json
 import os
+import re
 import struct
 import threading
+from collections.abc import Collection, Iterator, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType
@@ -18,6 +21,19 @@ import _fake_hf_helper as fake
 from seamcheck.channels import CHAT, MESSAGES, OAI_COMPLETIONS, RESPONSES
 from seamcheck.client import ServerError
 from seamcheck.helper import serve_wrapper_path
+from seamcheck.markers import END, START
+from seamcheck.vllm_channels import (
+    OFF,
+    RENDER_CHANNELS,
+    RENDER_MODES,
+    RENDER_PATHS,
+    REQUEST,
+    SANITIZE_KEY,
+    SERVED_MODEL,
+    SERVER,
+    finish_render,
+)
+from seamcheck.vllm_convert import Template, convert, supports_developer_role
 
 # GGUF value types used by the builders.
 U32, I32, STRING, ARRAY = 4, 5, 8, 9
@@ -638,3 +654,212 @@ class FakeServe:
         if not self.no_usage:
             answer["usage"] = usage
         return answer
+
+
+# --- vLLM's render server -----------------------------------------------------
+
+RENDER_ROUTES = {path: endpoint for endpoint, path in RENDER_PATHS.items()}
+# IDs the fake's tokenizer never makes from text: what drift appends, and the BOS.
+DRIFT_ID = 1099
+BOS_ID = 1100
+CONTENT_FORMAT_LOG = (
+    "INFO Detected the chat template content format to be '{}'. You can set "
+    "`--chat-template-content-format` to override this."
+)
+SYSTEM_FIRST_LOG = (
+    "WARNING The chat template requires system-first ordering, so inline system messages in "
+    "/v1/messages requests (e.g. Claude Code's per-turn reminders) are merged into the leading "
+    "system prompt. Each new one changes the prompt prefix, so the rest of the conversation "
+    "misses the prefix cache. Pass a --chat-template that accepts non-leading system messages "
+    "to avoid this."
+)
+DEVELOPER_LOG = (
+    "INFO Chat template does not support the 'developer' message role. Converting developer "
+    "messages to 'system' role."
+)
+REJECTED_LOG = "WARNING Chat template rejected the request: {}"
+_MARKER = re.compile(f"{re.escape(START)} .*? {re.escape(END)}", re.DOTALL)
+
+
+def vllm_error(message: str, kind: str, status: int, param: str | None = None) -> dict[str, Any]:
+    """vLLM's error body (serve/exception_handling/error_response.py:14-95)."""
+    return {"error": {"message": message, "type": kind, "param": param, "code": status}}
+
+
+def _strings(value: Any) -> Iterator[str]:
+    """Every string in `value`, its keys included."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+
+
+class FakeRender:
+    """Stands in for `vllm launch render` serving the fake's model as "seamcheck".
+
+    A threaded HTTP server on 127.0.0.1 with the four render routes, /tokenize, GET /health
+    and GET /v1/models. A render request naming a model it does not serve is answered 404, as
+    vLLM answers it. Chat, Responses and Messages bodies are converted by vllm_convert, as
+    REPLAY converts them, rendered by the fake's tokenizer with tokenize=False and encoded; a
+    completions or /tokenize prompt is encoded as it is. Anything the conversion or the
+    template raises is answered 400 with its message, as vLLM answers "Chat template rejected
+    the request": in mode request or server, the sanitizer's ValueError for tokenize=False.
+
+    Knobs: `mode` off, request or server (the server's chat_template_kwargs then hold the
+    sanitizer); `content_format` and `developer_role` as the server detected them; `drift`,
+    channel ids whose requests get one extra ID, and `drift_on`, a text whose requests on any
+    route, /tokenize included, get one; `refuse`, channel ids answered 400; `status`, an HTTP
+    status every render route answers; `served`, the model list; `add_special`, a BOS for each
+    prompt encoded with special tokens; `sanitize_on_200`, a sanitizer request rendered
+    sanitized and answered 200; `system_first`, the start-up warning that inline system
+    messages are merged. A request's channel is found by the marker it carries. `log` keeps
+    the server's log lines, `requests` each (path, body).
+    """
+
+    def __init__(
+        self,
+        *,
+        tokenizer: fake.FakeTokenizer | None = None,
+        mode: str = OFF,
+        content_format: str = "string",
+        developer_role: bool | None = None,
+        drift: Collection[str] = (),
+        drift_on: str | None = None,
+        refuse: Collection[str] = (),
+        status: int | None = None,
+        served: Sequence[str] = (SERVED_MODEL,),
+        add_special: bool = False,
+        sanitize_on_200: bool = False,
+        system_first: bool = False,
+    ) -> None:
+        if mode not in RENDER_MODES:
+            raise ValueError(f"unknown mode {mode!r}")
+        self.tokenizer = tokenizer or fake.FakeTokenizer()
+        self.mode = mode
+        self.server_kwargs = {SANITIZE_KEY: True} if mode == SERVER else {}
+        role = supports_developer_role(fake.TEMPLATE) if developer_role is None else developer_role
+        self.template = Template(frozenset(fake.TEMPLATE_VARIABLES), role, content_format)
+        self.drift = frozenset(drift)
+        self.drift_on = drift_on
+        self.refuse = frozenset(refuse)
+        self.status = status
+        self.served = list(served)
+        self.add_special = add_special
+        self.sanitize_on_200 = sanitize_on_200
+        self.log = [CONTENT_FORMAT_LOG.format(content_format)]
+        if system_first:
+            self.log.append(SYSTEM_FIRST_LOG)
+        self.requests: list[tuple[str, Any]] = []
+        self._lock = threading.Lock()
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _ServeHandler)
+        self._httpd.fake = self
+        self._thread = threading.Thread(
+            target=self._httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        self._thread.start()
+        self.base_url = f"http://127.0.0.1:{self._httpd.server_address[1]}"
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=5)
+
+    def __enter__(self) -> FakeRender:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def get(self, path: str) -> tuple[int, Any]:
+        if path == "/health":
+            return 200, ""
+        if path == "/v1/models":
+            models = [{"id": name, "object": "model"} for name in self.served]
+            return 200, {"object": "list", "data": models}
+        return 404, NO_ROUTE
+
+    def post(self, path: str, raw: bytes) -> tuple[int, Any]:
+        if path not in RENDER_ROUTES and path != "/tokenize":
+            return 404, NO_ROUTE
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            return 400, vllm_error("the body is not JSON", "BadRequestError", 400)
+        with self._lock:
+            self.requests.append((path, body))
+            if not isinstance(body, dict):
+                return 400, vllm_error("the body is not an object", "BadRequestError", 400)
+            if path == "/tokenize":
+                return self._tokenize(body)
+            return self._render(RENDER_ROUTES[path], body)
+
+    def channel(self, endpoint: str, body: dict[str, Any]) -> str | None:
+        """The id of the render channel that built `body`, found by its marker; None if none."""
+        marker = next((m.group(0) for s in _strings(body) if (m := _MARKER.search(s))), None)
+        if marker is None:
+            return None
+        for channel in RENDER_CHANNELS:
+            if channel.endpoint == endpoint:
+                built = channel.build(marker)
+                if any(finish_render(endpoint, built, mode) == body for mode in (OFF, REQUEST)):
+                    return channel.id
+        return None
+
+    def _drifted(self, body: dict[str, Any], ids: list[int]) -> list[int]:
+        if self.drift_on is not None and self.drift_on in json.dumps(body, ensure_ascii=False):
+            return [*ids, DRIFT_ID]
+        return ids
+
+    def _bos(self, add_special_tokens: bool) -> list[int]:
+        return [BOS_ID] if self.add_special and add_special_tokens else []
+
+    def _tokenize(self, body: dict[str, Any]) -> tuple[int, Any]:
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str):
+            return 400, vllm_error("prompt must be a string", "BadRequestError", 400)
+        ids = self._bos(body.get("add_special_tokens", True)) + self.tokenizer.encode(prompt)
+        tokens = self._drifted(body, ids)
+        return 200, {"count": len(tokens), "max_model_len": 4096, "tokens": tokens}
+
+    def _render(self, endpoint: str, body: dict[str, Any]) -> tuple[int, Any]:
+        if self.status is not None:
+            return self.status, vllm_error("the fake failed", "InternalServerError", self.status)
+        model = body.get("model", SERVED_MODEL)
+        if model not in self.served:
+            aliases = ", ".join(self.served)
+            message = f"The model `{model}` does not exist. Valid aliases: {aliases}."
+            return 404, vllm_error(message, "NotFoundError", 404, param="model")
+        channel = self.channel(endpoint, body)
+        if channel in self.refuse:
+            return 400, vllm_error(f"the fake refuses {channel}", "BadRequestError", 400)
+        try:
+            ids = self._prompt(endpoint, body)
+        except Exception as err:
+            self.log.append(REJECTED_LOG.format(err))
+            return 400, vllm_error(str(err), "BadRequestError", 400)
+        if channel in self.drift:
+            ids = [*ids, DRIFT_ID]
+        answer = {"model": model, "token_ids": self._drifted(body, ids)}
+        return 200, [answer] if endpoint == OAI_COMPLETIONS else answer
+
+    def _prompt(self, endpoint: str, body: dict[str, Any]) -> list[int]:
+        if endpoint == OAI_COMPLETIONS:
+            return self._bos(True) + self.tokenizer.encode(body["prompt"])
+        roles = [m.get("role") for m in body.get("messages") or [] if isinstance(m, dict)]
+        if "developer" in roles and not self.template.developer_role:
+            if DEVELOPER_LOG not in self.log:
+                self.log.append(DEVELOPER_LOG)
+        converted = convert(endpoint, body, self.template, self.server_kwargs)
+        kwargs = dict(converted.kwargs)
+        apply = self.tokenizer.apply_chat_template
+        if self.sanitize_on_200 and kwargs.get(SANITIZE_KEY):
+            ids: list[int] = apply(converted.conversation, converted.tools, tokenize=True, **kwargs)
+        else:
+            text = apply(converted.conversation, converted.tools, tokenize=False, **kwargs)
+            ids = self.tokenizer.encode(text)
+        return self._bos(converted.add_special_tokens) + ids
