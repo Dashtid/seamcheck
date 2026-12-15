@@ -1,22 +1,31 @@
 import hashlib
 import json
 import re
+import sys
 import tomllib
+import types
 from pathlib import Path
 
 import _fake_hf_helper as fake
 import pytest
 from _build import STRING, FakeServer, tiny_model
-from test_probe_backend import FakeEngine, FakeServe, MergingTokenizer
+from test_probe_backend import FakeEngine, FakeServe, MergingTokenizer, RefusingRender
 
 from seamcheck import __version__, cli, disclosure, gate, lab
+from seamcheck.channels import CHAT, MESSAGES, RESPONSES
 from seamcheck.cli import _dump, build_parser, main, record_url, run_probe, summary_labels
 from seamcheck.gguf import read_vocab
 from seamcheck.hf_channels import LIBRARY_CHANNELS, SERVE_CHANNELS
 from seamcheck.hf_vocab import read_hf_vocab
 from seamcheck.labels import DICT_KEY, LEAK, OUTSIDE_CONTROL_SET
-from seamcheck.markers import CONTROL_AT_LOAD, NEGATIVE_CONTROL
-from seamcheck.probe import TRANSFORMERS_SERVE, ModelMismatchError, Prober
+from seamcheck.markers import CONTROL_AT_LOAD, NEGATIVE_CONTROL, SANITIZER_MARKERS
+from seamcheck.probe import (
+    TRANSFORMERS,
+    TRANSFORMERS_SERVE,
+    VLLM_RENDER,
+    ModelMismatchError,
+    Prober,
+)
 from seamcheck.report import (
     channel_summary,
     compare,
@@ -25,6 +34,8 @@ from seamcheck.report import (
     sanitizer_refused_every_request,
     table,
 )
+from seamcheck.vllm_backend import StartCheckError
+from seamcheck.vllm_channels import RENDER_CHANNELS, RENDER_MODES
 
 # </s> is typed ordinary (1) in the file; the fake server treats it as special.
 TOKENS = ["a", "<|im_start|>", "<|im_end|>", "<think>", "<|image_pad|>", "</s>", "<div>"]
@@ -632,8 +643,16 @@ def test_lab_args_bind_loopback_and_redact_paths(tmp_path):
 REPO, REVISION = "example/toy-chat", "0123456789abcdef0123456789abcdef01234567"
 VERSION = "9.8.7"
 SERVE_URL = "http://127.0.0.1:8790"
+RENDER_URL = "http://127.0.0.1:8791"
 TEMPLATE_SHA256 = hashlib.sha256(fake.TEMPLATE.encode("utf-8")).hexdigest()
 NO_LABELS = {LEAK: 0, DICT_KEY: 0, OUTSIDE_CONTROL_SET: 0}
+# Each engine's channel table and address, as its lab gives them to run_probe.
+TABLES = {
+    TRANSFORMERS: LIBRARY_CHANNELS,
+    TRANSFORMERS_SERVE: SERVE_CHANNELS,
+    VLLM_RENDER: RENDER_CHANNELS,
+}
+URLS = {TRANSFORMERS: None, TRANSFORMERS_SERVE: SERVE_URL, VLLM_RENDER: RENDER_URL}
 
 
 def write_snapshot(folder, config=None, base=None):
@@ -685,10 +704,31 @@ class ServeEngine(_SnapshotFacts, FakeServe):
     """`transformers serve`, loaded with write_snapshot()'s files."""
 
 
-def backend_run(tmp_path, engine, channels, mode, *, config=None, model=None):
+class RenderEngine(_SnapshotFacts, FakeEngine):
+    """vLLM's render server, loaded with write_snapshot()'s files: it covers chat, Responses
+    and Messages, renders a chat request as the library does, and detected the template's
+    content format as string."""
+
+    name = VLLM_RENDER
+
+    def __init__(self, **options):
+        options.setdefault("covered", (CHAT, RESPONSES, MESSAGES))
+        super().__init__(**options)
+
+    def facts(self):
+        return {"content_format": "string", **super().facts()}
+
+
+class RefusingRenderEngine(_SnapshotFacts, RefusingRender):
+    """vLLM's render server asked for the sanitizer, loaded with write_snapshot()'s files: it
+    refuses every request."""
+
+
+def backend_run(tmp_path, engine, channels, mode, *, config=None, model=None, start_checks=None):
     """The record run_probe makes of `engine` over write_snapshot()'s files, as a lab run would.
 
-    `config` goes into the snapshot's tokenizer_config.json, `model` into the model block.
+    `config` goes into the snapshot's tokenizer_config.json, `model` into the model block;
+    `start_checks` is run_probe's.
     """
     vocab = read_hf_vocab(write_snapshot(tmp_path / "snapshot", config=config))
     serve = engine.name == TRANSFORMERS_SERVE
@@ -698,9 +738,10 @@ def backend_run(tmp_path, engine, channels, mode, *, config=None, model=None):
         {**cli.hf_model_info(vocab, REPO, REVISION, weights=serve), **(model or {})},
         {"name": engine.name, "version": VERSION, "libraries": {"transformers": VERSION}},
         list(channels),
-        channel_table=SERVE_CHANNELS if serve else LIBRARY_CHANNELS,
+        channel_table=TABLES[engine.name],
         sanitizer_mode=mode,
-        base_url=SERVE_URL if serve else None,
+        base_url=URLS[engine.name],
+        start_checks=start_checks,
     )
 
 
@@ -964,7 +1005,7 @@ def test_a_backend_run_whose_control_drifts_keeps_the_channel_and_is_aborted(tmp
 def test_a_sanitizer_not_at_work_stops_the_run_before_any_channel(tmp_path):
     engine = LibraryEngine(sanitize=True, ignore_sanitizer=True)
     record = backend_run(tmp_path, engine, ["chat.user"], "on")
-    assert record["run"]["aborted"] == "SanitizerNotAppliedError in channel 1 of 1"
+    assert record["run"]["aborted"] == "SanitizerNotAppliedError before channel 1 of 1"
     assert record["channels"] == []
     liveness = record["engine"]["sanitizer"]["liveness"]["/v1/chat/completions"]
     assert liveness["passed"] is False
@@ -1171,3 +1212,366 @@ def test_compare_names_backend_records_by_engine_version_and_mode(tmp_path, caps
     assert main(["summary", str(path)]) == 0
     head = capsys.readouterr().out.splitlines()[0]
     assert head.split()[-1] == "labels"
+
+
+# --- vLLM's render server ------------------------------------------------------------------
+
+# One render channel of each API.
+RENDER_RUN = ["chat.user", "responses.input.string", "messages.user", "v1.completions.prompt"]
+REFUSED_NOTE = "\n\nThe sanitizer refused every request."
+# A render record's sanitizer block, in order.
+RENDER_SANITIZER_KEYS = [
+    "requested",
+    "switch",
+    "tokenizer_default",
+    "default_source",
+    "chat_control_tokens",
+    "control_set",
+    "marks_kwargs",
+    "liveness",
+    "refused",
+]
+
+
+class PartlyRefusingRender(RefusingRenderEngine):
+    """The render server refusing Responses and Messages requests, and rendering chat ones as
+    the library does."""
+
+    def observe(self, channel, body):
+        if channel.endpoint == CHAT:
+            return FakeEngine.observe(self, channel, body)
+        return super().observe(channel, body)
+
+
+@pytest.mark.parametrize(
+    "engine_type, mode, message",
+    [
+        (RenderEngine, "request", "sanitizer mode request, but the backend does not ask"),
+        (RenderEngine, "server", "sanitizer mode server, but the backend does not ask"),
+        (RefusingRenderEngine, "off", "sanitizer mode off, but the backend asks"),
+        (RenderEngine, "on", "sanitizer mode is one of off, request, server, not 'on'"),
+        (RenderEngine, "default", "sanitizer mode is one of off, request, server, not 'default'"),
+        (LibraryEngine, "request", "sanitizer mode is one of off, on, not 'request'"),
+        (ServeEngine, "server", "sanitizer mode is one of default, on, not 'server'"),
+    ],
+)
+def test_a_mode_asks_for_the_sanitizer_exactly_when_the_backend_does(
+    tmp_path, engine_type, mode, message
+):
+    engine = engine_type()
+    with pytest.raises(ValueError, match=re.escape(message)):
+        backend_run(tmp_path, engine, ["chat.user"], mode)
+    assert engine.requests == []
+
+
+@pytest.mark.parametrize("mode", RENDER_MODES)
+def test_the_render_server_runs_in_each_of_its_modes(tmp_path, mode):
+    engine = RenderEngine() if mode == "off" else RefusingRenderEngine()
+    record = backend_run(tmp_path, engine, ["chat.user"], mode)
+    assert record["engine"]["mode"] == f"sanitizer:{mode}"
+    assert record["engine"]["sanitizer"]["requested"] is (mode in cli.ON_MODES)
+    assert gate.label(record).startswith(f"{VLLM_RENDER} {VERSION} sanitizer:{mode}, model ")
+
+
+def test_a_render_run_in_another_mode_than_its_backends_is_refused(tmp_path):
+    engine = RefusingRenderEngine(overrides={"sanitizer_mode": "request"})
+    message = "sanitizer mode server, but the backend runs in mode request"
+    with pytest.raises(ValueError, match=re.escape(message)):
+        backend_run(tmp_path, engine, ["chat.user"], "server")
+    assert engine.requests == []
+
+
+def test_an_off_render_record_names_its_ids_source_no_count_and_no_switch(tmp_path):
+    record = backend_run(tmp_path, RenderEngine(), ["chat.user"], "off")
+    run, engine = record["run"], record["engine"]
+    assert (run["base_url"], run["slot_id"], run["generation_limit"]) == (RENDER_URL, None, None)
+    assert "aborted" not in run
+    prompt_ids = engine["prompt_ids"]
+    assert (prompt_ids["source"], prompt_ids["count"]) == ("render-token-ids", None)
+    assert list(engine["sanitizer"]) == RENDER_SANITIZER_KEYS
+    assert engine["sanitizer"] == {
+        "requested": False,
+        "switch": None,
+        "tokenizer_default": False,
+        "default_source": "transformers",
+        "chat_control_tokens": None,
+        "control_set": [1000, 1001],
+        "marks_kwargs": True,
+        "liveness": {},
+        "refused": False,
+    }
+    assert record["summary"] == overall(record["channels"])
+    assert record["summary"]["channels_with_ids"] == ["chat.user"]
+    assert gate.evaluate(record, "r.json").source == "render-token-ids"
+    assert "refused" not in table(record)
+
+
+@pytest.mark.parametrize(
+    "mode, switch", [("request", "request-kwarg"), ("server", "server-default-kwarg")]
+)
+def test_a_render_server_that_refuses_the_sanitizer_stops_before_channel_1(
+    tmp_path, capsys, mode, switch
+):
+    engine = RefusingRenderEngine()
+    record = backend_run(tmp_path, engine, RENDER_RUN, mode)
+    assert record["run"]["aborted"] == "SanitizerRefusedError before channel 1 of 4"
+    assert record["channels"] == []
+    # A positive control on each chat-shaped endpoint, each refused; completions has none.
+    assert [channel_id for channel_id, _ in engine.requests] == RENDER_RUN[:3]
+    engine_block = record["engine"]
+    assert engine_block["mode"] == f"sanitizer:{mode}"
+    assert engine_block["prompt_ids"]["count"] is None
+    sanitizer = engine_block["sanitizer"]
+    assert list(sanitizer) == RENDER_SANITIZER_KEYS
+    assert sanitizer["requested"] is True and sanitizer["refused"] is True
+    assert sanitizer["switch"] == switch
+    assert list(sanitizer["liveness"]) == [CHAT, RESPONSES, MESSAGES]
+    assert {result["verdict"] for result in sanitizer["liveness"].values()} == {"rejected"}
+    # The stored summary is the recount of no channel: the note comes from the engine block.
+    assert record["summary"] == overall([])
+    assert table(record).endswith(REFUSED_NOTE)
+    assert table(record, markdown=True).endswith(REFUSED_NOTE)
+    path = tmp_path / "r.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    capsys.readouterr()
+    for markdown in ([], ["--markdown"]):
+        assert main(["summary", str(path), *markdown]) == 0
+        assert capsys.readouterr().out.endswith(REFUSED_NOTE + "\n")
+    assert gate.evaluate(record, "r.json").outcome == gate.INCOMPLETE
+
+
+def test_a_sanitizer_refused_on_some_endpoints_only_is_not_said_to_refuse_every_request(tmp_path):
+    engine = PartlyRefusingRender(ignore_sanitizer=True)
+    record = backend_run(tmp_path, engine, RENDER_RUN, "request")
+    # A refusal stops the run as one, but the chat endpoint rendered without the sanitizer.
+    assert record["run"]["aborted"] == "SanitizerRefusedError before channel 1 of 4"
+    sanitizer = record["engine"]["sanitizer"]
+    verdicts = [result["verdict"] for result in sanitizer["liveness"].values()]
+    assert verdicts == ["control-token", "rejected", "rejected"]
+    assert sanitizer["refused"] is False
+    assert "refused" not in table(record)
+
+
+@pytest.mark.parametrize(
+    "engine, noted",
+    [
+        ({"sanitizer": {"refused": True}}, True),
+        ({"sanitizer": {"refused": False}}, False),
+        ({"sanitizer": {"requested": True, "liveness": {}}}, False),
+        ({"sanitizer": None}, False),
+        ({}, False),
+        (None, False),
+    ],
+)
+def test_a_table_says_when_the_engine_refused_every_positive_control(engine, noted):
+    record = {"engine": engine, "channels": []}
+    for markdown in (False, True):
+        assert table(record, markdown=markdown).endswith(REFUSED_NOTE) is noted
+
+
+def test_a_table_says_the_refusal_once_where_its_channels_say_it_too():
+    channels = [_labelled("chat.user", [_observed("<a>", "rejected")])]
+    rendered = table({"engine": {"sanitizer": {"refused": True}}, "channels": channels})
+    assert rendered.endswith(REFUSED_NOTE) and rendered.count(REFUSED_NOTE) == 1
+
+
+@pytest.mark.parametrize("mode", RENDER_MODES)
+def test_a_render_run_is_refused_for_a_tokenizer_that_sanitizes_by_default(tmp_path, mode):
+    engine_type = RenderEngine if mode == "off" else RefusingRenderEngine
+    engine = engine_type(overrides={"sanitize_default": True})
+    with pytest.raises(ValueError, match=re.escape(cli.RENDER_DEFAULT_ON_REFUSAL)):
+        backend_run(tmp_path, engine, ["chat.user"], mode)
+    assert engine.requests == []
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        {"processor_class": "ToyProcessor"},
+        {"snapshot_files": {"preprocessor_config.json": "0" * 64}},
+    ],
+    ids=["processor-class", "processor-file"],
+)
+def test_a_render_run_on_a_snapshot_that_gives_vllm_a_processor_is_refused(tmp_path, model):
+    engine = RenderEngine()
+    with pytest.raises(RuntimeError, match=re.escape(cli.RENDER_PROCESSOR_REFUSAL)):
+        backend_run(tmp_path, engine, ["chat.user"], "off", model=model)
+    assert engine.requests == []
+
+
+def test_a_render_run_on_a_snapshot_with_a_tool_use_template_is_refused(tmp_path):
+    engine = RenderEngine()
+    with pytest.raises(RuntimeError, match=re.escape(cli.TOOL_USE_REFUSAL)):
+        backend_run(tmp_path, engine, ["chat.tools.description"], "off", config=NAMED_TEMPLATES)
+    assert engine.requests == []
+
+
+@pytest.mark.parametrize("content_format", ["openai", None])
+def test_an_off_render_run_needs_the_string_content_format(tmp_path, content_format):
+    engine = RenderEngine(overrides={"content_format": content_format})
+    message = f"content format as {content_format!r}: {cli.RENDER_FORMAT_REFUSAL}"
+    with pytest.raises(RuntimeError, match=re.escape(message)):
+        backend_run(tmp_path, engine, ["chat.user"], "off")
+    assert engine.requests == []
+    # Request and server runs take the format as it is.
+    refusing = RefusingRenderEngine(overrides={"content_format": content_format})
+    record = backend_run(tmp_path / "request", refusing, ["chat.user"], "request")
+    assert record["run"]["aborted"] == "SanitizerRefusedError before channel 1 of 1"
+
+
+def test_the_start_checks_run_on_the_runs_literals_before_any_request(tmp_path):
+    engine = RefusingRenderEngine()
+    seen = []
+
+    def start_checks(texts, forbidden):
+        seen.append((texts, forbidden, list(engine.requests)))
+
+    record = backend_run(tmp_path, engine, ["chat.user"], "request", start_checks=start_checks)
+    [(texts, forbidden, requests)] = seen
+    assert texts == [literal["text"] for literal in record["literals"]]
+    assert NEGATIVE_CONTROL in texts
+    assert set(SANITIZER_MARKERS) <= set(forbidden)
+    assert requests == []  # the positive control came after them
+    assert len(engine.requests) == 1
+
+
+def test_a_failed_start_check_refuses_the_run_before_any_request(tmp_path):
+    engine = RenderEngine()
+
+    def start_checks(texts, forbidden):
+        raise StartCheckError("the render server serves ['other'], not ['seamcheck']")
+
+    with pytest.raises(StartCheckError, match="serves"):
+        backend_run(tmp_path, engine, ["chat.user"], "off", start_checks=start_checks)
+    assert engine.requests == []
+
+
+# --- the vllm-lab command ------------------------------------------------------------------
+
+
+def _vllm_argv(tmp_path, *extra):
+    """A vllm-lab command line with every required argument but --sanitizer, then `extra`."""
+    return [
+        "vllm-lab",
+        "--snapshot",
+        str(tmp_path / "snapshot"),
+        "--venv",
+        str(tmp_path / "venv"),
+        "--lab",
+        str(tmp_path / "lab.json"),
+        "--repo",
+        REPO,
+        "--revision",
+        REVISION,
+        "--out",
+        str(tmp_path / "r.json"),
+        "--work",
+        str(tmp_path / "run"),
+        *extra,
+    ]
+
+
+class RenderLabError(Exception):
+    """What the stand-in lab stops on."""
+
+
+@pytest.fixture
+def render_lab(monkeypatch):
+    """The module vllm-lab loads, as a stand-in whose run keeps its arguments; the table a
+    fixed line."""
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"record": True}
+
+    module = types.ModuleType("seamcheck.vllm_lab")
+    module.run = run
+    module.ERRORS = (RenderLabError,)
+    monkeypatch.setitem(sys.modules, "seamcheck.vllm_lab", module)
+    monkeypatch.setattr(cli, "table", lambda record: "the table")
+    return calls
+
+
+@pytest.mark.parametrize("mode", RENDER_MODES)
+def test_the_vllm_lab_parser_takes_the_render_servers_modes(tmp_path, mode):
+    args = build_parser().parse_args(_vllm_argv(tmp_path, "--sanitizer", mode))
+    assert (args.sanitizer, args.channels, args.lock) == (mode, None, None)
+    assert args.func is cli.cmd_vllm_lab
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        (("--sanitizer", "on"), "argument --sanitizer: invalid choice"),
+        (("--sanitizer", "default"), "argument --sanitizer: invalid choice"),
+        ((), "the following arguments are required: --sanitizer"),
+        (
+            ("--sanitizer", "off", "--channels", "messages.document"),
+            "unknown channel(s): messages.document",
+        ),
+        (
+            (
+                "--sanitizer",
+                "off",
+                "--channels",
+                "chat.user",
+                "chat.assistant.tool_call.arguments.dict",
+            ),
+            "unknown channel(s): chat.assistant.tool_call.arguments.dict",
+        ),
+        (("--sanitizer", "off", "--channels"), "argument --channels: expected at least one"),
+    ],
+    ids=["on", "default", "no-mode", "messages-document", "library-only", "no-ids"],
+)
+def test_the_vllm_lab_parser_refuses_what_the_render_server_does_not_run(
+    tmp_path, extra, message, capsys
+):
+    with pytest.raises(SystemExit) as caught:
+        build_parser().parse_args(_vllm_argv(tmp_path, *extra))
+    assert caught.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "flag", ["--snapshot", "--venv", "--lab", "--repo", "--revision", "--out", "--work"]
+)
+def test_the_vllm_lab_parser_needs_every_path_and_name(tmp_path, flag, capsys):
+    argv = _vllm_argv(tmp_path, "--sanitizer", "off")
+    index = argv.index(flag)
+    del argv[index : index + 2]
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(argv)
+    assert f"the following arguments are required: {flag}" in capsys.readouterr().err
+
+
+def test_vllm_lab_passes_its_arguments_on(tmp_path, render_lab, capsys):
+    lock = tmp_path / "requirements.lock"
+    channels = ("chat.user", "responses.input.string,messages.user")
+    extra = ("--sanitizer", "request", "--lock", str(lock), "--channels", *channels)
+    assert main(_vllm_argv(tmp_path, *extra)) == 0
+    [(args, kwargs)] = render_lab
+    assert args == (
+        tmp_path / "snapshot",
+        tmp_path / "venv",
+        tmp_path / "lab.json",
+        REPO,
+        REVISION,
+        "request",
+        tmp_path / "r.json",
+    )
+    work = tmp_path / "run"
+    ids = ["chat.user", "responses.input.string", "messages.user"]
+    assert kwargs == {"channels": ids, "lock": lock, "work": work}
+    assert capsys.readouterr() == ("the table\n", "")
+    assert main(_vllm_argv(tmp_path, "--sanitizer", "off")) == 0
+    assert render_lab[-1][1] == {"channels": None, "lock": None, "work": work}
+
+
+def test_a_vllm_lab_run_that_stops_says_why_in_one_line(tmp_path, monkeypatch, render_lab, capsys):
+    def stops(*args, **kwargs):
+        raise RenderLabError("port 8791 is in use in the distro")
+
+    monkeypatch.setattr(sys.modules["seamcheck.vllm_lab"], "run", stops)
+    assert main(_vllm_argv(tmp_path, "--sanitizer", "server")) == 2
+    assert capsys.readouterr() == ("", "[-] port 8791 is in use in the distro\n")

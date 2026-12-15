@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -11,6 +12,7 @@ import sys
 import traceback
 import urllib.parse
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,8 +38,10 @@ from .markers import (
 from .ollama_channels import OLLAMA_CHANNEL_IDS, OLLAMA_CHANNELS, OLLAMA_NEVER_SEND
 from .probe import (
     OLLAMA,
+    REJECTED,
     TRANSFORMERS,
     TRANSFORMERS_SERVE,
+    VLLM_RENDER,
     ControlDriftError,
     ModelMismatchError,
     Prober,
@@ -49,24 +53,51 @@ from .probe import (
 )
 from .report import compare, overall, record_label, table
 from .sarif import build_sarif, inside
+from .vllm_channels import OFF, RENDER_CHANNEL_IDS, RENDER_MODES, REQUEST, SERVER
+from .vllm_convert import STRING
 
 SCHEMA = 2
 
 # The sanitizer modes of a backend run, by engine: the library runs with
-# sanitize_control_tokens off and on; serve with its tokenizer's default and on.
+# sanitize_control_tokens off and on; serve with its tokenizer's default and on;
+# vLLM's render server off, or on as each request asks or as the server sets it.
 SANITIZER_ON = "on"
 SANITIZER_DEFAULT = "default"
 SANITIZER_MODES = {
     TRANSFORMERS: ("off", SANITIZER_ON),
     TRANSFORMERS_SERVE: (SANITIZER_DEFAULT, SANITIZER_ON),
+    VLLM_RENDER: RENDER_MODES,
+}
+# The modes that ask the engine for the sanitizer.
+ON_MODES = (SANITIZER_ON, REQUEST, SERVER)
+# How a render server run asks for the sanitizer, as its record's sanitizer.switch says: in
+# each chat-shaped request's chat_template_kwargs, or in the server's
+# --default-chat-template-kwargs. The server applies the latter at warm-up, which tokenizes,
+# and refuses it on every request, which it renders with tokenize=False (vLLM 0.35.0
+# renderers/online_renderer.py:228-235, 332, 874-883).
+RENDER_SWITCH: dict[str, str | None] = {
+    OFF: None,
+    REQUEST: "request-kwarg",
+    SERVER: "server-default-kwarg",
 }
 # Where a backend engine's token IDs come from, and its generation limit: the
-# library generates nothing, and finish_serve asks serve for one token.
-PROMPT_SOURCE = {TRANSFORMERS: gate.FROM_LIBRARY, TRANSFORMERS_SERVE: gate.FROM_SERVE_CAPTURE}
-GENERATION_LIMIT: dict[str, int | None] = {TRANSFORMERS: None, TRANSFORMERS_SERVE: 1}
+# library and the render server generate nothing, and finish_serve asks serve for
+# one token.
+PROMPT_SOURCE = {
+    TRANSFORMERS: gate.FROM_LIBRARY,
+    TRANSFORMERS_SERVE: gate.FROM_SERVE_CAPTURE,
+    VLLM_RENDER: gate.FROM_RENDER,
+}
+GENERATION_LIMIT: dict[str, int | None] = {
+    TRANSFORMERS: None,
+    TRANSFORMERS_SERVE: 1,
+    VLLM_RENDER: None,
+}
 # The observation field a run compares with the count of a prompt's IDs, where
-# the engine reports a count: a slot's server and serve do, the library does not.
+# the engine reports a count: a slot's server and serve do; the library and the
+# render server, which answers no usage, do not (UNCOUNTED_SOURCES).
 REPORTED_COUNT = "reported_prompt_tokens"
+UNCOUNTED_SOURCES = (gate.FROM_LIBRARY, gate.FROM_RENDER)
 # What to pass instead when a snapshot does not hold the backend engine's model.
 SNAPSHOT_HINT = "pass the snapshot folder the engine loaded"
 # The key hf_vocab gives a snapshot's tool_use chat template.
@@ -87,10 +118,36 @@ DEFAULT_ON_REFUSAL = (
     "the tokenizer turns sanitize_control_tokens on by default, which mode default leaves "
     "unmeasured: run --sanitizer on, whose positive control measures it"
 )
+# vLLM renders a request without tools with the chat template of the processor AutoProcessor
+# loads, where it loads one (vLLM 0.35.0 renderers/hf.py:273-321, 345-358).
+RENDER_PROCESSOR_REFUSAL = (
+    "the snapshot names a processor or holds a processor file, so vLLM's render server renders "
+    "a request without tools with the processor's chat template; seamcheck reads the "
+    "tokenizer's control set only: probe the snapshot with transformers-lab"
+)
+# The engines that render with a processor's chat template where the snapshot gives them one.
+PROCESSOR_REFUSALS = {TRANSFORMERS_SERVE: PROCESSOR_REFUSAL, VLLM_RENDER: RENDER_PROCESSOR_REFUSAL}
+# transformers applies a tokenizer's own default only where it tokenizes
+# (tokenization_utils_base.py:3177-3183 at v5.25.1), and vLLM renders every request with
+# tokenize=False (vLLM 0.35.0 renderers/online_renderer.py:874-883).
+RENDER_DEFAULT_ON_REFUSAL = (
+    "the tokenizer turns sanitize_control_tokens on by default, which vLLM's render server "
+    "silently leaves off: it renders with tokenize=False, and transformers applies that "
+    "default only where it tokenizes; probe the snapshot with transformers-lab"
+)
+# vLLM picks a chat template's content format at start-up and logs it (vLLM 0.35.0
+# renderers/hf.py:746-766): the string format joins a message's text parts, the openai format
+# passes them to the template as a list.
+RENDER_FORMAT_REFUSAL = (
+    "an off run of the render server is made with the string content format only, which joins "
+    "a message's text parts into one string"
+)
 # check-added-large-files refuses an added file over this many KiB (.pre-commit-config.yaml).
 RECORD_LIMIT_KIB = 1000
 # The channel ids --allow takes: every table's, once.
-ALLOWED_IDS = tuple(dict.fromkeys(CHANNEL_IDS + OLLAMA_CHANNEL_IDS + HF_CHANNEL_IDS))
+ALLOWED_IDS = tuple(
+    dict.fromkeys(CHANNEL_IDS + OLLAMA_CHANNEL_IDS + HF_CHANNEL_IDS + RENDER_CHANNEL_IDS)
+)
 
 
 def _now() -> str:
@@ -295,6 +352,7 @@ def run_probe(
     other_template: str | None = None,
     sanitizer_mode: str | None = None,
     base_url: str | None = None,
+    start_checks: Callable[[list[str], tuple[str, ...]], object] | None = None,
 ) -> dict[str, Any]:
     """Probe the channels of `channel_table` named in `channel_ids`; build the run record.
 
@@ -306,12 +364,20 @@ def run_probe(
     the model's (Ollama's Go template): a numbered spelling it writes out
     joins no family, as one the model's or the server's templates write does.
 
-    A prober with a backend (a transformers engine) has no server to ask. Its
-    engine's facts come from the backend, whose chat template and added tokens
-    must be those of `vocab`, the snapshot's HfVocab; `sanitizer_mode` is one
-    of the engine's SANITIZER_MODES, and `base_url` serve's address, None for
-    the library. Such a run stops at a channel whose control drifts, and keeps
-    that channel's record.
+    A prober with a backend (a transformers engine, or vLLM's render server)
+    has no server to ask. Its engine's facts come from the backend, whose chat
+    template and added tokens must be those of `vocab`, the snapshot's HfVocab;
+    `sanitizer_mode` is one of the engine's SANITIZER_MODES, and `base_url` the
+    server's address, None for the library. Where the run asks for the
+    sanitizer, each covered endpoint's positive control runs before the first
+    channel (Prober.check_liveness): a sanitizer not at work, or refused, stops
+    the run there, before channel 1. Such a run also stops at a channel whose
+    control drifts, and keeps that channel's record.
+
+    `start_checks`, given the texts of the literals the run sends and the
+    strings no request may carry, makes the engine's own checks before the
+    positive controls and the first channel (vllm-lab's
+    RenderBackend.start_checks); a failure refuses the run, with no record.
     """
     channels = select(channel_ids, channel_table)
     started = _now()
@@ -351,7 +417,8 @@ def run_probe(
         if not isinstance(vocab, HfVocab):
             raise TypeError(f"a {backend.name} run reads a Hugging Face snapshot's vocabulary")
         engine_facts = dict(backend.facts())
-        engine = _backend_engine(engine, backend, vocab, engine_facts, sanitizer_mode, model_info)
+        mode = _checked_mode(backend, sanitizer_mode, engine_facts)
+        engine = _backend_engine(engine, backend, vocab, engine_facts, mode, model_info)
 
     typed = vocab.special_tokens()
     forbidden = forbidden_strings(select_literals(typed, never_send)[1])
@@ -385,15 +452,23 @@ def run_probe(
         check_same_model(tokens)
     else:
         check_same_model(tokens, hint=SNAPSHOT_HINT)
+    if start_checks is not None:
+        start_checks([lit.text for lit in literals], forbidden)
     results: list[dict[str, Any]] = []
     aborted = None
+    live = False
     try:
+        # The positive controls first: a sanitizer not at work, or refused, stops the run
+        # before any channel.
+        prober.check_liveness(channel.endpoint for channel in channels)
+        live = True
         for n, channel in enumerate(channels, 1):
             print(f"[i] {n}/{len(channels)} {channel.id}", file=sys.stderr, flush=True)
             results.append(prober.run_channel(channel, literals))
     except Exception as err:
         # Keep what was measured and say why the run stopped.
-        aborted = f"{type(err).__name__} in channel {len(results) + 1} of {len(channels)}"
+        where = f"in channel {len(results) + 1}" if live else "before channel 1"
+        aborted = f"{type(err).__name__} {where} of {len(channels)}"
         print(f"[-] run stopped: {aborted}: {err}", file=sys.stderr)
         if isinstance(err, ControlDriftError):
             results.append(err.record)  # its probes marked error, as a slot run marks them
@@ -426,7 +501,7 @@ def run_probe(
             "load_time_candidates": len(candidates),
         }
         results = [_with_labels(channel) for channel in results]
-        _measured_engine(engine, prober, vocab, engine_facts)
+        _measured_engine(engine, prober, vocab, engine_facts, mode)
     if aborted:
         run["aborted"] = aborted
     return {
@@ -452,41 +527,59 @@ def run_probe(
     }
 
 
-def _backend_engine(
-    engine: dict[str, Any],
-    backend: Backend,
-    vocab: HfVocab,
-    facts: dict[str, Any],
-    mode: str | None,
-    model_info: dict[str, Any],
-) -> dict[str, Any]:
-    """A backend run's engine block before the run; refuse a run set up wrong.
-
-    The mode must be one of the engine's SANITIZER_MODES, and on exactly when
-    the backend asks its engine for the sanitizer; serve's mode default is
-    refused for a tokenizer that turns the sanitizer on by default. A snapshot
-    with a tool_use template is refused, and so is serve on one that gives it a
-    processor, as its model block names them. The engine must hold the
-    snapshot's chat template and added tokens, as its facts name them.
-    """
+def _checked_mode(backend: Backend, mode: str | None, facts: dict[str, Any]) -> str:
+    """A backend run's sanitizer mode, refused unless it is one of the engine's
+    SANITIZER_MODES, asks for the sanitizer exactly when the backend does (ON_MODES), and is
+    the backend's own where its facts name one."""
     modes = SANITIZER_MODES.get(backend.name, ())
     if mode is None or mode not in modes:
         raise ValueError(
             f"a {backend.name} run's sanitizer mode is one of {', '.join(modes)}, not {mode!r}"
         )
-    if (mode == SANITIZER_ON) != backend.sanitizer_requested:
+    if (mode in ON_MODES) != backend.sanitizer_requested:
         asks = "asks" if backend.sanitizer_requested else "does not ask"
         raise ValueError(f"sanitizer mode {mode}, but the backend {asks} for the sanitizer")
+    own = facts.get("sanitizer_mode", mode)
+    if own != mode:
+        raise ValueError(f"sanitizer mode {mode}, but the backend runs in mode {own}")
+    return mode
+
+
+def _backend_engine(
+    engine: dict[str, Any],
+    backend: Backend,
+    vocab: HfVocab,
+    facts: dict[str, Any],
+    mode: str,
+    model_info: dict[str, Any],
+) -> dict[str, Any]:
+    """A backend run's engine block before the run; refuse a run set up wrong.
+
+    Serve's mode default is refused for a tokenizer that turns the sanitizer on
+    by default, and so is every render server run, which would leave it off. A
+    snapshot with a tool_use template is refused, and so is serve or the render
+    server on one that gives it a processor, as its model block names them; the
+    render server runs off only with the string content format. The engine must
+    hold the snapshot's chat template and added tokens, as its facts name them.
+    """
     if mode == SANITIZER_DEFAULT and facts.get("sanitize_default") is True:
         raise ValueError(DEFAULT_ON_REFUSAL)
+    if backend.name == VLLM_RENDER and facts.get("sanitize_default") is True:
+        raise ValueError(RENDER_DEFAULT_ON_REFUSAL)
     if TOOL_USE_TEMPLATE in vocab.metadata:
         raise RuntimeError(TOOL_USE_REFUSAL)
     files = model_info.get("snapshot_files") or {}
     processor = model_info.get("processor_class") is not None or any(
         name in files for name in hf_lab.PROCESSOR_FILES
     )
-    if backend.name == TRANSFORMERS_SERVE and processor:
-        raise RuntimeError(PROCESSOR_REFUSAL)
+    if processor and backend.name in PROCESSOR_REFUSALS:
+        raise RuntimeError(PROCESSOR_REFUSALS[backend.name])
+    content_format = facts.get("content_format")
+    if backend.name == VLLM_RENDER and mode == OFF and content_format != STRING:
+        raise RuntimeError(
+            f"the render server detected the chat template's content format as "
+            f"{content_format!r}: {RENDER_FORMAT_REFUSAL}"
+        )
     if facts.get("template_sha256") != _sha256_text(vocab.chat_template):
         raise RuntimeError(f"the engine's chat template is not the snapshot's: {SNAPSHOT_HINT}")
     _check_added_tokens(vocab, facts.get("added_tokens"))
@@ -523,12 +616,19 @@ def _check_added_tokens(vocab: HfVocab, reported: object) -> None:
 
 
 def _measured_engine(
-    engine: dict[str, Any], prober: Prober, vocab: Vocab | HfVocab, facts: dict[str, Any]
+    engine: dict[str, Any],
+    prober: Prober,
+    vocab: Vocab | HfVocab,
+    facts: dict[str, Any],
+    mode: str,
 ) -> None:
     """Add what a backend run measured to its engine block: prompt_ids and sanitizer.
 
     The sanitizer's default is the tokenizer's, from its tokenizer_config.json
-    or, where that does not set it, from transformers itself.
+    or, where that does not set it, from transformers itself. A render server
+    run's sanitizer block also names how the run asked for the sanitizer
+    (switch, RENDER_SWITCH) and whether the engine refused it: refused is true
+    where there were positive controls and every one came back rejected.
     """
     backend = prober.backend
     if backend is None:
@@ -538,18 +638,27 @@ def _measured_engine(
     engine["prompt_ids"] = {
         "source": source,
         "cross_check": measured["cross_check"],
-        "count": None if source == gate.FROM_LIBRARY else REPORTED_COUNT,
+        "count": None if source in UNCOUNTED_SOURCES else REPORTED_COUNT,
     }
     config_sets = vocab.metadata.get("sanitize_control_tokens") is not None
-    engine["sanitizer"] = {
-        "requested": measured["sanitizer"]["requested"],
-        "tokenizer_default": facts.get("sanitize_default"),
-        "default_source": "tokenizer_config.json" if config_sets else "transformers",
-        "chat_control_tokens": facts.get("chat_control_tokens"),
-        "control_set": facts.get("control_set"),
-        "marks_kwargs": facts.get("marks_kwargs"),
-        "liveness": measured["sanitizer"]["liveness"],
-    }
+    liveness = measured["sanitizer"]["liveness"]
+    render = backend.name == VLLM_RENDER
+    sanitizer: dict[str, Any] = {"requested": measured["sanitizer"]["requested"]}
+    if render:
+        sanitizer["switch"] = RENDER_SWITCH[mode]
+    sanitizer.update(
+        tokenizer_default=facts.get("sanitize_default"),
+        default_source="tokenizer_config.json" if config_sets else "transformers",
+        chat_control_tokens=facts.get("chat_control_tokens"),
+        control_set=facts.get("control_set"),
+        marks_kwargs=facts.get("marks_kwargs"),
+        liveness=liveness,
+    )
+    if render:
+        sanitizer["refused"] = bool(liveness) and all(
+            result["verdict"] == REJECTED for result in liveness.values()
+        )
+    engine["sanitizer"] = sanitizer
 
 
 def _with_labels(channel: dict[str, Any]) -> dict[str, Any]:
@@ -881,6 +990,39 @@ def _hf_lab(args: argparse.Namespace, *, serve: bool) -> int:
     return 0
 
 
+def cmd_vllm_lab(args: argparse.Namespace) -> int:
+    """Run vLLM's render server lab; the record goes to --out, the table to stdout, and the
+    banner of a record not public yet to stderr after it.
+
+    The lab is the module vllm_lab's, loaded when the command runs: its run(snapshot, venv,
+    lab, repo, revision, mode, out, *, channels, lock, work) makes the record, writes it to
+    `out` and returns it, and its ERRORS are the failures said in one line, as hf_lab's are.
+    """
+    vllm_lab = importlib.import_module("seamcheck.vllm_lab")
+    out = Path(args.out)
+    # --channels takes ids space- or comma-separated, each value a list.
+    channels = [i for ids in args.channels for i in ids] if args.channels else None
+    try:
+        result = vllm_lab.run(
+            Path(args.snapshot),
+            Path(args.venv),
+            Path(args.lab),
+            args.repo,
+            args.revision,
+            args.sanitizer,
+            out,
+            channels=channels,
+            lock=Path(args.lock) if args.lock else None,
+            work=Path(args.work),
+        )
+    except vllm_lab.ERRORS as err:
+        print(f"[-] {err}", file=sys.stderr)
+        return 2
+    print(table(result))
+    _held_banner(str(out), result)
+    return 0
+
+
 def summary_labels(results: list[dict[str, Any]], paths: list[str]) -> list[str]:
     """Column names for compare(): each record's own label, unless two are the same.
 
@@ -1081,6 +1223,10 @@ def _serve_channels_arg(value: str) -> list[str]:
     return _channel_ids(value, SERVE_CHANNEL_IDS)
 
 
+def _render_channels_arg(value: str) -> list[str]:
+    return _channel_ids(value, RENDER_CHANNEL_IDS)
+
+
 def _repo_arg(value: str) -> str:
     try:
         return hf_lab.check_repo(value)
@@ -1265,6 +1411,66 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--channels", type=_serve_channels_arg, help="comma-separated serve channel ids")
     p.add_argument("--port", type=_port_arg, default=hf_lab.DEFAULT_PORT)
     p.set_defaults(func=cmd_serve_lab)
+
+    p = sub.add_parser(
+        "vllm-lab",
+        help="start vLLM's render server in the lab's WSL distro on 127.0.0.1, CPU only and "
+        "offline, with the transformers lab venv's helper beside it on Windows, probe it, stop "
+        "it (Windows only)",
+    )
+    p.add_argument("--snapshot", required=True, help="the model's Hugging Face snapshot folder")
+    p.add_argument(
+        "--venv",
+        required=True,
+        help="the transformers lab venv, whose Python runs the helper: REPLAY's renders, the "
+        "tokenizer and the snapshot's facts",
+    )
+    p.add_argument(
+        "--lab",
+        required=True,
+        help="the lab's lab.json: its WSL distro, the paths inside it and the hashes it was "
+        "built with",
+    )
+    p.add_argument(
+        "--repo", required=True, type=_repo_arg, help="the snapshot's repo id, owner/name"
+    )
+    p.add_argument(
+        "--revision",
+        required=True,
+        type=_revision_arg,
+        help="the snapshot's commit, 40 hex digits",
+    )
+    p.add_argument(
+        "--sanitizer",
+        required=True,
+        choices=SANITIZER_MODES[VLLM_RENDER],
+        help="sanitize_control_tokens for the run: off; request, asked for by each chat-shaped "
+        "request; server, set by the server's --default-chat-template-kwargs",
+    )
+    p.add_argument(
+        "--channels",
+        nargs="+",
+        type=_render_channels_arg,
+        help="render channel ids, space- or comma-separated",
+    )
+    p.add_argument(
+        "--out",
+        required=True,
+        help="write the JSON record here; one that may not be committed is not written into "
+        "a git work tree, and stays in the run folder",
+    )
+    p.add_argument(
+        "--lock",
+        help="the transformers lab venv's hash lock file; its SHA-256 goes into the record",
+    )
+    p.add_argument(
+        "--work",
+        required=True,
+        help="run folder on Windows, new or empty, in the lab's work folder outside any git "
+        "work tree: it keeps the helper's folders, the logs and a record that may not be "
+        "committed",
+    )
+    p.set_defaults(func=cmd_vllm_lab)
 
     p = sub.add_parser(
         "summary",

@@ -684,8 +684,8 @@ def _developer_as_system(conversation: list[Body]) -> list[Body]:
 
 
 def _system_first(conversation: list[Body]) -> list[Body]:
-    """P9: the system turns merged at the front with "\\n\\n", where one is not first
-    (renderers/hf.py:645-682)."""
+    """P9: the system turns merged at the front, joined by a blank line, where one is not
+    first (renderers/hf.py:645-682)."""
     contents: list[str] = []
     others: list[Body] = []
     needed = False

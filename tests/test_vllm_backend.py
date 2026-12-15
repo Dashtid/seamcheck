@@ -1,4 +1,4 @@
-"""RenderBackend against _build.FakeRender, run through probe.Prober.
+"""RenderBackend against _build.FakeRender, run through probe.Prober and cli.run_probe.
 
 FakeRender converts each request with vllm_convert, as REPLAY does, and renders it with the toy
 tokenizer and template that the backend's helper (_fake_hf_helper) loads too: the two views
@@ -28,12 +28,15 @@ from _build import (
     FakeRender,
     vllm_error,
 )
+from test_report_cli import REPO, REVISION, write_snapshot
 
 from seamcheck.backend import REPLAY, CrossCheckError, NotSendableError, Sent
 from seamcheck.channels import ASK, CHAT, MESSAGES, OAI_COMPLETIONS, RESPONSES, Channel
+from seamcheck.cli import RENDER_SWITCH, hf_model_info, run_probe
 from seamcheck.client import Client, ServerError
 from seamcheck.gate import FROM_RENDER
 from seamcheck.helper import HelperClient, HelperError
+from seamcheck.hf_vocab import read_hf_vocab
 from seamcheck.markers import (
     ADDED,
     NEGATIVE_CONTROL,
@@ -52,6 +55,7 @@ from seamcheck.probe import (
     Prober,
     SanitizerRefusedError,
 )
+from seamcheck.report import table
 from seamcheck.vllm_backend import (
     POSSIBLY_APPLIED,
     RENDER_IDS,
@@ -519,6 +523,37 @@ def test_off_mode_asks_for_no_positive_control(render):
     prober = _prober(backend)
     prober.check_liveness([CHAT, RESPONSES, MESSAGES])
     assert (server.requests, prober.liveness) == ([], {})
+
+
+@pytest.mark.parametrize("mode", [REQUEST, SERVER])
+def test_a_request_or_server_run_ends_before_channel_1_and_says_the_sanitizer_refused(
+    render, tmp_path, mode
+):
+    server, backend = render(mode=mode)
+    vocab = read_hf_vocab(write_snapshot(tmp_path / "snapshot"))
+    record = run_probe(
+        Prober(engine=VLLM_RENDER, backend=backend),
+        vocab,
+        hf_model_info(vocab, REPO, REVISION, weights=False),
+        {"name": VLLM_RENDER, "version": "0.35.0"},
+        [*LIVENESS.values(), "v1.completions.prompt"],
+        channel_table=RENDER_CHANNELS,
+        sanitizer_mode=mode,
+        base_url=server.base_url,
+        start_checks=lambda texts, forbidden: backend.start_checks(texts, forbidden=forbidden),
+    )
+    assert record["run"]["aborted"] == "SanitizerRefusedError before channel 1 of 4"
+    assert record["channels"] == []
+    sanitizer = record["engine"]["sanitizer"]
+    assert (sanitizer["switch"], sanitizer["refused"]) == (RENDER_SWITCH[mode], True)
+    assert {result["verdict"] for result in sanitizer["liveness"].values()} == {REJECTED}
+    # The start checks first, then one positive control per chat-shaped endpoint, refused.
+    assert backend.facts()["start_checks"] is not None
+    paths = [path for path, _ in server.requests]
+    assert paths[-4:] == ["/tokenize", *(RENDER_PATHS[endpoint] for endpoint in LIVENESS)]
+    assert server.log.count(REJECTED_LOG.format(TOKENIZE_REFUSED)) == 3
+    for markdown in (False, True):
+        assert table(record, markdown=markdown).endswith("\n\nThe sanitizer refused every request.")
 
 
 # --- the start checks ----------------------------------------------------------------------
