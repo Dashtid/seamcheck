@@ -1087,8 +1087,8 @@ class Prober:
         the engine's control set: it must come back as text, in the sanitizer's
         own encoding (swap-sanitized). Every endpoint's positive control runs
         and is recorded before any of them stops the run: with
-        SanitizerRefusedError where the engine refused one, else with
-        SanitizerNotAppliedError where one did not come back sanitized.
+        SanitizerRefusedError where the engine refused every one that failed,
+        else with SanitizerNotAppliedError.
         """
         backend = self.backend
         if backend is None or not backend.sanitizer_requested:
@@ -1101,7 +1101,7 @@ class Prober:
         if not failed:
             return
         reasons = "; ".join(f"on {e}: {result['reason']}" for e, result in failed.items())
-        refused = any(result["verdict"] == REJECTED for result in failed.values())
+        refused = all(result["verdict"] == REJECTED for result in failed.values())
         error = SanitizerRefusedError if refused else SanitizerNotAppliedError
         raise error(f"sanitizer not applied {reasons}")
 

@@ -1343,8 +1343,9 @@ def test_a_render_server_that_refuses_the_sanitizer_stops_before_channel_1(
 def test_a_sanitizer_refused_on_some_endpoints_only_is_not_said_to_refuse_every_request(tmp_path):
     engine = PartlyRefusingRender(ignore_sanitizer=True)
     record = backend_run(tmp_path, engine, RENDER_RUN, "request")
-    # A refusal stops the run as one, but the chat endpoint rendered without the sanitizer.
-    assert record["run"]["aborted"] == "SanitizerRefusedError before channel 1 of 4"
+    # The chat endpoint rendered without the sanitizer: the run stops as not applied, whatever
+    # the other endpoints refused.
+    assert record["run"]["aborted"] == "SanitizerNotAppliedError before channel 1 of 4"
     sanitizer = record["engine"]["sanitizer"]
     verdicts = [result["verdict"] for result in sanitizer["liveness"].values()]
     assert verdicts == ["control-token", "rejected", "rejected"]

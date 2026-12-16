@@ -860,14 +860,28 @@ def test_a_sanitizer_not_at_work_on_one_endpoint_stops_the_run_as_not_applied():
     assert [prober.liveness[e]["passed"] for e in (CHAT, RESPONSES)] == [True, False]
 
 
-def test_a_refusal_on_any_endpoint_stops_the_run_as_a_refusal():
-    def answer(body, sent):
-        return Sent(http_status=400, rejected=REFUSAL) if "input" in body else sent
+def _refused_on_responses(body, sent):
+    return Sent(http_status=400, rejected=REFUSAL) if "input" in body else sent
 
-    engine = FakeServe(sanitize=True, plain_forms=True, answer=answer)
+
+def test_a_refusal_where_every_other_endpoint_passed_stops_the_run_as_a_refusal():
+    engine = FakeServe(sanitize=True, answer=_refused_on_responses)
     prober = _prober(engine)
     with pytest.raises(SanitizerRefusedError) as caught:
         prober.check_liveness([CHAT, RESPONSES])
+    assert str(caught.value) == (
+        f"sanitizer not applied on {RESPONSES}: its control was refused: BadRequestError: "
+        f"{REFUSAL['message']}"
+    )
+    assert [prober.liveness[e]["passed"] for e in (CHAT, RESPONSES)] == [True, False]
+
+
+def test_a_refusal_beside_a_control_that_came_back_unsanitized_stops_the_run_as_not_applied():
+    engine = FakeServe(sanitize=True, plain_forms=True, answer=_refused_on_responses)
+    prober = _prober(engine)
+    with pytest.raises(SanitizerNotAppliedError) as caught:
+        prober.check_liveness([CHAT, RESPONSES])
+    assert type(caught.value) is SanitizerNotAppliedError
     assert str(caught.value) == (
         f"sanitizer not applied on {CHAT}: <|im_end|> came back text, shape irregular; "
         f"on {RESPONSES}: its control was refused: BadRequestError: {REFUSAL['message']}"

@@ -21,9 +21,9 @@ A backend answers each request with a Sent, which the prober reads in this order
                          jinja2 error; never with a 4xx
     anything else        error: a 5xx, or an answer with no prompt recorded
 
-A run that asks for the sanitizer stops as a refusal, probe.SanitizerRefusedError, where a
-positive control (probe.Prober.check_liveness) comes back rejected: the render server refuses
-every chat request that asks for it.
+A run that asks for the sanitizer stops as a refusal, probe.SanitizerRefusedError, where every
+positive control that failed (probe.Prober.check_liveness) came back rejected: the render server
+refuses every chat request that asks for it.
 
 Every text a backend sends its engine on its own, beyond the bodies and texts the prober hands
 it (a rendered prompt it tokenizes again, a decoded prompt, a replayed request), goes through
