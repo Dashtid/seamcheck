@@ -615,9 +615,9 @@ def test_a_socket_whose_fd_takes_another_file_before_it_is_pinned_is_skipped(the
     assert watching(proc).look() == render.Look([], ["127.0.0.1:8791"])
 
 
-# The pin in Linux, at v6.6's line, then v7.3's: an O_PATH open follows the fd's link (fs/proc/
-# base.c, proc_pid_get_link: 1741, 1800), skips may_open, which refuses a socket (fs/namei.c,
-# do_o_path: 3765, 4967), and opens nothing of the file's (fs/open.c, do_dentry_open: 886, 947).
+# The pin in Linux, at v6.6's line, then v7.3's: an O_PATH open follows the fd's link (fs/namei.c,
+# do_o_path: 3765, 4967; fs/proc/base.c: 1741, 1800; fs/proc/fd.c: 169, 174) and never calls the
+# socket's open, which fails with ENXIO (fs/inode.c: 143, 208; fs/open.c: 886, 947).
 class FakeOs:
     """os as Proc.pinned_socket uses it, faked: each open of a path in `files` gives a new fd,
     for which fstat and getxattr answer as `files` says; each open's flags and each close are
@@ -645,9 +645,9 @@ class FakeOs:
         return SimpleNamespace(st_mode=mode, st_ino=inode)
 
     def getxattr(self, path, attribute):
-        # fgetxattr refuses an O_PATH fd (fs/file.c, fdget: 1030, 1206), but its /proc link
-        # leads to the socket (fget_task: 939, 1122; fs/proc/fd.c, proc_fd_link: 169, 174), and
-        # sockfs gives its dentry's name, NUL and all (net/socket.c, sockfs_xattr_get: 370, 403).
+        # fgetxattr refuses an O_PATH fd (fs/file.c, fdget: 1030, 1206), but fget_task takes it
+        # (945, 1128) for its link under /proc/thread-self (fs/proc/thread_self.c: 11, 11), and
+        # sockfs names the socket (net/socket.c: 370, 403; system.* is open, fs/xattr.c: 114, 126).
         fd = int(path.rpartition("/")[2])
         assert (path, attribute) == (f"/proc/thread-self/fd/{fd}", "system.sockprotoname")
         name = self.files[self.opened[fd]][2]
@@ -1082,7 +1082,9 @@ def denying(monkeypatch, machine="x86_64", result=0, error=0):
 def test_the_filter_goes_on_every_thread_once_no_new_privs_is_set(monkeypatch):
     calls = denying(monkeypatch)
     render.deny_io_uring()
-    # seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog).
+    # seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog): kernel/seccomp.c gives
+    # it every thread under the sighand lock (v6.6 1962, v7.3 2015), which kernel/fork.c takes
+    # to add a thread (2646, 2489) and to copy the filter to it (copy_seccomp: 2670, 2517).
     assert calls == [
         ("prctl", 38, 1, "PR_SET_NO_NEW_PRIVS"),
         (
@@ -1368,7 +1370,9 @@ print(json.dumps(found))
 @LINUX_ONLY
 @X86_64_ONLY
 def test_the_filter_holds_in_its_process_and_in_what_that_execs(tmp_path):
-    # In a process of its own: a filter, once installed, stays for good.
+    # In a process of its own: a filter, once installed, stays for good. kernel/fork.c's
+    # copy_seccomp (v6.6 1900, v7.3 1804) gives each child the filter and no_new_privs, execve
+    # keeps both, and kernel/seccomp.c stacks filters, the lowest answer winning (428, 426).
     script = tmp_path / "filtered.py"
     script.write_text(FILTERED_CHILD, encoding="utf-8")
     out = subprocess.run(  # noqa: S603 - this test's own Python, fixed arguments

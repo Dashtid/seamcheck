@@ -1028,9 +1028,9 @@ def deny_io_uring() -> None:
     under the lock clone takes to add a thread, so no thread starts between a check and the
     install; a thread that cannot take the filter fails the call, and then no thread has it.
     The kernel copies the filter and no_new_privs to each process and thread a task starts
-    (copy_seccomp), execve keeps both, and nothing lifts either: filters only stack, and the
-    lowest answer wins. OSError for a step that fails, and in anything but a 64-bit Python on
-    x86_64, whose call numbers FILTER and the seccomp call use."""
+    (kernel/fork.c, copy_seccomp), execve keeps both, and nothing lifts either: filters only
+    stack, and the lowest answer wins (kernel/seccomp.c). OSError for a step that fails, and in
+    anything but a 64-bit Python on x86_64, whose call numbers FILTER and the seccomp call use."""
     machine, bits = platform.machine(), struct.calcsize("P") * 8
     if machine != "x86_64" or bits != 64:
         raise OSError(f"the io_uring filter needs a 64-bit Python on x86_64: {bits}-bit, {machine}")
