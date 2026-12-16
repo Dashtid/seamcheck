@@ -67,6 +67,9 @@ ENGINE_PROCESSES = ("llama-server.exe", "ollama.exe")
 OTHER_DISTRO = "docker-desktop"
 # The release whose render server the channel tables and REPLAY were checked against.
 VERIFIED_VLLM = "0.35.0"
+# The versions vllm-lab runs: the release, and its CPU wheel, which vLLM's setup.py labels +cpu
+# (get_vllm_version) and importlib.metadata reports so. The record keeps the whole string.
+VLLM_VERSIONS = (VERIFIED_VLLM, f"{VERIFIED_VLLM}+cpu")
 # The libraries that render a template, which the server and the helper must share.
 SHARED_LIBRARIES = ("transformers", "tokenizers", "jinja2")
 # The VM's MemAvailable the server starts with, and the floor below which a run stops.
@@ -140,29 +143,63 @@ SHARED_NAMESPACE = (
     f"127.0.0.1:{PORT}, and neither watch sees it"
 )
 
-# The boot script the lab installs in the distro, root-owned, at lab.json's boot path; lab.json
-# carries its hash, BOOT_SHA256.
+# The boot script the lab installs in the distro, root-owned, at lab.json's boot path: the lab's
+# setup ships these bytes as boot.py and stops unless their hash is BOOT_SHA256, which lab.json
+# carries.
 BOOT_SOURCE = '''\
-"""seamcheck's boot script for vllm-lab: seamcheck.vllm_lab.BOOT_SOURCE, byte for byte.
+"""Run the launcher that arrives on stdin, once its length and sha256 are the ones given.
 
-Run as /usr/bin/python3 -I -S boot.py <sha256> <length>: the first <length> bytes of stdin are
-the launcher's source, which runs as __main__ once their sha256 is <sha256>. The rest of stdin
-and stdout belong to the launcher.
+vllm-lab starts this as /usr/bin/python3 -I -S boot.py SHA256 LENGTH. It reads exactly LENGTH
+bytes with os.read, so nothing past them leaves the pipe, and runs them as __main__ only when
+their sha256 is SHA256; the rest of stdin, and stdout, are the launcher's channel.
+Exit status 2: the arguments are wrong; 3: the launcher was refused.
 """
 
 import hashlib
-import re
+import os
 import sys
+import types
+from typing import NoReturn
 
-if len(sys.argv) != 3 or not re.fullmatch("[0-9a-f]{64}", sys.argv[1]):
-    sys.exit("boot.py: usage: boot.py <sha256> <length>")
-if not re.fullmatch("[1-9][0-9]{0,7}", sys.argv[2]):
-    sys.exit("boot.py: the length must be a whole number of bytes")
-length = int(sys.argv[2])
-source = sys.stdin.buffer.read(length)
-if len(source) != length or hashlib.sha256(source).hexdigest() != sys.argv[1]:
-    sys.exit("boot.py: the launcher's source does not match its hash")
-exec(compile(source, "_vllm_render.py", "exec"), {"__name__": "__main__"})
+HEX = frozenset("0123456789abcdef")
+
+
+def refuse(status: int, message: str) -> NoReturn:
+    sys.stderr.write("boot.py: " + message + "\\n")
+    sys.exit(status)
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    valid = (
+        len(args) == 2
+        and len(args[0]) == 64
+        and HEX.issuperset(args[0])
+        and args[1].isascii()
+        and args[1].isdigit()
+        and len(args[1]) <= 9
+        and int(args[1]) > 0
+    )
+    if not valid:
+        refuse(2, "usage: boot.py SHA256 LENGTH")
+    want, remaining = args[0], int(args[1])
+    chunks: list[bytes] = []
+    while remaining:
+        chunk = os.read(0, remaining)
+        if not chunk:
+            refuse(3, "stdin ended before LENGTH bytes")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    source = b"".join(chunks)
+    if hashlib.sha256(source).hexdigest() != want:
+        refuse(3, "the launcher's sha256 is not SHA256")
+    module = types.ModuleType("__main__")
+    sys.modules["__main__"] = module
+    code = compile(source, "_vllm_render.py", "exec", dont_inherit=True)
+    exec(code, module.__dict__)  # noqa: S102 - only source whose sha256 was checked above
+
+
+main()
 '''
 BOOT_SHA256 = hashlib.sha256(BOOT_SOURCE.encode("ascii")).hexdigest()
 
@@ -181,7 +218,8 @@ ERRORS: tuple[type[Exception], ...] = (*hf_lab.ERRORS, RenderError, StartCheckEr
 @dataclasses.dataclass(frozen=True)
 class LabConfig:
     """lab.json: the lab's distro, its user, and the paths and hashes inside it. Lab-only: a
-    record names its paths by placeholders, and labfacts.json keeps them."""
+    record names its paths by placeholders, and labfacts.json keeps them. The lab's setup writes
+    these keys from its template; the venv's lock lies beside the venv, so it has no key."""
 
     distro: str
     user: str
@@ -189,6 +227,8 @@ class LabConfig:
     boot_sha256: str
     venv: str
     lock_sha256: str
+    # The Ubuntu image the setup started from, and the rootfs it imported once edited.
+    image_sha256: str
     rootfs_sha256: str
     run_root: str
     # A copy of cmd.exe in the distro, which the user may run: the interop test runs it.
@@ -196,7 +236,7 @@ class LabConfig:
 
 
 _PATH_KEYS = ("boot", "venv", "run_root", "interop_test")
-_HASH_KEYS = ("boot_sha256", "lock_sha256", "rootfs_sha256")
+_HASH_KEYS = ("boot_sha256", "lock_sha256", "image_sha256", "rootfs_sha256")
 
 
 def read_lab(path: Path) -> LabConfig:
@@ -899,7 +939,7 @@ def check_device(facts: Mapping[str, Any]) -> None:
 def check_versions(
     facts: Mapping[str, Any], helper_hello: Mapping[str, Any]
 ) -> tuple[dict[str, str | None], dict[str, str | None]]:
-    """The server's and the helper's library versions: vllm VERIFIED_VLLM, the helper's
+    """The server's and the helper's library versions: vllm one of VLLM_VERSIONS, the helper's
     transformers hf_lab.VERIFIED_TRANSFORMERS, and the libraries that render a template
     (SHARED_LIBRARIES) the same on both sides."""
     server = facts.get("versions")
@@ -908,10 +948,10 @@ def check_versions(
         and all(isinstance(k, str) and isinstance(v, (str, type(None))) for k, v in server.items())
     ):
         raise LabError("the facts script names no library versions")
-    if server.get("vllm") != VERIFIED_VLLM:
+    if server.get("vllm") not in VLLM_VERSIONS:
         raise LabError(
-            f"the distro has vllm {server.get('vllm')}; vllm-lab runs {VERIFIED_VLLM} only, the "
-            "release its tables were checked against"
+            f"the distro has vllm {server.get('vllm')}; vllm-lab runs {' or '.join(VLLM_VERSIONS)} "
+            "only: the release its tables were checked against, or its CPU wheel"
         )
     named = helper_hello.get("versions")
     transformers = named.get("transformers") if isinstance(named, dict) else None

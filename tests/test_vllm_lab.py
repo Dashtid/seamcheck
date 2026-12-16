@@ -9,6 +9,7 @@ everywhere. lab.json's paths are synthetic, and test_results' LOCAL matches none
 """
 
 import base64
+import dataclasses
 import datetime
 import hashlib
 import json
@@ -65,11 +66,25 @@ LAB = {
     "boot_sha256": vllm_lab.BOOT_SHA256,
     "venv": VENV,
     "lock_sha256": launcher_fake.LOCK_SHA256,
+    "image_sha256": "6e" * 32,
     "rootfs_sha256": "5d" * 32,
     "run_root": RUN_ROOT,
     "interop_test": INTEROP,
 }
 CONFIG = vllm_lab.LabConfig(**LAB)
+# The keys of the lab setup's lab.template.json, which writes lab.json: change both or neither.
+TEMPLATE_KEYS = [
+    "distro",
+    "user",
+    "boot",
+    "venv",
+    "run_root",
+    "interop_test",
+    "image_sha256",
+    "rootfs_sha256",
+    "boot_sha256",
+    "lock_sha256",
+]
 # The process that holds the server's port on Windows as WSL forwards it: none of the run's.
 RELAY = 4242
 # A launch command no refused run may get to.
@@ -187,6 +202,9 @@ def _until(condition, timeout=30.0):
 
 # A launcher source that says how it was run and passes on what stdin holds after it.
 ECHO = b"import sys\nsys.stdout.buffer.write(__name__.encode() + b' ' + sys.stdin.buffer.read())\n"
+ECHO_SHA256 = hashlib.sha256(ECHO).hexdigest()
+USAGE = "boot.py: usage: boot.py SHA256 LENGTH"
+NOT_THE_LAUNCHER = "boot.py: the launcher's sha256 is not SHA256"
 
 
 def _boot(tmp_path, stdin, *args):
@@ -202,28 +220,56 @@ def _boot(tmp_path, stdin, *args):
     )
 
 
+def test_the_boot_script_is_the_one_the_labs_setup_installs():
+    # The setup's boot.py, whose length and hash the setup pins as well: change both or neither.
+    source = vllm_lab.BOOT_SOURCE.encode("ascii")
+    assert len(source) == 1680
+    assert vllm_lab.BOOT_SHA256 == hashlib.sha256(source).hexdigest()
+    assert vllm_lab.BOOT_SHA256 == (
+        "22ae59fa5d5d1411e3b93eed013bf69720eb5a92a5088c6d5c75637de726e354"
+    )
+
+
 def test_the_boot_script_runs_the_source_its_hash_names_and_leaves_it_the_rest(tmp_path):
-    done = _boot(tmp_path, ECHO + b"the rest", hashlib.sha256(ECHO).hexdigest(), str(len(ECHO)))
+    done = _boot(tmp_path, ECHO + b"the rest", ECHO_SHA256, str(len(ECHO)))
     assert (done.returncode, done.stdout) == (0, b"__main__ the rest")
     assert hashlib.sha256((tmp_path / "boot.py").read_bytes()).hexdigest() == vllm_lab.BOOT_SHA256
 
 
 @pytest.mark.parametrize(
-    "args, message",
+    "args, status, message",
     [
-        (["0" * 64, str(len(ECHO))], "boot.py: the launcher's source does not match its hash"),
-        (["SHA", str(len(ECHO) + 1)], "boot.py: the launcher's source does not match its hash"),
-        (["SHA"], "boot.py: usage: boot.py <sha256> <length>"),
-        (["sha256", str(len(ECHO))], "boot.py: usage: boot.py <sha256> <length>"),
-        (["SHA", "0"], "boot.py: the length must be a whole number of bytes"),
-        (["SHA", "0" + str(len(ECHO))], "boot.py: the length must be a whole number of bytes"),
+        (["0" * 64, str(len(ECHO))], 3, NOT_THE_LAUNCHER),
+        ([ECHO_SHA256, str(len(ECHO) - 1)], 3, NOT_THE_LAUNCHER),
+        ([ECHO_SHA256, str(len(ECHO) + 1)], 3, "boot.py: stdin ended before LENGTH bytes"),
+        ([ECHO_SHA256], 2, USAGE),
+        ([ECHO_SHA256, str(len(ECHO)), "x"], 2, USAGE),
+        ([ECHO_SHA256.upper(), str(len(ECHO))], 2, USAGE),
+        ([ECHO_SHA256[:-1], str(len(ECHO))], 2, USAGE),
+        ([ECHO_SHA256, "0"], 2, USAGE),
+        ([ECHO_SHA256, "-1"], 2, USAGE),
+        ([ECHO_SHA256, "1e3"], 2, USAGE),
+        ([ECHO_SHA256, "1234567890"], 2, USAGE),
+        ([ECHO_SHA256, chr(0x661) + chr(0x662)], 2, USAGE),
     ],
-    ids=["other-hash", "short-source", "no-length", "no-hash", "zero-length", "leading-zero"],
+    ids=[
+        "other-hash",
+        "short-length",
+        "short-source",
+        "no-length",
+        "extra-argument",
+        "upper-case-hash",
+        "short-hash",
+        "zero-length",
+        "negative-length",
+        "not-a-whole-number",
+        "ten-digits",
+        "digits-outside-ascii",
+    ],
 )
-def test_the_boot_script_runs_nothing_else(tmp_path, args, message):
-    args = [hashlib.sha256(ECHO).hexdigest() if arg == "SHA" else arg for arg in args]
+def test_the_boot_script_runs_nothing_else(tmp_path, args, status, message):
     done = _boot(tmp_path, ECHO, *args)
-    assert (done.returncode, done.stdout) == (1, b"")
+    assert (done.returncode, done.stdout) == (status, b"")
     assert done.stderr.decode().strip() == message
 
 
@@ -232,6 +278,15 @@ def test_the_boot_script_runs_nothing_else(tmp_path, args, message):
 
 def test_lab_json_names_the_labs_distro_user_paths_and_hashes(tmp_path):
     assert vllm_lab.read_lab(_lab_file(tmp_path)) == CONFIG
+
+
+def test_a_lab_json_the_labs_setup_writes_from_its_template_is_read(tmp_path):
+    # The template's keys in its order, each filled in as the setup fills it.
+    path = tmp_path / "lab.json"
+    lab_json = json.dumps({key: LAB[key] for key in TEMPLATE_KEYS}, indent=4) + "\n"
+    path.write_text(lab_json, encoding="utf-8")
+    assert vllm_lab.read_lab(path) == CONFIG
+    assert sorted(TEMPLATE_KEYS) == sorted(field.name for field in dataclasses.fields(CONFIG))
 
 
 def test_a_missing_lab_json_is_refused(tmp_path):
@@ -249,7 +304,16 @@ def test_a_missing_lab_json_is_refused(tmp_path):
             "lab.json's keys are not vllm-lab's: venv missing",
         ),
         ({**LAB, "port": "8791"}, "lab.json's keys are not vllm-lab's: port unknown"),
+        (
+            {
+                **{k: v for k, v in LAB.items() if k != "interop_test"},
+                "interop_probe": INTEROP,
+                "lock": "/lab/vllm/requirements.lock",
+            },
+            "lab.json's keys are not vllm-lab's: interop_test missing; interop_probe, lock unknown",
+        ),
         ({**LAB, "user": None}, "every value in lab.json is a string"),
+        ({**LAB, "image_sha256": None}, "every value in lab.json is a string"),
         (
             {**LAB, "distro": "Toy-Distro"},
             "lab.json names the distro 'Toy-Distro'; vllm-lab runs in seamcheck-vllm only",
@@ -280,6 +344,7 @@ def test_a_missing_lab_json_is_refused(tmp_path):
             "lab.json's interop_test must be an absolute, normalized path in the distro",
         ),
         ({**LAB, "lock_sha256": "4C" * 32}, "lab.json's lock_sha256 must be 64 lower-case hex"),
+        ({**LAB, "image_sha256": "6e" * 33}, "lab.json's image_sha256 must be 64 lower-case hex"),
         ({**LAB, "rootfs_sha256": "5d"}, "lab.json's rootfs_sha256 must be 64 lower-case hex"),
         ({**LAB, "boot_sha256": "0" * 64}, "lab.json's boot hash is not BOOT_SOURCE's"),
     ],
@@ -288,7 +353,9 @@ def test_a_missing_lab_json_is_refused(tmp_path):
         "not-an-object",
         "key-missing",
         "key-unknown",
+        "other-keys",
         "not-a-string",
+        "image-not-logged",
         "another-distro",
         "root",
         "not-a-user-name",
@@ -298,6 +365,7 @@ def test_a_missing_lab_json_is_refused(tmp_path):
         "the-root-folder",
         "newline",
         "upper-case-hash",
+        "long-hash",
         "short-hash",
         "another-boot-script",
     ],
@@ -791,10 +859,26 @@ def test_the_versions_of_both_sides_are_returned(capsys):
     assert capsys.readouterr().err == ""
 
 
+# The CPU wheel's version as importlib.metadata reports it, and the release's.
+@pytest.mark.parametrize("version", ["0.35.0+cpu", "0.35.0"])
+def test_the_release_and_its_cpu_wheel_run_and_keep_their_whole_version(version):
+    facts = {**FACTS, "versions": {**FACTS["versions"], "vllm": version}}
+    server, _ = vllm_lab.check_versions(facts, {"versions": HELPER_VERSIONS})
+    assert server["vllm"] == version
+
+
 @pytest.mark.parametrize(
     "server, helper, message",
     [
-        ({"vllm": "0.36.0"}, {}, "the distro has vllm 0.36.0; vllm-lab runs 0.35.0 only"),
+        (
+            {"vllm": "0.36.0"},
+            {},
+            "the distro has vllm 0.36.0; vllm-lab runs 0.35.0 or 0.35.0+cpu only: the release "
+            "its tables were checked against, or its CPU wheel",
+        ),
+        ({"vllm": "0.35.0+cu128"}, {}, "the distro has vllm 0.35.0+cu128; vllm-lab runs"),
+        ({"vllm": "0.35.1"}, {}, "the distro has vllm 0.35.1; vllm-lab runs"),
+        ({"vllm": "0.35.0+cpu.dev1"}, {}, "the distro has vllm 0.35.0+cpu.dev1; vllm-lab runs"),
         ({"vllm": None}, {}, "the distro has vllm None"),
         ({}, {"transformers": "5.26.0"}, "the helper has transformers 5.26.0; vllm-lab runs it"),
         ({}, {"transformers": None}, "the helper has transformers None"),
@@ -810,6 +894,9 @@ def test_the_versions_of_both_sides_are_returned(capsys):
     ],
     ids=[
         "vllm",
+        "cuda-wheel",
+        "next-release",
+        "cpu-dev-build",
         "no-vllm",
         "helper-transformers",
         "no-helper-transformers",
@@ -1619,7 +1706,7 @@ def test_an_off_run_makes_a_complete_record_and_stops_everything(tmp_path, monke
     assert (engine["name"], engine["started_by"], engine["version"], engine["mode"]) == (
         "vllm-render",
         "seamcheck vllm-lab",
-        "0.35.0",
+        "0.35.0+cpu",
         "sanitizer:off",
     )
     assert (engine["libraries"], engine["helper_libraries"]["transformers"]) == (

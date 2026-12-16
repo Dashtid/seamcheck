@@ -2,7 +2,7 @@
 
 Run as `python -I _fake_vllm_launcher.py --port P [flags] <sha256> <length>`, where vllm-lab
 starts wsl.exe. As the boot script does, it reads <length> bytes of launcher source from stdin
-and refuses, on stderr with exit code 1, unless their sha256 is <sha256>; it never runs them.
+and refuses, on stderr with exit code 3, unless their sha256 is <sha256>; it never runs them.
 Then it speaks the launcher's protocol on the rest of stdin and on stdout, without a distro:
 hello answers the run folder vllm-lab named and makes nothing; files hashes what it was sent;
 facts answers FACTS with the date of now; start serves _build.FakeRender on 127.0.0.1:P and
@@ -51,14 +51,14 @@ PID = 4243
 SERVING = "the fake render server listens"
 STOPPED = "the fake render server stopped"
 EXPOSED = "the fake render server's port shows off loopback"
-BOOT_REFUSAL = "boot.py: the launcher's source does not match its hash"
+BOOT_REFUSAL = "boot.py: the launcher's sha256 is not SHA256"
 # The hash of the distro's lock that the facts name; the tests' lab.json names it too.
 LOCK_SHA256 = "4c" * 32
 # The facts script's answer, in its order; facts() fills in the date and the time.
 FACTS: dict[str, Any] = {
     "versions": {
         "python": "3.12.0",
-        "vllm": "0.35.0",
+        "vllm": "0.35.0+cpu",
         "transformers": "5.25.1",
         "tokenizers": "0.0.0",
         "jinja2": "0.0.0",
@@ -295,7 +295,7 @@ def main(argv: list[str] | None = None) -> int:
     source = stdin.read(args.length)
     if args.refuse_boot or hashlib.sha256(source).hexdigest() != args.sha256:
         print(BOOT_REFUSAL, file=sys.stderr)
-        return 1
+        return 3
     sys.path[:0] = [str(TESTS), str(SRC)]
     fake = FakeLauncher(args, stdout, load_launcher(), importlib.import_module("_build"))
     try:
