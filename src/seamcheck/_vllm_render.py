@@ -6,9 +6,12 @@ so that every record's source hash covers it. It needs only the standard library
 __file__, and runs on Linux only.
 
 Usage: /usr/bin/python3 -I -S <boot> <sha256> <length>, with this file's source as the first
-<length> bytes of stdin. Before it reads a request, the launcher makes itself the subreaper of
-what it starts (become_subreaper) and proves on sockets of its own that the watch can read
-socket protocols (prove_protocols); when either fails, it exits with status 2 and the reason on
+<length> bytes of stdin. Before it reads a request or starts a thread or a process, the launcher
+makes itself the subreaper of what it starts (become_subreaper); denies io_uring to itself and
+to all it starts, with a seccomp filter on each of its threads that every process it starts
+inherits and none can lift (deny_io_uring), and proves the filter holds (prove_filter); and
+proves on sockets of its own that the watch can read socket protocols (prove_protocols). When
+any of these fails, or the machine is not x86_64, it exits with status 2 and the reason on
 stderr.
 
 Protocol, on the rest of stdin and on stdout:
@@ -54,11 +57,12 @@ the socket by, and keeps it only when the fd's link, read again, still names tha
 AF_UNIX's and AF_NETLINK's stay on the machine, the tables judge the sockets of their own
 protocols, and a socket of any other protocol, such as AF_VSOCK's, which can reach the host,
 trips the watch. So does a look that fails (ruling S3). The watch sees the sockets the trees'
-fd tables hold at each look: not one that lives between two looks, one held only as an
-io_uring ring's fixed file, or one in flight in an SCM_RIGHTS message. An orphan among what the
-launcher starts becomes its child, as their subreaper: it belongs to the tree of the root
-started most recently at or before it, the only tree that watches and stops it, and the
-launcher reaps it.
+fd tables hold at each look; the filter keeps io_uring, whose rings can hold sockets no fd table
+shows, from the trees. Not seen: a socket that lives between two looks, one in flight in an
+SCM_RIGHTS message, and one held by a ring made outside the trees and passed in, whose
+submissions need no syscall under SQPOLL. An orphan among what the launcher starts becomes its
+child, as their subreaper: it belongs to the tree of the root started most recently at or
+before it, the only tree that watches and stops it, and the launcher reaps it.
 
 The end: {"event": "end", "why", "code", "polls", "problems", "left"}. why is stop, eof (stdin
 ended, or stdout could not be written), heartbeat, net (the watch tripped), exit (the server
@@ -86,6 +90,7 @@ import queue
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -202,8 +207,42 @@ SOCKPROTONAME = "system.sockprotoname"
 DEAD = frozenset({"Z", "X", "x"})
 # prctl's option that makes a process the subreaper of its descendants (linux/prctl.h).
 PR_SET_CHILD_SUBREAPER = 36
+# prctl's option that bars a process, and all it starts, from gaining privileges by execve
+# (linux/prctl.h): without it, seccomp installs no filter for a process that is not root.
+PR_SET_NO_NEW_PRIVS = 38
+# seccomp(2) (linux/seccomp.h): the operation that installs a filter, the flag that gives it to
+# every thread of the process in the same step, the mode /proc/<pid>/status shows for a filter,
+# and a filter's answers: the call fails with an errno, runs, or kills the process.
+SECCOMP_SET_MODE_FILTER = 1
+SECCOMP_FILTER_FLAG_TSYNC = 1
+SECCOMP_MODE_FILTER = 2
+SECCOMP_RET_KILL_PROCESS = 0x80000000
+SECCOMP_RET_ERRNO = 0x00050000
+SECCOMP_RET_ALLOW = 0x7FFF0000
+# The arch a filter sees (linux/audit.h): AUDIT_ARCH_X86_64 for a 64-bit call and for an x32
+# one, whose number has X32_SYSCALL_BIT set (asm/unistd.h); AUDIT_ARCH_I386 for a 32-bit call.
+AUDIT_ARCH_X86_64 = 0xC000003E
+AUDIT_ARCH_I386 = 0x40000003
+X32_SYSCALL_BIT = 0x40000000
+# x86_64's call numbers (syscall_64.tbl); io_uring's three are the same in syscall_32.tbl.
+NR_GETPID = 39
+NR_SECCOMP = 317
+NR_IO_URING_SETUP = 425
+NR_IO_URING_ENTER = 426
+NR_IO_URING_REGISTER = 427
+# Linux's ENOSYS (asm-generic/errno.h), whatever this host's errno module says: the filter's
+# answer to io_uring, as a kernel without io_uring answers, which its users fall back from.
+ENOSYS = 38
+# Classic BPF's opcode parts (linux/bpf_common.h), for a 32-bit load from struct seccomp_data,
+# two jumps on the word loaded and a return; and the most instructions a program may have.
+BPF_LD, BPF_JMP, BPF_RET = 0x00, 0x05, 0x06
+BPF_W, BPF_ABS, BPF_K = 0x00, 0x20, 0x00
+BPF_JEQ, BPF_JSET = 0x10, 0x40
+BPF_MAXINSNS = 4096
 
 IPAddress: TypeAlias = ipaddress.IPv4Address | ipaddress.IPv6Address
+# The C types a variadic call through ctypes takes its arguments as.
+CArg: TypeAlias = ctypes.c_ulong | ctypes.c_long | ctypes.c_void_p
 LOOPBACK = ipaddress.IPv4Address(HOST)
 _ADDRESS = re.compile(r"([0-9A-Fa-f]{8}|[0-9A-Fa-f]{32}):([0-9A-Fa-f]{4})")
 _STATE = re.compile(r"[0-9A-Fa-f]{2}")
@@ -591,7 +630,9 @@ class Tree:
     root by both): an orphan it adopted, which a double fork may have taken out of the session.
     `owner` alone places a child of the launcher, so that each orphan has one tree. Each member
     started no earlier than the root, and than its parent where that is a member (ruling S5: a
-    process whose PID was reused stays out). A member that is gone leaves the tree.
+    process whose PID was reused stays out). A member that is gone leaves the tree. Every member
+    descends from the launcher, so it runs under the launcher's io_uring filter (deny_io_uring):
+    the kernel copies the filter at each fork and clone, and execve keeps it.
     """
 
     def __init__(
@@ -670,8 +711,9 @@ class Watch:
     folders of each one's tasks (a thread may have a file table of its own), each socket's
     protocol right after its fd's link, and /proc/net's tables, TABLES and OTHER_TABLES, which
     hold every distro's sockets, so only the trees' inodes count. A socket no fd table holds
-    is not seen: one held only as an io_uring ring's fixed file, or in flight in an SCM_RIGHTS
-    message.
+    is not seen: one in flight in an SCM_RIGHTS message, or one held by an io_uring ring, which
+    the trees can make none of (deny_io_uring) but can be passed: a ring made outside them,
+    whose submissions need no syscall under SQPOLL.
 
     Whatever net_problems finds trips the watch, as does any of the trees' sockets in
     OTHER_TABLES or of a protocol that protocol_problems finds no rule for, and so does a look
@@ -896,16 +938,154 @@ def _reap(proc: Proc, pid: int, start: int) -> None:
             os.waitpid(pid, os.WNOHANG)
 
 
+def _libc() -> ctypes.CDLL:
+    """The C library, keeping each call's errno, with the result types of prctl and syscall
+    set: both are variadic, so each caller passes every argument as an explicit CArg."""
+    if sys.platform != "linux":
+        raise OSError(LINUX_ONLY)
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.restype = ctypes.c_int
+    libc.syscall.restype = ctypes.c_long
+    return libc
+
+
+def _prctl(option: int, value: int, name: str) -> None:
+    """prctl(option, value, 0, 0, 0); OSError naming the option (`name`) when it fails."""
+    zero = ctypes.c_ulong(0)
+    if _libc().prctl(ctypes.c_long(option), ctypes.c_ulong(value), zero, zero, zero) != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, f"prctl({name}) failed: {os.strerror(number)}")
+
+
+def _syscall(number: int, *args: CArg) -> tuple[int, int]:
+    """syscall(number, *args): its result, and the errno it left when that is -1, else 0."""
+    libc = _libc()
+    ctypes.set_errno(0)
+    result = int(libc.syscall(ctypes.c_long(number), *args))
+    return result, ctypes.get_errno() if result == -1 else 0
+
+
 def become_subreaper() -> None:
     """Make the launcher the subreaper of what it starts: an orphan among their descendants,
     a double fork's grandchild among them, becomes its child, not init's, for the trees to keep
     (Tree's foster) and for the launcher to reap."""
-    if sys.platform != "linux":
-        raise OSError(LINUX_ONLY)
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
-        number = ctypes.get_errno()
-        raise OSError(number, f"prctl(PR_SET_CHILD_SUBREAPER) failed: {os.strerror(number)}")
+    _prctl(PR_SET_CHILD_SUBREAPER, 1, "PR_SET_CHILD_SUBREAPER")
+
+
+class Instruction(NamedTuple):
+    """One classic BPF instruction, as struct sock_filter holds it (linux/filter.h): a jump
+    skips jt instructions when its test holds and jf when it fails."""
+
+    code: int
+    jt: int
+    jf: int
+    k: int
+
+
+LOAD = BPF_LD | BPF_W | BPF_ABS
+JUMP_IF_EQUAL = BPF_JMP | BPF_JEQ | BPF_K
+JUMP_IF_SET = BPF_JMP | BPF_JSET | BPF_K
+RETURN = BPF_RET | BPF_K
+# struct seccomp_data (linux/seccomp.h): the call's number at offset 0, its arch at offset 4.
+NR_OFFSET, ARCH_OFFSET = 0, 4
+
+# deny_io_uring's filter: io_uring's three calls, of x86_64 or of i386, and every x32 call fail
+# with ENOSYS; every other call of the two runs; a call of any other arch kills the process.
+FILTER = (
+    Instruction(LOAD, 0, 0, ARCH_OFFSET),  # 0
+    Instruction(JUMP_IF_EQUAL, 3, 0, AUDIT_ARCH_I386),  # 1: i386 to 5
+    Instruction(JUMP_IF_EQUAL, 0, 8, AUDIT_ARCH_X86_64),  # 2: any other arch to 11
+    Instruction(LOAD, 0, 0, NR_OFFSET),  # 3
+    Instruction(JUMP_IF_SET, 5, 1, X32_SYSCALL_BIT),  # 4: x32 to 10, the rest to 6
+    Instruction(LOAD, 0, 0, NR_OFFSET),  # 5
+    Instruction(JUMP_IF_EQUAL, 3, 0, NR_IO_URING_SETUP),  # 6-8: io_uring to 10
+    Instruction(JUMP_IF_EQUAL, 2, 0, NR_IO_URING_ENTER),
+    Instruction(JUMP_IF_EQUAL, 1, 0, NR_IO_URING_REGISTER),
+    Instruction(RETURN, 0, 0, SECCOMP_RET_ALLOW),  # 9
+    Instruction(RETURN, 0, 0, SECCOMP_RET_ERRNO | ENOSYS),  # 10
+    Instruction(RETURN, 0, 0, SECCOMP_RET_KILL_PROCESS),  # 11
+)
+
+
+def pack_filter(program: Iterable[Instruction]) -> bytes:
+    """`program` as the kernel reads it: an array of struct sock_filter, 8 bytes each, in this
+    machine's byte order."""
+    return b"".join(struct.pack("=HBBI", *instruction) for instruction in program)
+
+
+class SockFprog(ctypes.Structure):
+    """struct sock_fprog (linux/filter.h): a program's length in instructions, and its address."""
+
+    _fields_ = (("len", ctypes.c_ushort), ("filter", ctypes.c_void_p))
+
+
+def deny_io_uring() -> None:
+    """Deny io_uring to the launcher and to all it starts: set no_new_privs, then install FILTER
+    on every thread of the launcher at once (SECCOMP_FILTER_FLAG_TSYNC). The kernel does that
+    under the lock clone takes to add a thread, so no thread starts between a check and the
+    install; a thread that cannot take the filter fails the call, and then no thread has it.
+    The kernel copies the filter and no_new_privs to each process and thread a task starts
+    (copy_seccomp), execve keeps both, and nothing lifts either: filters only stack, and the
+    lowest answer wins. OSError for a step that fails, and in anything but a 64-bit Python on
+    x86_64, whose call numbers FILTER and the seccomp call use."""
+    machine, bits = platform.machine(), struct.calcsize("P") * 8
+    if machine != "x86_64" or bits != 64:
+        raise OSError(f"the io_uring filter needs a 64-bit Python on x86_64: {bits}-bit, {machine}")
+    _prctl(PR_SET_NO_NEW_PRIVS, 1, "PR_SET_NO_NEW_PRIVS")
+    program = pack_filter(FILTER)
+    buffer = ctypes.create_string_buffer(program, len(program))
+    fprog = SockFprog(len(FILTER), ctypes.addressof(buffer))
+    result, number = _syscall(
+        NR_SECCOMP,
+        ctypes.c_ulong(SECCOMP_SET_MODE_FILTER),
+        ctypes.c_ulong(SECCOMP_FILTER_FLAG_TSYNC),
+        ctypes.c_void_p(ctypes.addressof(fprog)),
+    )
+    if result == -1:
+        raise OSError(number, f"seccomp(SECCOMP_SET_MODE_FILTER) failed: {os.strerror(number)}")
+    if result != 0:
+        # With TSYNC, the ID of a thread that cannot take the filter.
+        raise OSError(f"seccomp(SECCOMP_SET_MODE_FILTER) failed: thread {result} cannot take it")
+
+
+def status_field(status: str, key: str) -> str | None:
+    """A field of /proc/<pid>/status, its value alone; None when there is none."""
+    for line in status.splitlines():
+        if line.startswith(f"{key}:"):
+            return line[len(key) + 1 :].strip()
+    return None
+
+
+def prove_filter(proc: Proc) -> None:
+    """The filter's self-test, right after deny_io_uring: every task of the launcher shows
+    NoNewPrivs 1 and Seccomp 2 (SECCOMP_MODE_FILTER) in its status; io_uring_setup(0, NULL),
+    io_uring_enter(-1, 0, 0, 0, NULL, 0) and io_uring_register(-1, 0, NULL, 0), each made so
+    that it would fail before doing anything without the filter, fail with ENOSYS; and getpid
+    still answers. OSError for what does not hold."""
+    pid = os.getpid()
+    for task in proc.tasks(pid):
+        status = proc.read(str(pid), "task", str(task), "status")
+        for key, value in (("NoNewPrivs", "1"), ("Seccomp", str(SECCOMP_MODE_FILTER))):
+            if status_field(status, key) != value:
+                raise OSError(f"task {task} of the launcher does not show {key} {value}")
+    unsigned, signed, null = ctypes.c_ulong, ctypes.c_long, ctypes.c_void_p(None)
+    calls: tuple[tuple[str, int, tuple[CArg, ...]], ...] = (
+        ("io_uring_setup", NR_IO_URING_SETUP, (unsigned(0), null)),
+        (
+            "io_uring_enter",
+            NR_IO_URING_ENTER,
+            (signed(-1), unsigned(0), unsigned(0), unsigned(0), null, unsigned(0)),
+        ),
+        ("io_uring_register", NR_IO_URING_REGISTER, (signed(-1), unsigned(0), null, unsigned(0))),
+    )
+    for name, number, args in calls:
+        result, error = _syscall(number, *args)
+        if (result, error) != (-1, ENOSYS):
+            answer = f"errno {error}" if result == -1 else f"result {result}"
+            raise OSError(f"{name} answers {answer}, not the filter's ENOSYS ({ENOSYS})")
+    result = _syscall(NR_GETPID)[0]
+    if result != pid:
+        raise OSError(f"getpid answers {result} under the filter, not {pid}")
 
 
 class OwnSocket(NamedTuple):
@@ -1571,14 +1751,19 @@ class Launcher:
 
 def main() -> int:
     """Run the launcher on this process's stdin and stdout, once it is the subreaper of what it
-    starts and the watch has read its own sockets' protocols (prove_protocols); otherwise exit
-    with status 2, the reason on stderr. It takes no arguments: sys.argv is the boot script's."""
+    starts, has denied io_uring to itself and to all it starts (deny_io_uring, before it reads a
+    request or starts a thread or a process) and proved the filter (prove_filter), and the watch
+    has read its own sockets' protocols (prove_protocols); otherwise exit with status 2, the
+    reason on stderr. It takes no arguments: sys.argv is the boot script's."""
     if sys.platform != "linux":
         print("_vllm_render.py runs inside the lab's Linux distro only", file=sys.stderr)
         return 2
     try:
         become_subreaper()
-        prove_protocols(Proc())
+        deny_io_uring()
+        proc = Proc()
+        prove_filter(proc)
+        prove_protocols(proc)
     except OSError as exc:
         print(f"_vllm_render.py: {exc}", file=sys.stderr)
         return 2

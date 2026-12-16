@@ -9,6 +9,7 @@ vllm that serves /health.
 
 import base64
 import contextlib
+import ctypes
 import errno
 import hashlib
 import importlib.util
@@ -21,6 +22,7 @@ import queue
 import re
 import shlex
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -35,6 +37,10 @@ from seamcheck import vllm_channels, vllm_lab
 
 SRC = ROOT / "src" / "seamcheck"
 LINUX_ONLY = pytest.mark.skipif(sys.platform != "linux", reason="the launcher runs on Linux only")
+# The launcher's io_uring filter is x86_64's: on any other machine, main() refuses to run.
+X86_64_ONLY = pytest.mark.skipif(
+    platform.machine() != "x86_64", reason="the launcher's io_uring filter is x86_64's"
+)
 VENV = "/lab/venv"
 RUN = "/lab/runs/r1"
 ANY4 = "0.0.0.0"  # noqa: S104 - test data, nothing binds here
@@ -714,8 +720,9 @@ def test_sockfs_names_real_sockets_by_their_protocols():
 
 
 @LINUX_ONLY
+@X86_64_ONLY
 def test_the_launcher_exits_2_when_its_self_test_fails():
-    # In a process of its own: main() makes the process a subreaper.
+    # In a process of its own: main() makes the process a subreaper and installs the filter.
     path = str(SRC / "_vllm_render.py")
     script = (
         "import importlib.util, sys\n"
@@ -736,6 +743,544 @@ def test_the_launcher_exits_2_when_its_self_test_fails():
     )
     assert out.returncode == 2
     assert out.stderr == b"_vllm_render.py: the watch reads socket 7 as UNIX, outside its class\n"
+
+
+# --- the io_uring filter -------------------------------------------------------------
+
+# include/uapi/linux/elf-em.h, lines 9, 31 and 46 in v6.6 and v7.3; include/uapi/linux/audit.h,
+# __AUDIT_ARCH_64BIT and __AUDIT_ARCH_LE at 385-386 in v6.6 and 393-394 in v7.3.
+EM_386, EM_X86_64, EM_AARCH64 = 3, 62, 183
+AUDIT_64BIT, AUDIT_LE = 0x80000000, 0x40000000
+X86_64, I386 = EM_X86_64 | AUDIT_64BIT | AUDIT_LE, EM_386 | AUDIT_LE
+AARCH64 = EM_AARCH64 | AUDIT_64BIT | AUDIT_LE  # audit.h: AUDIT_ARCH_AARCH64, 388 and 396
+X32 = 0x40000000
+# The filter's constants as Linux v6.6 and v7.3 both define them: each with its file and its
+# line in v6.6, then in v7.3.
+KERNEL_CONSTANTS = [
+    ("SECCOMP_MODE_FILTER", 2, "include/uapi/linux/seccomp.h:12, 12"),
+    ("SECCOMP_SET_MODE_FILTER", 1, "include/uapi/linux/seccomp.h:16, 16"),
+    ("SECCOMP_FILTER_FLAG_TSYNC", 1 << 0, "include/uapi/linux/seccomp.h:21, 21"),
+    ("SECCOMP_RET_KILL_PROCESS", 0x80000000, "include/uapi/linux/seccomp.h:38, 38"),
+    ("SECCOMP_RET_ERRNO", 0x00050000, "include/uapi/linux/seccomp.h:42, 42"),
+    ("SECCOMP_RET_ALLOW", 0x7FFF0000, "include/uapi/linux/seccomp.h:46, 46"),
+    # struct seccomp_data (seccomp.h:62-67, both): int nr, then __u32 arch.
+    ("NR_OFFSET", 0, "include/uapi/linux/seccomp.h:63, 63"),
+    ("ARCH_OFFSET", 4, "include/uapi/linux/seccomp.h:64, 64"),
+    ("AUDIT_ARCH_I386", I386, "include/uapi/linux/audit.h:403, 411"),
+    ("AUDIT_ARCH_X86_64", X86_64, "include/uapi/linux/audit.h:440, 448"),
+    ("X32_SYSCALL_BIT", X32, "arch/x86/include/uapi/asm/unistd.h:13, 13"),
+    ("NR_GETPID", 39, "arch/x86/entry/syscalls/syscall_64.tbl:50, 51"),
+    ("NR_SECCOMP", 317, "arch/x86/entry/syscalls/syscall_64.tbl:328, 329"),
+    ("NR_IO_URING_SETUP", 425, "arch/x86/entry/syscalls/syscall_64.tbl:349, 352"),
+    ("NR_IO_URING_ENTER", 426, "arch/x86/entry/syscalls/syscall_64.tbl:350, 353"),
+    ("NR_IO_URING_REGISTER", 427, "arch/x86/entry/syscalls/syscall_64.tbl:351, 354"),
+    ("PR_SET_CHILD_SUBREAPER", 36, "include/uapi/linux/prctl.h:158, 158"),
+    ("PR_SET_NO_NEW_PRIVS", 38, "include/uapi/linux/prctl.h:175, 175"),
+    ("ENOSYS", 38, "include/uapi/asm-generic/errno.h:18, 18"),
+    ("BPF_LD", 0x00, "include/uapi/linux/bpf_common.h:7, 7"),
+    ("BPF_JMP", 0x05, "include/uapi/linux/bpf_common.h:12, 12"),
+    ("BPF_RET", 0x06, "include/uapi/linux/bpf_common.h:13, 13"),
+    ("BPF_W", 0x00, "include/uapi/linux/bpf_common.h:18, 18"),
+    ("BPF_ABS", 0x20, "include/uapi/linux/bpf_common.h:24, 24"),
+    ("BPF_JEQ", 0x10, "include/uapi/linux/bpf_common.h:45, 45"),
+    ("BPF_JSET", 0x40, "include/uapi/linux/bpf_common.h:48, 48"),
+    ("BPF_K", 0x00, "include/uapi/linux/bpf_common.h:50, 50"),
+    ("BPF_MAXINSNS", 4096, "include/uapi/linux/bpf_common.h:54, 54"),
+]
+
+
+@pytest.mark.parametrize(("name", "value", "where"), KERNEL_CONSTANTS)
+def test_the_filters_constants_are_the_kernels(name, value, where):
+    assert getattr(render, name) == value, where
+
+
+# The opcodes of the four instructions a seccomp filter may use here, from bpf_common.h:
+# BPF_LD|BPF_W|BPF_ABS, BPF_JMP|BPF_JEQ|BPF_K, BPF_JMP|BPF_JSET|BPF_K and BPF_RET|BPF_K.
+LD_W_ABS, JEQ_K, JSET_K, RET_K = 0x20, 0x15, 0x45, 0x06
+# struct seccomp_data, 64 bytes: nr, arch, instruction_pointer and six arguments.
+SECCOMP_DATA = struct.Struct("=iIQ6Q")
+ALLOWED, KILLED = 0x7FFF0000, 0x80000000
+DENIED = 0x00050000 | 38  # SECCOMP_RET_ERRNO with Linux's ENOSYS
+
+
+def instructions(packed):
+    """A packed program as struct sock_filter's fields: code, jt, jf and k."""
+    return list(struct.iter_unpack("=HBBI", packed))
+
+
+def run_filter(packed, nr, arch):
+    """The answer of a packed program to call `nr` of `arch`, run as the kernel runs a seccomp
+    filter (kernel/seccomp.c, seccomp_run_filters: v6.6 406, v7.3 404): a load reads a 32-bit
+    word of struct seccomp_data in this machine's byte order (net/core/filter.c, the seccomp
+    load: v6.6 862-866, v7.3 887-889); a jump skips jt or jf instructions."""
+    program = instructions(packed)
+    data = SECCOMP_DATA.pack(nr, arch, 0, *[0] * 6)
+    pc = accumulator = 0
+    while True:
+        code, jt, jf, k = program[pc]
+        if code == LD_W_ABS:
+            (accumulator,) = struct.unpack_from("=I", data, k)
+            pc += 1
+        elif code == JEQ_K:
+            pc += 1 + (jt if accumulator == k else jf)
+        elif code == JSET_K:
+            pc += 1 + (jt if accumulator & k else jf)
+        elif code == RET_K:
+            return k
+        else:
+            raise AssertionError(f"instruction {pc} has opcode {code:#x}")
+
+
+# What the filter answers: io_uring's three calls are 425-427 in syscall_64.tbl (v6.6 349-351,
+# v7.3 352-354) and in syscall_32.tbl (v6.6 432-434, v7.3 433-435).
+FILTER_ANSWERS = [
+    *((nr, arch, DENIED) for nr in (425, 426, 427) for arch in (X86_64, I386)),
+    *((nr | X32, X86_64, DENIED) for nr in (425, 426, 427)),
+    # syscall_64.tbl, at v6.6's line and v7.3's.
+    (424, X86_64, ALLOWED),  # pidfd_send_signal: 348, 351
+    (428, X86_64, ALLOWED),  # open_tree: 352, 355
+    (0, X86_64, ALLOWED),  # read: 11, 12
+    (1, X86_64, ALLOWED),  # write: 12, 13
+    (41, X86_64, ALLOWED),  # socket: 52, 53
+    (42, X86_64, ALLOWED),  # connect: 53, 54
+    (56, X86_64, ALLOWED),  # clone: 67, 68
+    (59, X86_64, ALLOWED),  # execve: 70, 71
+    (39, X86_64, ALLOWED),  # getpid: 50, 51
+    (231, X86_64, ALLOWED),  # exit_group: 242, 243
+    (257, X86_64, ALLOWED),  # openat: 268, 269
+    (435, X86_64, ALLOWED),  # clone3: 359, 362
+    (102, I386, ALLOWED),  # socketcall, syscall_32.tbl: 116, 117
+    # An x32 call has the 64-bit arch and X32 set in its number (arch/x86/include/asm/syscall.h,
+    # syscall_get_arch: v6.6 121-127, v7.3 159-165): any of them is denied.
+    (0 | X32, X86_64, DENIED),
+    (41 | X32, X86_64, DENIED),
+    (59 | X32, X86_64, DENIED),
+    (520 | X32, X86_64, DENIED),
+    # Any other arch is killed: AArch64's, and none.
+    (39, AARCH64, KILLED),
+    (425, AARCH64, KILLED),
+    (39, 0, KILLED),
+]
+
+
+@pytest.mark.parametrize(("nr", "arch", "answer"), FILTER_ANSWERS)
+def test_the_filter_denies_io_uring_and_x32_and_kills_other_arches(nr, arch, answer):
+    assert run_filter(render.pack_filter(render.FILTER), nr, arch) == answer
+
+
+def test_the_filter_lets_every_other_call_of_x86_64_and_i386_run():
+    packed = render.pack_filter(render.FILTER)
+    for nr in range(1024):
+        expected = DENIED if nr in (425, 426, 427) else ALLOWED
+        assert [run_filter(packed, nr, arch) for arch in (X86_64, I386)] == [expected] * 2, nr
+        assert run_filter(packed, nr | X32, X86_64) == DENIED, nr
+
+
+def endings(program, pc=0):
+    """Where each path through `program` from `pc` ends: at a return, or past the end."""
+    if pc >= len(program):
+        return [pc]
+    code, jt, jf, _ = program[pc]
+    if code == RET_K:
+        return [pc]
+    if code in (JEQ_K, JSET_K):
+        return endings(program, pc + 1 + jt) + endings(program, pc + 1 + jf)
+    return endings(program, pc + 1)
+
+
+def test_the_filter_is_a_program_the_kernel_takes():
+    # bpf_check_basics_ok and bpf_check_classic (net/core/filter.c: v6.6 1030 and 1055, v7.3
+    # 1054 and 1079): 1 to BPF_MAXINSNS instructions, each jump in range, the last a return.
+    # seccomp_check_filter (kernel/seccomp.c: v6.6 280, v7.3 278): only these classes, and
+    # each load an aligned word inside struct seccomp_data.
+    packed = render.pack_filter(render.FILTER)
+    program = instructions(packed)
+    assert len(packed) == 8 * len(render.FILTER) and 0 < len(program) <= 4096
+    for pc, (code, jt, jf, k) in enumerate(program):
+        assert code in (LD_W_ABS, JEQ_K, JSET_K, RET_K), pc
+        if code == LD_W_ABS:
+            assert k % 4 == 0 and k + 4 <= SECCOMP_DATA.size, pc
+        if code in (JEQ_K, JSET_K):
+            assert pc + 1 + max(jt, jf) < len(program), pc
+    assert program[-1][0] == RET_K
+    assert all(program[pc][0] == RET_K for pc in endings(program))
+    assert {program[pc][3] for pc in endings(program)} == {ALLOWED, DENIED, KILLED}
+
+
+def test_an_instruction_packs_as_struct_sock_filter():
+    # include/uapi/linux/filter.h (v6.6 and v7.3, 24-29): __u16 code, __u8 jt, __u8 jf, __u32 k.
+    packed = render.pack_filter([render.Instruction(0x1234, 0x56, 0x78, 0x9ABCDEF0)])
+    order = sys.byteorder
+    assert packed == (0x1234).to_bytes(2, order) + b"\x56\x78" + (0x9ABCDEF0).to_bytes(4, order)
+    # filter.h (31-34): unsigned short len, then the pointer, at the pointer's alignment.
+    pointer = ctypes.sizeof(ctypes.c_void_p)
+    assert (render.SockFprog.len.offset, render.SockFprog.len.size) == (0, 2)
+    assert (render.SockFprog.filter.offset, ctypes.sizeof(render.SockFprog)) == (
+        pointer,
+        2 * pointer,
+    )
+
+
+def denying(monkeypatch, machine="x86_64", result=0, error=0):
+    """deny_io_uring on `machine`, its prctl and its seccomp call faked: the call answers
+    `result` and `error`. The calls made, the seccomp call with the program it was handed."""
+    calls = []
+    monkeypatch.setattr(render, "platform", SimpleNamespace(machine=lambda: machine))
+    monkeypatch.setattr(
+        render, "_prctl", lambda option, value, name: calls.append(("prctl", option, value, name))
+    )
+
+    def syscall(number, *args):
+        fprog = render.SockFprog.from_address(args[2].value)
+        program = ctypes.string_at(fprog.filter, 8 * fprog.len)
+        types = [type(arg) for arg in args]
+        calls.append(("syscall", number, types, args[0].value, args[1].value, program))
+        return result, error
+
+    monkeypatch.setattr(render, "_syscall", syscall)
+    return calls
+
+
+def test_the_filter_goes_on_every_thread_once_no_new_privs_is_set(monkeypatch):
+    calls = denying(monkeypatch)
+    render.deny_io_uring()
+    # seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog).
+    assert calls == [
+        ("prctl", 38, 1, "PR_SET_NO_NEW_PRIVS"),
+        (
+            "syscall",
+            317,
+            [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p],
+            1,
+            1,
+            render.pack_filter(render.FILTER),
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("machine", "pointer", "shown"),
+    [
+        ("aarch64", 8, "64-bit, aarch64"),
+        ("i686", 4, "32-bit, i686"),
+        ("x86_64", 4, "32-bit, x86_64"),
+    ],
+)
+def test_the_filter_needs_a_64_bit_python_on_x86_64(monkeypatch, machine, pointer, shown):
+    calls = denying(monkeypatch, machine)
+    monkeypatch.setattr(render, "struct", SimpleNamespace(calcsize=lambda code: pointer))
+    with pytest.raises(OSError, match=re.escape(f"a 64-bit Python on x86_64: {shown}")):
+        render.deny_io_uring()
+    assert calls == []
+
+
+def test_no_filter_is_installed_when_no_new_privs_cannot_be_set(monkeypatch):
+    calls = denying(monkeypatch)
+
+    def refuse(option, value, name):
+        raise OSError(errno.EINVAL, f"prctl({name}) failed: {os.strerror(errno.EINVAL)}")
+
+    monkeypatch.setattr(render, "_prctl", refuse)
+    with pytest.raises(OSError, match=re.escape("prctl(PR_SET_NO_NEW_PRIVS) failed")):
+        render.deny_io_uring()
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("result", "error", "refusal"),
+    [
+        (-1, errno.EINVAL, f"seccomp(SECCOMP_SET_MODE_FILTER) failed: {os.strerror(errno.EINVAL)}"),
+        (-1, errno.EACCES, f"seccomp(SECCOMP_SET_MODE_FILTER) failed: {os.strerror(errno.EACCES)}"),
+        # With TSYNC, a thread that cannot take the filter fails the call with its ID.
+        (4242, 0, "seccomp(SECCOMP_SET_MODE_FILTER) failed: thread 4242 cannot take it"),
+    ],
+)
+def test_a_filter_the_kernel_refuses_refuses_the_start(monkeypatch, result, error, refusal):
+    denying(monkeypatch, result=result, error=error)
+    with pytest.raises(OSError, match=re.escape(refusal)) as raised:
+        render.deny_io_uring()
+    assert raised.value.errno == (error or None)
+
+
+class FakeLibc:
+    """prctl and syscall as _libc gives them, faked: each call notes its arguments' C types and
+    values, answers `result` and leaves `error` as errno."""
+
+    def __init__(self, result=0, error=0):
+        self.calls = []
+        self.result = result
+        self.error = error
+
+    def _call(self, name, args):
+        self.calls.append((name, [(type(arg), arg.value) for arg in args]))
+        ctypes.set_errno(self.error)
+        return self.result
+
+    def prctl(self, *args):
+        return self._call("prctl", args)
+
+    def syscall(self, *args):
+        return self._call("syscall", args)
+
+
+def test_prctl_and_syscall_get_each_argument_as_an_explicit_c_type(monkeypatch):
+    libc = FakeLibc()
+    monkeypatch.setattr(render, "_libc", lambda: libc)
+    render.become_subreaper()
+    assert render._syscall(425, ctypes.c_ulong(0), ctypes.c_void_p(None)) == (0, 0)
+    zero = (ctypes.c_ulong, 0)
+    assert libc.calls == [
+        ("prctl", [(ctypes.c_long, 36), (ctypes.c_ulong, 1), zero, zero, zero]),
+        ("syscall", [(ctypes.c_long, 425), zero, (ctypes.c_void_p, None)]),
+    ]
+
+
+def test_a_failing_call_gives_its_errno(monkeypatch):
+    libc = FakeLibc(result=-1, error=errno.EINVAL)
+    monkeypatch.setattr(render, "_libc", lambda: libc)
+    with pytest.raises(OSError) as raised:
+        render._prctl(38, 1, "PR_SET_NO_NEW_PRIVS")
+    failed = f"prctl(PR_SET_NO_NEW_PRIVS) failed: {os.strerror(errno.EINVAL)}"
+    assert (raised.value.errno, raised.value.strerror) == (errno.EINVAL, failed)
+    assert render._syscall(39) == (-1, errno.EINVAL)
+
+
+@pytest.mark.skipif(sys.platform == "linux", reason="the launcher runs on Linux")
+def test_the_c_library_is_called_on_linux_only():
+    with pytest.raises(OSError, match="Linux only"):
+        render._syscall(render.NR_GETPID)
+    with pytest.raises(OSError, match="Linux only"):
+        render._prctl(render.PR_SET_NO_NEW_PRIVS, 1, "PR_SET_NO_NEW_PRIVS")
+
+
+# A task's status from NoNewPrivs on, as fs/proc/array.c (task_seccomp: v6.6 333-337, v7.3
+# 332-336) prints it: under one filter, and under none.
+FILTERED = "NoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t1\n"
+UNFILTERED = "NoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\n"
+
+
+def launcher_proc(first=FILTERED, thread=FILTERED):
+    """This process as the filter's self-test reads it: its first task and a thread, each with
+    a status."""
+    proc, pid = FakeProc(), os.getpid()
+    proc.add(pid, 1, START)
+    proc.thread(pid, pid + 1, START + 1)
+    for task, status in ((pid, first), (pid + 1, thread)):
+        proc.files[(str(pid), "task", str(task), "status")] = f"Name:\tpython3\n{status}"
+    return proc
+
+
+def answering(monkeypatch, **answers):
+    """_syscall faked as under the filter: io_uring's calls fail with ENOSYS and getpid answers
+    this process's PID, unless `answers` gives a call, by its name, another result and errno."""
+    made = []
+    names = {425: "io_uring_setup", 426: "io_uring_enter", 427: "io_uring_register", 39: "getpid"}
+
+    def syscall(number, *args):
+        made.append((number, [(type(arg), arg.value) for arg in args]))
+        default = (os.getpid(), 0) if number == 39 else (-1, 38)
+        return answers.get(names[number], default)
+
+    monkeypatch.setattr(render, "_syscall", syscall)
+    return made
+
+
+def test_the_filters_self_test_reads_every_task_and_makes_each_call(monkeypatch):
+    made = answering(monkeypatch)
+    render.prove_filter(launcher_proc())
+    unsigned, signed, null = ctypes.c_ulong, ctypes.c_long, (ctypes.c_void_p, None)
+    assert made == [
+        (425, [(unsigned, 0), null]),
+        (426, [(signed, -1), (unsigned, 0), (unsigned, 0), (unsigned, 0), null, (unsigned, 0)]),
+        (427, [(signed, -1), (unsigned, 0), null, (unsigned, 0)]),
+        (39, []),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("first", "thread", "task", "missing"),
+    [
+        (UNFILTERED, FILTERED, 0, "NoNewPrivs 1"),
+        ("NoNewPrivs:\t1\nSeccomp:\t0\n", FILTERED, 0, "Seccomp 2"),
+        # A kernel built without seccomp prints no Seccomp line.
+        ("NoNewPrivs:\t1\n", FILTERED, 0, "Seccomp 2"),
+        # A thread without the filter.
+        (FILTERED, UNFILTERED, 1, "NoNewPrivs 1"),
+    ],
+)
+def test_the_filters_self_test_refuses_a_task_without_the_filter(
+    monkeypatch, first, thread, task, missing
+):
+    answering(monkeypatch)
+    refusal = f"task {os.getpid() + task} of the launcher does not show {missing}"
+    with pytest.raises(OSError, match=re.escape(refusal)):
+        render.prove_filter(launcher_proc(first, thread))
+
+
+@pytest.mark.parametrize(
+    ("call", "answer", "shown"),
+    [
+        # As each call answers without the filter: setup's NULL is EFAULT (EPERM where io_uring
+        # is disabled), enter's fd -1 EBADF, and register's fd -1 EBADF, or from Linux 6.13 on,
+        # where it asks for a blind register, EINVAL.
+        ("io_uring_setup", (-1, errno.EFAULT), "errno 14"),
+        ("io_uring_enter", (-1, errno.EBADF), "errno 9"),
+        ("io_uring_register", (-1, errno.EINVAL), "errno 22"),
+        ("io_uring_setup", (3, 0), "result 3"),
+    ],
+)
+def test_the_filters_self_test_refuses_a_call_the_filter_does_not_answer(
+    monkeypatch, call, answer, shown
+):
+    answering(monkeypatch, **{call: answer})
+    refusal = f"{call} answers {shown}, not the filter's ENOSYS (38)"
+    with pytest.raises(OSError, match=re.escape(refusal)):
+        render.prove_filter(launcher_proc())
+
+
+def test_the_filters_self_test_refuses_a_getpid_that_does_not_answer(monkeypatch):
+    answering(monkeypatch, getpid=(-1, 38))
+    refusal = f"getpid answers -1 under the filter, not {os.getpid()}"
+    with pytest.raises(OSError, match=re.escape(refusal)):
+        render.prove_filter(launcher_proc())
+
+
+STEPS = ("become_subreaper", "deny_io_uring", "prove_filter", "prove_protocols")
+
+
+@pytest.mark.parametrize("failing", STEPS)
+def test_main_installs_and_proves_the_filter_between_the_subreaper_and_the_protocols(
+    monkeypatch, failing
+):
+    taken, procs = [], []
+    stderr = io.StringIO()
+    # main's own sys: Linux's, with a stderr of its own; main reads nothing else of it here.
+    monkeypatch.setattr(render, "sys", SimpleNamespace(platform="linux", stderr=stderr))
+
+    def step(name):
+        def run(*proc):
+            taken.append(name)
+            procs.extend(proc)
+            if name == failing:
+                raise OSError(f"{name} refuses")
+
+        return run
+
+    for name in STEPS:
+        monkeypatch.setattr(render, name, step(name))
+    assert render.main() == 2
+    assert taken == list(STEPS[: STEPS.index(failing) + 1])
+    assert stderr.getvalue() == f"_vllm_render.py: {failing} refuses\n"
+    # Both self-tests read the one Proc.
+    assert all(isinstance(proc, render.Proc) for proc in procs)
+    assert len({id(proc) for proc in procs}) <= 1
+
+
+# Run as its own process: installs the launcher's filter (the launcher's path its argument),
+# then prints its status, the io_uring calls' answers and those of a grandchild it starts.
+FILTERED_CHILD = '''\
+import ctypes
+import importlib.util
+import json
+import subprocess
+import sys
+
+
+def status():
+    with open("/proc/self/status", encoding="ascii") as fh:
+        fields = dict(line.split(":", 1) for line in fh.read().splitlines())
+    return {key: fields[key].strip() for key in ("NoNewPrivs", "Seccomp")}
+
+
+def io_uring():
+    """io_uring_setup(0, NULL), io_uring_enter(-1, 0, 0, 0, NULL, 0) and
+    io_uring_register(-1, 0, NULL, 0): each one's result and errno."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    unsigned, signed, null = ctypes.c_ulong, ctypes.c_long, ctypes.c_void_p(None)
+    calls = [
+        (signed(425), unsigned(0), null),
+        (signed(426), signed(-1), unsigned(0), unsigned(0), unsigned(0), null, unsigned(0)),
+        (signed(427), signed(-1), unsigned(0), null, unsigned(0)),
+    ]
+    answers = []
+    for args in calls:
+        ctypes.set_errno(0)
+        answers.append([libc.syscall(*args), ctypes.get_errno()])
+    return answers
+
+
+if sys.argv[1:] == ["--grandchild"]:
+    print(json.dumps({"status": status(), "io_uring": io_uring()}))
+    sys.exit(0)
+spec = importlib.util.spec_from_file_location("launcher", sys.argv[1])
+launcher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(launcher)
+launcher.deny_io_uring()
+launcher.prove_filter(launcher.Proc())
+# subprocess starts the grandchild with fork and execve.
+grandchild = subprocess.run(
+    [sys.executable, "-I", __file__, "--grandchild"], capture_output=True, check=True
+)
+found = {"status": status(), "io_uring": io_uring(), "grandchild": json.loads(grandchild.stdout)}
+print(json.dumps(found))
+'''
+
+
+@LINUX_ONLY
+@X86_64_ONLY
+def test_the_filter_holds_in_its_process_and_in_what_that_execs(tmp_path):
+    # In a process of its own: a filter, once installed, stays for good.
+    script = tmp_path / "filtered.py"
+    script.write_text(FILTERED_CHILD, encoding="utf-8")
+    out = subprocess.run(  # noqa: S603 - this test's own Python, fixed arguments
+        [sys.executable, "-I", str(script), str(SRC / "_vllm_render.py")],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert out.returncode == 0, out.stderr
+    filtered = {"NoNewPrivs": "1", "Seccomp": "2"}
+    denied = [[-1, errno.ENOSYS]] * 3
+    assert json.loads(out.stdout) == {
+        "status": filtered,
+        "io_uring": denied,
+        "grandchild": {"status": filtered, "io_uring": denied},
+    }
+
+
+@LINUX_ONLY
+@X86_64_ONLY
+def test_the_launcher_exits_2_when_the_filters_self_test_fails():
+    # With deny_io_uring a no-op, the self-test finds the launcher's task without the filter.
+    with open("/proc/self/status", encoding="ascii") as fh:
+        status = fh.read()
+    if render.status_field(status, "NoNewPrivs") != "1":
+        missing = "NoNewPrivs 1"
+    elif render.status_field(status, "Seccomp") != "2":
+        missing = "Seccomp 2"
+    else:
+        pytest.skip("this test's process runs under a seccomp filter already")
+    path = str(SRC / "_vllm_render.py")
+    script = (
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('launcher', {path!r})\n"
+        "launcher = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(launcher)\n"
+        "launcher.deny_io_uring = lambda: None\n"
+        "sys.exit(launcher.main())\n"
+    )
+    out = subprocess.run(  # noqa: S603 - this test's own Python, fixed arguments
+        [sys.executable, "-I", "-c", script],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert out.returncode == 2
+    shown = rf"_vllm_render\.py: task [0-9]+ of the launcher does not show {missing}\n"
+    assert re.fullmatch(shown, out.stderr.decode("utf-8", "replace"))
 
 
 # --- the watch -----------------------------------------------------------------------
@@ -1724,6 +2269,7 @@ def gone(pid):
 
 
 @LINUX_ONLY
+@X86_64_ONLY
 def test_the_launcher_runs_from_its_source_and_stops_the_group_when_stdin_ends(tmp_path):
     s = Booted(tmp_path)
     try:
