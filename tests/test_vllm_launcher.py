@@ -125,6 +125,9 @@ class FakeProc(render.Proc):
         self.threads = {}
         # A task ID to its fds' links.
         self.links = {}
+        # A task's fd to what it holds at each read of its link or its protocol, one after
+        # another, the last for good: the kernel resolves the fd anew at each read. None: closed.
+        self.reads = {}
         # A socket inode to the protocol sockfs names it by: TCP's unless named here.
         self.protocols = {}
         # Keyed by a read's parts, by ("task", pid), by ("fd", task), by ("link", task, fd), by
@@ -190,17 +193,25 @@ class FakeProc(render.Proc):
             raise FileNotFoundError(str(task))
         return list(self.links[task])
 
+    def _target(self, task, fd):
+        """What `fd` of `task` holds at this read: its link, or the next of its reads."""
+        reads = self.reads.get((task, fd))
+        target = (reads.pop(0) if len(reads) > 1 else reads[0]) if reads else self.links[task][fd]
+        if target is None:
+            raise FileNotFoundError(f"fd {fd} of task {task}")
+        return target
+
     def link(self, pid, task, fd):
         if ("link", task, fd) in self.errors:
             raise self.errors[("link", task, fd)]
-        return self.links[task][fd]
+        return self._target(task, fd)
 
     def protocol(self, pid, task, fd):
         if ("protocol", task, fd) in self.errors:
             raise self.errors[("protocol", task, fd)]
         if pid in self.exiting_at_protocol:
             self._exit(pid, self.exiting_at_protocol)
-        match = re.fullmatch(r"socket:\[([0-9]+)\]", self.links[task][fd])
+        match = re.fullmatch(r"socket:\[([0-9]+)\]", self._target(task, fd))
         if match is None:
             raise OSError(errno.EOPNOTSUPP, "no socket")
         return self.protocols.get(int(match.group(1)), "TCP")
@@ -472,7 +483,7 @@ def test_the_kernels_protocols_fall_in_their_classes():
         where: name for name, where in KERNEL_PROTOCOLS if where not in (LOCAL, None)
     }
     assert set(render.TABLE_PROTOCOLS) == {*render.TABLES, *render.OTHER_TABLES}
-    held = [render.Held(CHILD, name) for name, _ in KERNEL_PROTOCOLS]
+    held = [render.Held(CHILD, HELD, name) for name, _ in KERNEL_PROTOCOLS]
     assert render.protocol_problems(held) == sorted(
         f"process 101 has a socket of protocol {name!r}"
         for name, where in KERNEL_PROTOCOLS
@@ -497,7 +508,7 @@ def test_a_local_only_socket_leaves_the_watch_quiet(protocol):
 )
 def test_a_socket_of_a_tables_protocol_is_judged_by_its_table(name, problem):
     protocol = render.TABLE_PROTOCOLS[name]
-    # Absent from its table, the socket has no address and no peer yet: nothing to judge.
+    # Absent from its table, the socket can carry no traffic until it appears there.
     assert watching(holding(protocol)).look().problems == []
     if name in render.OTHER_TABLES:
         proc = holding(protocol)
@@ -546,11 +557,41 @@ def test_a_process_that_exits_before_its_sockets_protocol_is_read_is_skipped():
     [PermissionError(errno.EPERM, "not permitted"), OSError(errno.EOPNOTSUPP, "not supported")],
 )
 def test_a_protocol_that_cannot_be_read_trips_the_watch(error):
+    # The fd still holds the socket when its link is read again: no other file took it over.
     proc = fake()
     proc.errors[("protocol", CHILD, "1")] = error
     assert watching(proc).look().problems == [
         f"the network watch could not look: {type(error).__name__}: {error}"
     ]
+
+
+def test_a_name_read_after_the_fd_took_another_socket_waits_for_the_next_look():
+    # Between the link and the name read, fd 1 was closed and its number reused by socket 8000:
+    # the name is 8000's, not HELD's, and the link read again says so.
+    proc = holding("UNIX-STREAM")
+    proc.protocols[8000] = "AF_VSOCK"
+    proc.reads[(CHILD, "1")] = [f"socket:[{HELD}]", "socket:[8000]"]
+    watch = watching(proc)
+    assert watch.look() == render.Look([], ["127.0.0.1:8791"])
+    assert watch.look().problems == ["process 101 has a socket of protocol 'AF_VSOCK'"]
+
+
+def test_a_reading_paired_with_the_wrong_socket_hides_no_other():
+    # HELD, an AF_VSOCK socket, is in a thread's own file table too; while that fd is read, it
+    # is closed, reused by TCP socket 8000 and given HELD again, so its reading is TCP's.
+    proc = holding("AF_VSOCK")
+    proc.thread(CHILD, THREAD, START + 60, fds=[f"socket:[{HELD}]"])
+    proc.reads[(THREAD, "0")] = [f"socket:[{HELD}]", "socket:[8000]", f"socket:[{HELD}]"]
+    assert watching(proc).look().problems == ["process 101 has a socket of protocol 'AF_VSOCK'"]
+
+
+@pytest.mark.parametrize("then", ["/etc/hosts", None])
+def test_a_socket_whose_fd_takes_another_file_before_its_protocol_is_read_is_skipped(then):
+    # getaddrinfo closed its NETLINK socket and opened /etc/hosts at the same fd: the name read
+    # fails with EOPNOTSUPP, and the fd, read again, holds the file or is closed.
+    proc = holding("NETLINK")
+    proc.reads[(CHILD, "1")] = [f"socket:[{HELD}]", "/etc/hosts", then]
+    assert watching(proc).look() == render.Look([], ["127.0.0.1:8791"])
 
 
 class FakeSocket:
@@ -934,6 +975,51 @@ def test_an_orphan_with_a_reaped_roots_pid_is_no_root():
     trees = adopting(proc, {100: 5000, 400: 5500})
     assert trees[100].refresh() == {}
     assert set(trees[400].refresh()) == {100, 400}
+
+
+def test_a_member_the_owner_gives_a_later_root_leaves_the_earlier_tree():
+    proc = FakeProc()
+    proc.add(100, LAUNCHER, 5000)
+    proc.add(101, 100, 5600)  # forked after the server started
+    proc.add(400, LAUNCHER, 5500, session=400)  # the server
+    trees = adopting(proc, {100: 5000, 400: 5500})
+    assert set(trees[100].refresh()) == {100, 101}
+    assert set(trees[400].refresh()) == {400}
+    # 100 exits, and 101, now an orphan of the launcher's, is younger than the server.
+    del proc.stats[100]
+    proc.add(101, LAUNCHER, 5600)
+    assert trees[100].refresh() == {}
+    assert set(trees[400].refresh()) == {101, 400}
+
+
+def test_an_orphan_on_the_tick_of_two_roots_goes_to_the_one_registered_later():
+    proc = FakeProc()
+    proc.add(100, LAUNCHER, 5500, session=100)
+    proc.add(400, LAUNCHER, 5500, session=400)
+    proc.add(500, LAUNCHER, 5500, session=500)
+    trees = adopting(proc, {100: 5500, 400: 5500})
+    assert set(trees[100].refresh()) == {100}
+    assert set(trees[400].refresh()) == {400, 500}
+
+
+def test_start_refuses_while_a_process_of_the_facts_script_runs(monkeypatch):
+    launcher = render.Launcher(io.BytesIO(), io.BytesIO(), proc=FakeProc())
+    launcher._run, launcher._venv = RUN, VENV
+    launcher._watch = render.Watch(launcher.proc, OWN)
+    running = {300: 5200}
+    launcher._groups.append(SimpleNamespace(running=lambda: running))
+
+    def spawn(*args):
+        raise render.LauncherError("spawned")
+
+    monkeypatch.setattr(launcher, "_spawn", spawn)
+    request = {"id": 4, "op": "start", "mode": "off", "min_available": 0}
+    with pytest.raises(render.LauncherError, match=re.escape("processes still run: [300]")):
+        launcher.start(request)
+    # Once none runs, start goes on to start the server.
+    running.clear()
+    with pytest.raises(render.LauncherError, match="spawned"):
+        launcher.start(request)
 
 
 class Stopping:

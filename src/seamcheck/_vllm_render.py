@@ -38,23 +38,27 @@ Ops:
   facts -> {facts, log}: runs FACTS_SCRIPT with the venv's Python, the server's environment and
       the lock beside the venv, watched as the server is; facts is its answer, log its stderr.
       Once, before start.
-  start {mode, min_available} -> {pid, args, env, listeners, log}: refuses below min_available
-      bytes of MemAvailable, or while a socket holds port PORT; starts the server with
-      server_args and server_env in a session of its own, waits for /health to answer 200, and
-      answers once a look of the watch finds nothing and finds the server listening on
-      127.0.0.1:PORT: listeners are its tree's TCP listeners, log the lines it wrote until then.
-      Once.
+  start {mode, min_available} -> {pid, args, env, listeners, log}: refuses while a process of
+      the facts script runs, below min_available bytes of MemAvailable, or while a socket holds
+      port PORT; starts the server with server_args and server_env in a session of its own,
+      waits for /health to answer 200, and answers once a look of the watch finds nothing and
+      finds the server listening on 127.0.0.1:PORT: listeners are its tree's TCP listeners, log
+      the lines it wrote until then. Once.
 
 The watch looks every POLL_INTERVAL seconds from hello on, over the trees of the facts script
 and the server (Tree): their processes, the sockets in the fd folders of each one's tasks, and
 /proc/net's tables, which show every distro's sockets. A socket in tcp, tcp6, udp or udp6 must
 keep round 1's loopback rules (net_problems), and one in any other table read (OTHER_TABLES)
 trips the watch. Right after each socket's fd link, the watch reads the protocol sockfs names
-the socket by: AF_UNIX's and AF_NETLINK's stay on the machine, the tables judge the sockets of
-their own protocols, and a socket of any other protocol, such as AF_VSOCK's, which can reach the
-host, trips the watch. So does a look that fails (ruling S3). An orphan among what the launcher
-starts becomes its child, as their subreaper: it belongs to the tree of the root started most
-recently at or before it, the only tree that watches and stops it, and the launcher reaps it.
+the socket by, and keeps it only when the fd's link, read again, still names that socket:
+AF_UNIX's and AF_NETLINK's stay on the machine, the tables judge the sockets of their own
+protocols, and a socket of any other protocol, such as AF_VSOCK's, which can reach the host,
+trips the watch. So does a look that fails (ruling S3). The watch sees the sockets the trees'
+fd tables hold at each look: not one that lives between two looks, one held only as an
+io_uring ring's fixed file, or one in flight in an SCM_RIGHTS message. An orphan among what the
+launcher starts becomes its child, as their subreaper: it belongs to the tree of the root
+started most recently at or before it, the only tree that watches and stops it, and the
+launcher reaps it.
 
 The end: {"event": "end", "why", "code", "polls", "problems", "left"}. why is stop, eof (stdin
 ended, or stdout could not be written), heartbeat, net (the watch tripped), exit (the server
@@ -70,6 +74,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import ctypes
+import errno
 import hashlib
 import http.client
 import ipaddress
@@ -174,7 +179,7 @@ TABLES = (*TCP_TABLES, "udp", "udp6")
 OTHER_TABLES = ("udplite", "udplite6", "raw", "raw6", "icmp", "icmp6", "packet")
 # sockfs names each socket after its protocol's struct proto, and the xattr SOCKPROTONAME of its
 # fd gives that name (net/socket.c). Here, the name of each table's protocol: the table judges
-# such a socket, and one absent from its table has no address and no peer.
+# such a socket, and one absent from its table can carry no traffic until it appears there.
 TABLE_PROTOCOLS = {
     "tcp": "TCP",
     "tcp6": "TCPv6",
@@ -490,9 +495,11 @@ def net_problems(sockets: Iterable[Socket], owners: Mapping[int, int]) -> list[s
 
 
 class Held(NamedTuple):
-    """A socket of the trees': the PID whose fd folder showed it, and its protocol's name."""
+    """A socket of the trees' as one fd showed it: the PID whose fd folder held it, its inode
+    and its protocol's name."""
 
     pid: int
+    inode: int
     protocol: str
 
 
@@ -662,14 +669,17 @@ class Watch:
     """The distro watch over `trees`: a look reads their processes, the sockets in the fd
     folders of each one's tasks (a thread may have a file table of its own), each socket's
     protocol right after its fd's link, and /proc/net's tables, TABLES and OTHER_TABLES, which
-    hold every distro's sockets, so only the trees' inodes count.
+    hold every distro's sockets, so only the trees' inodes count. A socket no fd table holds
+    is not seen: one held only as an io_uring ring's fixed file, or in flight in an SCM_RIGHTS
+    message.
 
     Whatever net_problems finds trips the watch, as does any of the trees' sockets in
     OTHER_TABLES or of a protocol that protocol_problems finds no rule for, and so does a look
     that fails: any read or parse error, but for a process, a thread or an fd that goes while
-    it is read, or a table the kernel lacks (ruling S3). Every look must also find the
-    launcher's own listener (`own`, its inode) on 127.0.0.1 in /proc/net/tcp, and, once
-    server_listening is set, a listener of the trees on 127.0.0.1:PORT.
+    it is read, an fd that another file takes over, or a table the kernel lacks (ruling S3).
+    Every look must also find the launcher's own listener (`own`, its inode) on 127.0.0.1 in
+    /proc/net/tcp, and, once server_listening is set, a listener of the trees on
+    127.0.0.1:PORT.
     """
 
     def __init__(self, proc: Proc, own: int) -> None:
@@ -694,7 +704,7 @@ class Watch:
                 for tree in self.trees:
                     members.update(tree.refresh())
                 held = self._held(members)
-                owners = {inode: sock.pid for inode, sock in held.items()}
+                owners = {sock.inode: sock.pid for sock in held}
                 sockets = [
                     sock
                     for table in TABLES
@@ -703,7 +713,7 @@ class Watch:
                 found = (
                     net_problems(sockets, owners)
                     + self._other_sockets(owners)
-                    + protocol_problems(held.values())
+                    + protocol_problems(held)
                 )
                 if not any(_own_listener(sock, self.own) for sock in sockets):
                     found.append(
@@ -740,11 +750,12 @@ class Watch:
             ]
         return found
 
-    def _held(self, members: Mapping[int, Stat]) -> dict[int, Held]:
-        """The members' sockets by inode, from the fd folders of their tasks: a thread may have
-        a file table of its own (unshare(CLONE_FILES)), and the threads of a process whose first
-        thread exited hold its files."""
-        held: dict[int, Held] = {}
+    def _held(self, members: Mapping[int, Stat]) -> list[Held]:
+        """The members' sockets, one for each fd that showed one, so that no fd's reading hides
+        another's; from the fd folders of their tasks: a thread may have a file table of its own
+        (unshare(CLONE_FILES)), and the threads of a process whose first thread exited hold its
+        files."""
+        held: list[Held] = []
         for pid, stat in members.items():
             if _exited(stat):
                 continue
@@ -753,21 +764,20 @@ class Watch:
             except (FileNotFoundError, ProcessLookupError):
                 continue  # exited since its stat was read
             for task in tasks:
-                for inode, protocol in self._sockets(pid, task, stat):
-                    held[inode] = Held(pid, protocol)
+                held += self._sockets(pid, task, stat)
         return held
 
-    def _sockets(self, pid: int, task: int, stat: Stat) -> list[tuple[int, str]]:
-        """The inode and protocol of each socket among the fds of one task of `pid`; none for a
-        task that exits while read. A socket whose fd closes, or whose task or process goes,
-        between its link and its protocol is skipped; any other error raises."""
+    def _sockets(self, pid: int, task: int, stat: Stat) -> list[Held]:
+        """The sockets among the fds of one task of `pid`; none for a task that exits while read.
+        A socket whose fd closes or holds another file, or whose task or process goes, between
+        its link and its protocol is skipped; any other error raises."""
         try:
             fds = self.proc.fds(pid, task)
         except OSError:
             if self._task_gone(pid, task, stat):
                 return []
             raise
-        found: list[tuple[int, str]] = []
+        found: list[Held] = []
         for fd in fds:
             try:
                 target = self.proc.link(pid, task, fd)
@@ -781,7 +791,7 @@ class Watch:
             if match is None:
                 continue
             try:
-                protocol = self.proc.protocol(pid, task, fd)
+                protocol = self._protocol(pid, task, fd, target)
             except (FileNotFoundError, ProcessLookupError):
                 continue  # the fd, its task or its process gone since the link was read
             except OSError:
@@ -789,8 +799,23 @@ class Watch:
                 if self._task_gone(pid, task, stat):
                     break
                 raise
-            found.append((int(match.group(1)), protocol))
+            if protocol is not None:
+                found.append(Held(pid, int(match.group(1)), protocol))
         return found
+
+    def _protocol(self, pid: int, task: int, fd: str, target: str) -> str | None:
+        """The protocol of the socket `target` names, read through `fd`; None once the fd holds
+        another file. The kernel resolves the fd anew at each read, and between two the fd may
+        be closed and its number reused, so the name counts only when the link read after it
+        still names the socket."""
+        try:
+            protocol = self.proc.protocol(pid, task, fd)
+        except OSError as exc:
+            # A file that is no socket has no protocol: skipped when it took the socket's fd.
+            if exc.errno == errno.EOPNOTSUPP and self.proc.link(pid, task, fd) != target:
+                return None
+            raise
+        return protocol if self.proc.link(pid, task, fd) == target else None
 
     def _task_gone(self, pid: int, task: int, stat: Stat) -> bool:
         """_gone for the process's own task; for another, true when `pid` names another process
@@ -879,8 +904,8 @@ def become_subreaper() -> None:
         raise OSError(LINUX_ONLY)
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
-        errno = ctypes.get_errno()
-        raise OSError(errno, f"prctl(PR_SET_CHILD_SUBREAPER) failed: {os.strerror(errno)}")
+        number = ctypes.get_errno()
+        raise OSError(number, f"prctl(PR_SET_CHILD_SUBREAPER) failed: {os.strerror(number)}")
 
 
 class OwnSocket(NamedTuple):
@@ -1322,6 +1347,11 @@ class Launcher:
         floor = argument(request, "min_available", int)
         if floor < 0:
             raise BadRequest("min_available must not be negative")
+        # The trees stay apart only while no process of the facts script outlives the server's
+        # start: _owner gives the server's tree every orphan younger than the server.
+        left = sorted(pid for group in self._groups for pid in group.running())
+        if left:
+            raise LauncherError(f"the facts script's processes still run: {left}")
         available = mem_available(self.proc.read("meminfo"))
         if available < floor:
             raise LauncherError(f"the VM has {available} bytes available, below {floor}")
