@@ -30,7 +30,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from test_results import ROOT
 
-from seamcheck import vllm_channels
+from seamcheck import vllm_channels, vllm_lab
 
 SRC = ROOT / "src" / "seamcheck"
 LINUX_ONLY = pytest.mark.skipif(sys.platform != "linux", reason="the launcher runs on Linux only")
@@ -42,6 +42,8 @@ ANY6 = "::"
 MAPPED = str(ipaddress.ip_address("::ffff:127.0.0.1"))
 LISTEN, ESTABLISHED, TIME_WAIT, CLOSE = 0x0A, 0x01, 0x06, 0x07
 SERVER, CHILD = 100, 101
+# A thread of the child, and the launcher's own PID, the subreaper of what it starts.
+THREAD, LAUNCHER = 201, 50
 START = 5000
 # Socket inodes: the launcher's own listener, the server's listener and the one its child holds.
 OWN, SERVED, HELD = 9000, 7001, 7002
@@ -91,33 +93,61 @@ def table(*rows):
     return "\n".join([f"{header}  timeout inode", *rows]) + "\n"
 
 
-def stat(pid, ppid, start, session, state="S", vsize=4096000):
+def other_table(name, *inodes):
+    """/proc/net/`name`, one of the tables the server has no use for, with a socket for each
+    inode: packet's rows end with the inode, the others' are laid out as udp's."""
+    if name != "packet":
+        unspecified = ANY6 if name.endswith("6") else ANY4
+        return table(*(row(unspecified, 0, state=CLOSE, inode=inode) for inode in inodes))
+    header = "sk               RefCnt Type Proto  Iface R Rmem   User   Inode"
+    rows = [
+        f"0000000000000000 3      3    0003   2     1 0      1000   {inode}" for inode in inodes
+    ]
+    return "\n".join([header, *rows]) + "\n"
+
+
+def stat(pid, ppid, start, session, state="S", vsize=4096000, threads=1):
     """A /proc/<pid>/stat line, its command holding parentheses and spaces as a command may."""
-    fields = [state, ppid, session, session, 0, -1, 4194560, *[0] * 10, 1, 0, start, vsize, 100]
-    return f"{pid} (vllm (render) x) " + " ".join(map(str, fields)) + "\n"
+    fields = [state, ppid, session, session, 0, -1, 4194560, *[0] * 10, threads, 0, start, vsize]
+    return f"{pid} (vllm (render) x) " + " ".join(map(str, [*fields, 100])) + "\n"
 
 
 class FakeProc(render.Proc):
-    """/proc as data: files by their parts, processes by PID, and what a read raises."""
+    """/proc as data: files by their parts, processes by PID, their threads, and what a read
+    raises. A process's first task has its PID, and the fd folder of its own."""
 
     def __init__(self):
         self.files = {("net", name): table() for name in render.TABLES}
         self.files[("meminfo",)] = "MemTotal:  6000000 kB\nMemAvailable:  4000000 kB\n"
         self.stats = {}
+        # A PID to its other threads: thread ID to the thread's stat.
+        self.threads = {}
+        # A task ID to its fds' links.
         self.links = {}
-        # Keyed by a read's parts, by ("fd", pid), by ("link", pid, fd) or by "pids".
+        # Keyed by a read's parts, by ("task", pid), by ("fd", task), by ("link", task, fd) or
+        # by "pids".
         self.errors = {}
         # A PID to the stat it has once its fd folder is read: another process's, or None.
         self.exiting = {}
 
-    def add(self, pid, ppid, start, session=SERVER, state="S", fds=()):
-        self.stats[pid] = stat(pid, ppid, start, session, state)
+    def add(self, pid, ppid, start, session=SERVER, state="S", fds=(), threads=1):
+        self.stats[pid] = stat(pid, ppid, start, session, state, threads=threads)
         self.links[pid] = {str(fd): target for fd, target in enumerate(fds)}
+
+    def thread(self, pid, task, start, state="S", vsize=4096000, fds=()):
+        """A thread of `pid` with a file table of its own, as unshare(CLONE_FILES) leaves it."""
+        self.threads.setdefault(pid, {})[task] = stat(task, 1, start, pid, state, vsize)
+        self.links[task] = {str(fd): target for fd, target in enumerate(fds)}
 
     def read(self, *parts):
         if parts in self.errors:
             raise self.errors[parts]
-        if parts[1:] == ("stat",):
+        if len(parts) == 4 and parts[1] == "task" and parts[3] == "stat" and parts[0] != parts[2]:
+            threads = self.threads.get(int(parts[0]), {})
+            if int(parts[2]) not in threads:
+                raise FileNotFoundError("/".join(parts))
+            return threads[int(parts[2])]
+        if parts[1:] == ("stat",) or (parts[1:2] == ("task",) and parts[3:] == ("stat",)):
             if int(parts[0]) not in self.stats:
                 raise FileNotFoundError(parts[0])
             return self.stats[int(parts[0])]
@@ -130,24 +160,31 @@ class FakeProc(render.Proc):
             raise self.errors["pids"]
         return sorted(self.stats)
 
-    def fds(self, pid):
-        if ("fd", pid) in self.errors:
-            raise self.errors[("fd", pid)]
-        if pid in self.exiting:
+    def tasks(self, pid):
+        if ("task", pid) in self.errors:
+            raise self.errors[("task", pid)]
+        if pid not in self.stats:
+            raise FileNotFoundError(str(pid))
+        return [pid, *sorted(self.threads.get(pid, {}))]
+
+    def fds(self, pid, task):
+        if ("fd", task) in self.errors:
+            raise self.errors[("fd", task)]
+        if task == pid and pid in self.exiting:
             replaced = self.exiting.pop(pid)
             if replaced is None:
                 del self.stats[pid]
             else:
                 self.stats[pid] = replaced
             raise PermissionError(f"the fd folder of {pid}")
-        if pid not in self.stats:
-            raise FileNotFoundError(str(pid))
-        return list(self.links[pid])
+        if pid not in self.stats or (task != pid and task not in self.threads.get(pid, {})):
+            raise FileNotFoundError(str(task))
+        return list(self.links[task])
 
-    def link(self, pid, fd):
-        if ("link", pid, fd) in self.errors:
-            raise self.errors[("link", pid, fd)]
-        return self.links[pid][fd]
+    def link(self, pid, task, fd):
+        if ("link", task, fd) in self.errors:
+            raise self.errors[("link", task, fd)]
+        return self.links[task][fd]
 
 
 SERVER_ROW = row("127.0.0.1", 8791, inode=SERVED)
@@ -239,9 +276,33 @@ def test_text_that_is_not_a_table_raises(name, text, message):
         render.parse_table(name, text)
 
 
+@pytest.mark.parametrize("name", render.OTHER_TABLES)
+def test_each_other_table_reads_its_inodes(name):
+    assert render.table_inodes(name, other_table(name, 7, 8)) == [7, 8]
+    assert render.table_inodes(name, other_table(name)) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "message"),
+    [
+        ("tcp", table(), "no such table"),
+        ("raw", "", "has no header"),
+        ("raw", other_table("packet"), "has no header"),
+        ("packet", table(), "has no header"),
+        ("raw", table("   0: 0100007F:0001 00000000:0000 07"), "a line that cannot be read"),
+        ("raw", other_table("raw", 5).replace(" 5 1 ", " x 1 "), "a line that cannot be read"),
+        ("raw", other_table("raw", 5).replace("   0: ", "   0 "), "a line that cannot be read"),
+        ("packet", other_table("packet", 9).replace(" 9\n", " x\n"), "cannot be read"),
+    ],
+)
+def test_text_that_is_not_another_table_raises(name, text, message):
+    with pytest.raises(ValueError, match=message):
+        render.table_inodes(name, text)
+
+
 def test_a_stat_line_reads_after_the_commands_last_parenthesis():
-    assert render.parse_stat(stat(4242, 1, 777, 4242, "Z", 0)) == render.Stat(
-        "Z", 1, 4242, 4242, 777, 0
+    assert render.parse_stat(stat(4242, 1, 777, 4242, "Z", 0, threads=3)) == render.Stat(
+        "Z", 1, 4242, 4242, 777, 0, 3
     )
     with pytest.raises(ValueError, match="cannot be read"):
         render.parse_stat("4242 (vllm S 1 2 3")
@@ -249,6 +310,18 @@ def test_a_stat_line_reads_after_the_commands_last_parenthesis():
         render.parse_stat(stat(4242, "x", 777, 4242))
     with pytest.raises(ValueError, match="not a number"):
         render.parse_stat(stat(4242, 1, 777, 4242, vsize=-1))
+    with pytest.raises(ValueError, match="not a number"):
+        render.parse_stat(stat(4242, 1, 777, 4242, threads="x"))
+
+
+@pytest.mark.parametrize(
+    ("state", "threads", "exited"),
+    [("S", 1, False), ("R", 4, False), ("Z", 1, True), ("X", 1, True), ("Z", 3, False)],
+)
+def test_a_zombie_has_exited_unless_other_threads_of_it_run(state, threads, exited):
+    assert render._exited(render.parse_stat(stat(4242, 1, 777, 4242, state, threads=threads))) is (
+        exited
+    )
 
 
 def test_memory_is_read_in_bytes():
@@ -353,7 +426,7 @@ def test_each_problem_is_kept_once_however_often_it_is_seen():
     assert watch.report() == (3, ["process 101 listens on 0.0.0.0:8791"])
 
 
-@pytest.mark.parametrize("name", ["tcp", "tcp6", "udp", "udp6"])
+@pytest.mark.parametrize("name", [*render.TABLES, *render.OTHER_TABLES])
 def test_a_table_that_cannot_be_read_trips_the_watch(name):
     proc = fake()
     proc.errors[("net", name)] = PermissionError("denied")
@@ -362,20 +435,44 @@ def test_a_table_that_cannot_be_read_trips_the_watch(name):
     ]
 
 
+@pytest.mark.parametrize("name", render.OTHER_TABLES)
+def test_a_socket_of_the_tree_in_another_table_trips_the_watch(name):
+    proc = fake()
+    proc.files[("net", name)] = other_table(name, 555, HELD)
+    assert watching(proc).look().problems == [f"process 101 has a socket in /proc/net/{name}"]
+
+
+@pytest.mark.parametrize("name", render.OTHER_TABLES)
+def test_another_table_without_the_trees_sockets_leaves_the_watch_quiet(name):
+    proc = fake()
+    # Another distro's socket, which the shared namespace shows.
+    proc.files[("net", name)] = other_table(name, 555)
+    assert watching(proc).look() == render.Look([], ["127.0.0.1:8791"])
+    # A table the kernel lacks: a protocol it was built without.
+    del proc.files[("net", name)]
+    assert watching(proc).look() == render.Look([], ["127.0.0.1:8791"])
+
+
 @pytest.mark.parametrize(
     ("how", "problem"),
     [
         ("table", "ValueError: /proc/net/udp6 has no header"),
+        ("other table", "ValueError: /proc/net/raw has a line that cannot be read"),
         ("fd folder", "PermissionError: denied"),
         ("link", "PermissionError: denied"),
         ("stat", "ValueError: a process's stat cannot be read"),
         ("pids", "FileNotFoundError: /proc"),
+        ("tasks", "PermissionError: denied"),
+        ("thread's fd folder", "PermissionError: denied"),
+        ("thread's link", "PermissionError: denied"),
     ],
 )
 def test_a_look_that_fails_trips_the_watch(how, problem):
     proc = fake()
     if how == "table":
         proc.files[("net", "udp6")] = "garbage\n"
+    elif how == "other table":
+        proc.files[("net", "raw")] = table("   0: garbage")
     elif how == "fd folder":
         # A live process whose fd folder cannot be listed.
         proc.errors[("fd", CHILD)] = PermissionError("denied")
@@ -383,17 +480,31 @@ def test_a_look_that_fails_trips_the_watch(how, problem):
         proc.errors[("link", CHILD, "1")] = PermissionError("denied")
     elif how == "stat":
         proc.stats[CHILD] = "101 (vllm) S 100\n"
-    else:
+    elif how == "pids":
         proc.errors["pids"] = FileNotFoundError("/proc")
+    elif how == "tasks":
+        proc.errors[("task", CHILD)] = PermissionError("denied")
+    elif how == "thread's fd folder":
+        # A live thread whose fd folder cannot be listed.
+        proc.thread(CHILD, THREAD, START + 60)
+        proc.errors[("fd", THREAD)] = PermissionError("denied")
+    else:
+        proc.thread(CHILD, THREAD, START + 60, fds=["/dev/null"])
+        proc.errors[("link", THREAD, "0")] = PermissionError("denied")
     assert watching(proc).look().problems == [f"the network watch could not look: {problem}"]
 
 
-@pytest.mark.parametrize("how", ["stat", "fd folder", "reused", "exiting", "link", "zombie"])
+@pytest.mark.parametrize(
+    "how", ["stat", "fd folder", "reused", "exiting", "link", "zombie", "tasks"]
+)
 def test_a_process_that_exits_while_it_is_read_is_skipped(how):
     proc = fake(tcp=[SERVER_ROW, row(ANY4, 9000, inode=HELD)])
     if how == "stat":
         # Listed, then gone before its stat is read.
         proc.errors[(str(CHILD), "stat")] = FileNotFoundError("gone")
+    elif how == "tasks":
+        # Gone before its threads are listed.
+        proc.errors[("task", CHILD)] = FileNotFoundError("gone")
     elif how == "fd folder":
         proc.exiting[CHILD] = None
     elif how == "reused":
@@ -409,6 +520,38 @@ def test_a_process_that_exits_while_it_is_read_is_skipped(how):
         # A zombie holds no files any more, and only root may list its fd folder.
         proc.add(CHILD, SERVER, START + 50, state="Z", fds=[f"socket:[{HELD}]"])
         proc.errors[("fd", CHILD)] = PermissionError("root's")
+    assert watching(proc).look() == render.Look([], ["127.0.0.1:8791"])
+
+
+def test_a_threads_own_file_table_is_read_too():
+    # The thread called unshare(CLONE_FILES): its sockets are in its fd folder only.
+    proc = fake(tcp=[SERVER_ROW, row(ANY4, 9000, inode=8000)])
+    proc.thread(CHILD, THREAD, START + 60, fds=["/dev/null", "socket:[8000]"])
+    assert watching(proc).look().problems == ["process 101 listens on 0.0.0.0:9000"]
+
+
+def test_a_zombie_whose_other_threads_run_has_its_files_read_through_them():
+    # Its first thread exited: the zombie's fd folder is root's, and its threads hold its files.
+    proc = fake(tcp=[SERVER_ROW, row(ANY4, 9000, inode=HELD)])
+    proc.add(CHILD, SERVER, START + 50, state="Z", threads=2)
+    proc.errors[("fd", CHILD)] = PermissionError("root's")
+    proc.thread(CHILD, THREAD, START + 60, fds=[f"socket:[{HELD}]"])
+    assert watching(proc).look().problems == ["process 101 listens on 0.0.0.0:9000"]
+
+
+@pytest.mark.parametrize("how", ["gone", "exiting", "dead"])
+def test_a_thread_that_exits_while_it_is_read_is_skipped(how):
+    proc = fake(tcp=[SERVER_ROW, row(ANY4, 9000, inode=8000)])
+    proc.thread(CHILD, THREAD, START + 60, fds=["socket:[8000]"])
+    proc.errors[("fd", THREAD)] = PermissionError("root's")
+    if how == "gone":
+        # Listed, then released before its stat is read.
+        proc.errors[(str(CHILD), "task", str(THREAD), "stat")] = FileNotFoundError("gone")
+    elif how == "exiting":
+        # Its memory let go: its fd folder is root's now.
+        proc.thread(CHILD, THREAD, START + 60, vsize=0, fds=["socket:[8000]"])
+    else:
+        proc.thread(CHILD, THREAD, START + 60, state="X", fds=["socket:[8000]"])
     assert watching(proc).look() == render.Look([], ["127.0.0.1:8791"])
 
 
@@ -459,6 +602,71 @@ def test_the_tree_takes_in_the_session_and_what_started_after_the_root():
     proc.add(102, 1, 9300, session=999)  # PID 102 reused
     assert set(tree.refresh()) == {101, 103, 104, 106}
     assert tree.members() == {101: 5100, 103: 5300, 104: 5150, 106: 9200}
+
+
+def adopting(proc, roots):
+    """The tree of root 100, started at 5000, under the launcher as subreaper; `roots` holds the
+    PIDs and start times of the processes the launcher started."""
+    return render.Tree(
+        proc, 100, 5000, foster=LAUNCHER, is_root=lambda pid, start: (pid, start) in roots
+    )
+
+
+def test_the_tree_adopts_the_orphans_the_launcher_reaps_for_it():
+    proc = FakeProc()
+    proc.add(100, LAUNCHER, 5000)
+    proc.add(101, 100, 5100)
+    # A double fork between two looks: the middle process is gone, and the orphan, in a session
+    # of its own, has the launcher as its parent; the orphan's child joins through it.
+    proc.add(300, LAUNCHER, 5200, session=300)
+    proc.add(301, 300, 5300, session=300)
+    proc.add(302, LAUNCHER, 4000, session=302)  # older than the root
+    proc.add(303, 1, 5400, session=303)  # another subreaper's orphan: init's
+    proc.add(400, LAUNCHER, 5500, session=400)  # another process the launcher started
+    proc.add(500, LAUNCHER, 5600, session=500)  # an orphan with the PID of an older root
+    roots = {(100, 5000), (400, 5500), (500, 4500)}
+    assert set(adopting(proc, roots).refresh()) == {100, 101, 300, 301, 500}
+    # Without the launcher as their subreaper, no orphan is taken in.
+    assert set(render.Tree(proc, 100, 5000).refresh()) == {100, 101}
+
+
+def test_an_orphan_the_launcher_adopted_joins_the_watch():
+    proc = fake(tcp=[SERVER_ROW, row(ANY4, 9000, inode=8000)])
+    watch = render.Watch(proc, OWN)
+    watch.trees = (
+        render.Tree(proc, SERVER, START, foster=LAUNCHER, is_root=lambda pid, start: False),
+    )
+    # A double fork's orphan in a session of its own, reparented to init: out of the tree.
+    proc.add(300, 1, START + 100, session=300, fds=["socket:[8000]"])
+    assert watch.look().problems == []
+    # Reparented to the launcher, its subreaper: in.
+    proc.add(300, LAUNCHER, START + 100, session=300, fds=["socket:[8000]"])
+    assert watch.look().problems == ["process 300 listens on 0.0.0.0:9000"]
+
+
+def test_the_launcher_reaps_its_orphans_and_leaves_its_roots_to_their_groups(monkeypatch):
+    proc = FakeProc()
+    proc.add(100, LAUNCHER, 5000)
+    proc.add(101, 100, 5100)
+    proc.add(300, LAUNCHER, 5200, session=300)
+    launcher = render.Launcher(io.BytesIO(), io.BytesIO(), proc=proc)
+    launcher._roots[100] = 5000
+    tree = render.Tree(proc, 100, 5000, foster=LAUNCHER, is_root=launcher._is_root)
+    tree.refresh()
+    launcher._groups.append(SimpleNamespace(tree=tree))
+    reaped = []
+    monkeypatch.setattr(render, "_reap", lambda proc, pid, start: reaped.append((pid, start)))
+    launcher._reap_adopted()
+    # 101 is no child of the launcher's: _reap leaves it alone.
+    assert reaped == [(101, 5100), (300, 5200)]
+
+
+@pytest.mark.skipif(sys.platform == "linux", reason="the launcher runs on Linux")
+def test_the_launcher_is_no_subreaper_off_linux():
+    with pytest.raises(OSError, match="Linux only"):
+        render.become_subreaper()
+    with pytest.raises(OSError, match="Linux only"):
+        render._reap(FakeProc(), 300, 5200)
 
 
 def test_memory_is_summed_over_the_trees_processes():
@@ -963,16 +1171,6 @@ class Health(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", 8791), Health).serve_forever()
 """
 
-# What the lab's boot script does: read the source from stdin, check its hash, run it as __main__.
-BOOT = (
-    "import hashlib, sys\n"
-    "digest, length = sys.argv[1], int(sys.argv[2])\n"
-    "source = sys.stdin.buffer.read(length)\n"
-    "if hashlib.sha256(source).hexdigest() != digest:\n"
-    "    sys.exit('the source does not match its hash')\n"
-    "exec(compile(source, '_vllm_render.py', 'exec'), {'__name__': '__main__'})\n"
-)
-
 
 def fake_venv(tmp_path):
     """A venv in `tmp_path` whose vllm runs FAKE_VLLM and whose python is this test's, and the
@@ -995,18 +1193,20 @@ def fake_venv(tmp_path):
 
 
 class Booted(Session):
-    """The launcher as the lab runs it: a Python under -I -S that runs the source sent first on
-    its stdin. Its stderr goes to launcher.err in `tmp_path`."""
+    """The launcher as the lab runs it: the lab's boot script (vllm_lab.BOOT_SOURCE) under -I -S,
+    which runs the source sent first on its stdin. Its stderr goes to launcher.err in
+    `tmp_path`."""
 
     def __init__(self, tmp_path):
         source = (SRC / "_vllm_render.py").read_bytes()
         digest = hashlib.sha256(source).hexdigest()
+        boot = vllm_lab.BOOT_SOURCE
         read_end, write_end = os.pipe()
         super().__init__(write_end)
         self.errors = tmp_path / "launcher.err"
         with open(self.errors, "wb") as err:
             self.proc = subprocess.Popen(  # noqa: S603 - this test's own Python, fixed arguments
-                [sys.executable, "-I", "-S", "-c", BOOT, digest, str(len(source))],
+                [sys.executable, "-I", "-S", "-c", boot, digest, str(len(source))],
                 stdin=read_end,
                 stdout=subprocess.PIPE,
                 stderr=err,
