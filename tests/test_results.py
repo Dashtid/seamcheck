@@ -7,17 +7,27 @@ them too, for each prompt source, beside the committed schema 1 records.
 import ipaddress
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
+import sys
 import urllib.parse
 from pathlib import Path
 
 import pytest
 
 from seamcheck import cli, disclosure
-from seamcheck.backend import APPLY_TEMPLATE, COUNT, CROSS_CHECKS, SKIPPED_NO_COUNT, Sent
-from seamcheck.gate import FROM_LIBRARY, FROM_SERVE_CAPTURE, FROM_SLOT_FILE, PROMPT_SOURCES
+from seamcheck.backend import APPLY_TEMPLATE, COUNT, CROSS_CHECKS, REPLAY, SKIPPED_NO_COUNT, Sent
+from seamcheck.client import Client
+from seamcheck.gate import (
+    FROM_LIBRARY,
+    FROM_RENDER,
+    FROM_SERVE_CAPTURE,
+    FROM_SLOT_FILE,
+    PROMPT_SOURCES,
+)
+from seamcheck.helper import HelperClient
 from seamcheck.labels import (
     DICT_KEY,
     KEY_OBJECT,
@@ -48,6 +58,7 @@ from seamcheck.probe import (
     tokens_sha256,
 )
 from seamcheck.report import compare, overall, table
+from seamcheck.vllm_backend import RenderBackend
 
 ROOT = Path(__file__).resolve().parent.parent
 RECORDS = sorted((ROOT / "results").glob("*.json"))
@@ -68,6 +79,12 @@ PREDATES_FAMILIES = frozenset({FIRST, *OLLAMA_PAIR})
 OLLAMA = "Ollama"
 # The record schemas seamcheck writes: 0.1 wrote 1.
 SCHEMAS = frozenset({1, 2})
+# The modes that ask for the sanitizer: transformers' on, and the render server's request (each
+# request asks) and server (the server's default asks).
+SANITIZER_ON = frozenset({"sanitizer:on", "sanitizer:request", "sanitizer:server"})
+# The prompt sources whose engine reports no prompt length: the library, and the render server,
+# which answers no usage.
+UNCOUNTED = (FROM_LIBRARY, FROM_RENDER)
 
 # Local paths, on decoded strings (one backslash is one backslash): a drive
 # path, a user home in either slash style, a UNC share, WSL's share in either
@@ -303,7 +320,7 @@ def check_schema_2(record):
     A backend run records evidence for every observation. The engine names, per endpoint,
     the checks its entries and its positive control went through, skipped ones left out; a
     slot run's one check is its render (apply-template), which its entries record as
-    matched. Mode sanitizer:on goes with the sanitizer requested, and an observation with
+    matched. A mode of SANITIZER_ON goes with the sanitizer requested, and an observation with
     the sanitizer in effect with a positive control that passed on its endpoint. The
     disclosure lists exactly the leaks the evidence gives, in every state: none lists none,
     and public keeps them listed.
@@ -344,7 +361,7 @@ def check_schema_2(record):
     }
     if source != FROM_SLOT_FILE:
         requested = engine["sanitizer"]["requested"]
-        assert isinstance(requested, bool) and (engine["mode"] == "sanitizer:on") is requested
+        assert isinstance(requested, bool) and (engine["mode"] in SANITIZER_ON) is requested
     assert record["disclosure"]["leaks"] == leaks
 
 
@@ -357,10 +374,10 @@ def check_count(source, entry, count, where):
     """Assert an entry holding `count` prompt IDs carries the count its source reports.
 
     A slot's server reports the prompt's length with every answer, and serve with
-    every answer it gave (HTTP 200); the library reports none.
+    every answer it gave (HTTP 200); the library and the render server report none.
     """
     reported = entry["reported_prompt_tokens"]
-    if source == FROM_LIBRARY:
+    if source in UNCOUNTED:
         assert reported is None, where
     elif source == FROM_SERVE_CAPTURE and entry.get("http_status") != 200:
         assert reported in (None, count), where
@@ -373,7 +390,7 @@ def check_prompt_ids(record):
     reports; return how many probe prompts were rebuilt."""
     source = prompt_source(record)
     if record["schema"] != 1:
-        named = None if source == FROM_LIBRARY else "reported_prompt_tokens"
+        named = None if source in UNCOUNTED else "reported_prompt_tokens"
         assert record["engine"]["prompt_ids"]["count"] == named
     rebuilt = 0
     for channel in record["channels"]:
@@ -925,12 +942,48 @@ def test_local_leaves_endpoints_and_relative_folders_alone(text):
 # --- schema 2 records made over the fakes ------------------------------------------
 
 
+def _render_off(tmp_path):
+    """An off run of the render server as vllm-lab makes it: RenderBackend on _build's
+    FakeRender, with the fake helper replaying vLLM's conversion, over the four endpoints."""
+    import _fake_hf_helper as fake  # only these tests need the backend fakes
+    import test_report_cli as made
+    from _build import FakeRender
+
+    helper = HelperClient.start(
+        sys.executable, fake.__file__, tmp_path / "snapshot", os.environ, tmp_path
+    )
+    try:
+        with FakeRender() as server:
+            backend = RenderBackend(
+                Client(server.base_url),
+                helper,
+                mode="off",
+                content_format=server.template.content_format,
+                developer_role=server.template.developer_role,
+                merge_inline_system=False,
+            )
+            return made.backend_run(
+                tmp_path,
+                backend,
+                made.RENDER_RUN,
+                "off",
+                start_checks=lambda texts, forbidden: backend.start_checks(
+                    texts, forbidden=forbidden
+                ),
+            )
+    finally:
+        helper.close()
+
+
 def synthetic_record(tmp_path, kind):
-    """A schema 2 record of `kind`, as run_probe makes it over test_report_cli's fakes."""
+    """A schema 2 record of `kind`, as run_probe makes it over test_report_cli's fakes, or for
+    render-off over FakeRender."""
     import test_report_cli as made  # only these tests need the backend fakes
 
     if kind == "slot":
         return made._result(tmp_path)[0]
+    if kind == "render-off":
+        return _render_off(tmp_path)
     runs = {
         "library-off": (made.LibraryEngine(), ["chat.user", "chat.system"], "off"),
         "library-on": (
@@ -950,7 +1003,9 @@ def synthetic_record(tmp_path, kind):
     return made.backend_run(tmp_path, engine, channels, mode)
 
 
-@pytest.mark.parametrize("kind", ["slot", "library-off", "library-on", "serve-default", "serve-on"])
+@pytest.mark.parametrize(
+    "kind", ["slot", "library-off", "library-on", "serve-default", "serve-on", "render-off"]
+)
 def test_a_new_record_meets_every_rule_a_committed_one_does(tmp_path, kind):
     record = synthetic_record(tmp_path, kind)
     assert record["schema"] == 2
@@ -960,6 +1015,25 @@ def test_a_new_record_meets_every_rule_a_committed_one_does(tmp_path, kind):
     check_negative_control(record)
     assert record["summary"] == overall(record["channels"])
     assert disclosure.publish_refusal(record) is None
+
+
+def test_a_render_record_names_replay_on_every_endpoint_and_no_count(tmp_path):
+    record = synthetic_record(tmp_path, "render-off")
+    endpoints = {channel["endpoint"] for channel in record["channels"]}
+    assert len(endpoints) == 4
+    assert record["engine"]["prompt_ids"] == {
+        "source": FROM_RENDER,
+        "cross_check": {endpoint: [REPLAY] for endpoint in endpoints},
+        "count": None,
+    }
+
+
+def test_the_render_servers_modes_that_ask_go_with_the_sanitizer_requested(tmp_path):
+    record = synthetic_record(tmp_path, "render-off")
+    record["engine"]["sanitizer"]["requested"] = True
+    for mode in ("sanitizer:request", "sanitizer:server"):
+        record["engine"]["mode"] = mode
+        check_schema_2(record)
 
 
 REFERENCE = "https://example.org/advisory"
@@ -1031,6 +1105,14 @@ def _mode_on(record):
     record["engine"]["mode"] = "sanitizer:on"
 
 
+def _mode_request(record):
+    record["engine"]["mode"] = "sanitizer:request"
+
+
+def _mode_server(record):
+    record["engine"]["mode"] = "sanitizer:server"
+
+
 def _sanitizer_requested(record):
     record["engine"]["sanitizer"]["requested"] = True
 
@@ -1079,6 +1161,9 @@ def _a_leak_listed_twice(record):
         ("library-off", _checks_of_an_endpoint_not_probed),
         ("library-off", _mode_on),
         ("library-off", _sanitizer_requested),
+        ("render-off", _mode_request),
+        ("render-off", _mode_server),
+        ("render-off", _sanitizer_requested),
         ("library-on", _sanitizer_request_unknown),
         ("library-on", _no_positive_control),
         ("serve-on", _positive_control_failed),
@@ -1100,6 +1185,9 @@ def _a_leak_listed_twice(record):
         "checks-of-an-endpoint-not-probed",
         "mode-on-without-the-sanitizer",
         "sanitizer-without-mode-on",
+        "mode-request-without-the-sanitizer",
+        "mode-server-without-the-sanitizer",
+        "render-sanitizer-in-mode-off",
         "sanitizer-request-unknown",
         "no-positive-control",
         "positive-control-failed",
@@ -1321,6 +1409,8 @@ def test_an_observation_the_rules_refuse(schema, probe, raw_prompt):
         (FROM_SERVE_CAPTURE, 500, 4, False),
         (FROM_LIBRARY, None, None, True),
         (FROM_LIBRARY, None, 5, False),
+        (FROM_RENDER, 200, None, True),
+        (FROM_RENDER, 200, 5, False),
     ],
 )
 def test_the_count_rule_follows_the_prompt_source(source, status, reported, allowed):
@@ -1338,6 +1428,8 @@ def test_the_count_rule_follows_the_prompt_source(source, status, reported, allo
         (FROM_LIBRARY, None, True),
         (FROM_LIBRARY, "http://127.0.0.1:8790", False),
         (FROM_SERVE_CAPTURE, "http://127.0.0.1:8790", True),
+        (FROM_RENDER, "http://127.0.0.1:8791", True),
+        (FROM_RENDER, None, False),
         (FROM_SLOT_FILE, "http://127.0.0.2:9931", True),
         (FROM_SLOT_FILE, None, False),
         (FROM_SERVE_CAPTURE, "http://localhost:8790", False),
