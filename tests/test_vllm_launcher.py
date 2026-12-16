@@ -579,6 +579,15 @@ def test_a_socket_that_cannot_be_pinned_and_read_trips_the_watch(error):
     ]
 
 
+def test_only_an_fd_whose_link_names_a_socket_is_pinned():
+    # A pin opens and fstats the file, which its filesystem may answer late or with an error:
+    # fake()'s files that are no sockets, /dev/null, a pipe and an anon inode, are never pinned.
+    proc = fake()
+    for task, fd in ((SERVER, "0"), (SERVER, "1"), (CHILD, "0"), (CHILD, "2")):
+        proc.errors[("socket", task, fd)] = PermissionError(errno.EPERM, "pinned a non-socket")
+    assert watching(proc).look() == render.Look([], ["127.0.0.1:8791"])
+
+
 @pytest.mark.parametrize(
     ("protocol", "tcp", "problem"),
     [
@@ -791,7 +800,10 @@ def test_the_start_self_test_refuses_a_socket_pinned_as_anything_but_itself(
     else:
         then = f"socket:[{other}]"
         refusal = f"the watch reads socket 7 as inode {other}, not its own {own_inode}"
-    proc.reads[(threading.get_native_id(), str(fd))] = [then]
+    task = threading.get_native_id()
+    proc.reads[(task, str(fd))] = [then]
+    # The inode, like the protocol, comes from the pin alone: the self-test reads no link.
+    proc.errors[("link", task, str(fd))] = PermissionError(errno.EACCES, "no link is read")
     monkeypatch.setattr(render, "own_sockets", lambda: sockets)
     with pytest.raises(OSError, match=re.escape(refusal)):
         render.prove_protocols(proc)
