@@ -2305,14 +2305,15 @@ http.server.HTTPServer(("127.0.0.1", 8791), Health).serve_forever()
 """
 
 
-def fake_venv(tmp_path):
-    """A venv in `tmp_path` whose vllm runs FAKE_VLLM and whose python is this test's, and the
-    lock beside it. A Python built as a shared library may find libpython only through
-    LD_LIBRARY_PATH, which the server's environment never has: the venv's scripts set it."""
+def fake_venv(tmp_path, server=FAKE_VLLM):
+    """A venv in `tmp_path` whose vllm runs `server`, FAKE_VLLM unless given, and whose python is
+    this test's, and the lock beside it. A Python built as a shared library may find libpython
+    only through LD_LIBRARY_PATH, which the server's environment never has: the venv's scripts
+    set it."""
     folder = tmp_path / "venv" / "bin"
     folder.mkdir(parents=True)
     script = tmp_path / "fake_vllm.py"
-    script.write_text(FAKE_VLLM, encoding="utf-8")
+    script.write_text(server, encoding="utf-8")
     head = "#!/bin/sh\n"
     if "LD_LIBRARY_PATH" in os.environ:
         head += f"export LD_LIBRARY_PATH={shlex.quote(os.environ['LD_LIBRARY_PATH'])}\n"
@@ -2505,3 +2506,252 @@ def test_a_listener_off_127_0_0_1_trips_the_watch_and_kills_the_group(tmp_path, 
     log = [line["line"] for line in lines if line.get("event") == "log"]
     assert all(gone(pid) for pid in logged_pids(log))
     assert s.code == 1
+
+
+# --- orphans, on Linux ---------------------------------------------------------------
+
+# What the fake vllm of the orphan tests runs first, before FAKE_VLLM: a double fork for each
+# entry of config.json's "orphans". The middle process takes a session of its own, forks the
+# orphan and exits, and the server reaps it. The kernel gives an exiting process's children their
+# new parent, here the launcher as the subreaper of what it starts, before it makes the zombie a
+# wait reaps (kernel/exit.c, exit_notify), so the orphan is the launcher's child by then. The
+# server then writes each orphan's PID, its middle's and its start time to config.json's
+# "report", before it serves /health. Each orphan lets go of the server's log pipe and gives its
+# PID once it has blocked SIGUSR1; then a "stay" orphan waits to be killed, an "exit" orphan
+# exits at SIGUSR1, and a "listen" orphan listens on 127.0.0.2 at SIGUSR1 and waits to be killed.
+ORPHANING = """\
+import json
+import os
+import signal
+import socket
+import sys
+
+with open(os.path.join(sys.argv[3], "config.json"), encoding="utf-8") as fh:
+    steer = json.load(fh)
+
+
+def orphan(announce, then):
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)
+    os.close(null)
+    signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
+    os.write(announce, str(os.getpid()).encode("ascii"))
+    os.close(announce)
+    if then != "stay":
+        signal.sigwait([signal.SIGUSR1])
+    if then == "listen":
+        held = socket.socket()
+        held.bind(("127.0.0.2", 0))
+        held.listen()
+    while then != "exit":
+        signal.pause()
+
+
+made = []
+for then in steer.get("orphans", []):
+    read_end, write_end = os.pipe()
+    middle = os.fork()
+    if middle == 0:
+        try:
+            os.close(read_end)
+            os.setsid()
+            if os.fork() == 0:
+                orphan(write_end, then)
+        finally:
+            os._exit(0)
+    os.close(write_end)
+    with os.fdopen(read_end, "rb") as fh:
+        pid = int(fh.read())
+    os.waitpid(middle, 0)
+    with open(f"/proc/{pid}/stat", "rb") as fh:
+        start = int(fh.read().rpartition(b")")[2].split()[19])
+    made.append([pid, middle, start])
+if made:
+    with open(steer["report"], "w", encoding="utf-8") as fh:
+        json.dump(made, fh)
+"""
+REPORT = "orphans.json"
+# The launcher reaps after each look of its watch, one a second: generous, for a loaded VM.
+REAP_TIMEOUT = 15.0
+PIDS_LINE = re.compile(r"pids [0-9]+ [0-9]+")
+
+
+def proc_stat(pid):
+    """/proc/<pid>/stat, read; None once `pid` has no entry."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            return render.parse_stat(fh.read().decode("ascii", errors="replace"))
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def running(pid, start):
+    """True while `pid` is the process that started at `start`, and it has not exited."""
+    found = proc_stat(pid)
+    return found is not None and found.start == start and found.state not in render.DEAD
+
+
+def send_signal(pid, start, sig):
+    """Send `sig` to `pid` through a pidfd opened before its start time is checked."""
+    fd = os.pidfd_open(pid)
+    try:
+        assert running(pid, start), f"process {pid} ended before it was sent {sig.name}"
+        signal.pidfd_send_signal(fd, sig)
+    finally:
+        os.close(fd)
+
+
+def kill_left(started):
+    """SIGKILL each process of `started`, PID to start time, that still runs, through a pidfd
+    opened before its start time is checked; return their PIDs."""
+    left = []
+    for pid, start in started.items():
+        try:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            continue
+        try:
+            if running(pid, start):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+                left.append(pid)
+        finally:
+            os.close(fd)
+    return sorted(left)
+
+
+@contextlib.contextmanager
+def booting(tmp_path, code):
+    """The launcher booted as the lab boots it (Booted), and a dict in which the test notes the
+    processes it learns the launcher started, PID to start time. At the end stdin ends, and the
+    launcher must exit with `code`; the orphans of the server's report are noted too, and any
+    noted process still running is then killed by its PID, which fails the test."""
+    s, started = Booted(tmp_path), {}
+    try:
+        yield s, started
+    finally:
+        s.close()
+        try:
+            exited = s.wait()
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                for pid, _, start in json.loads((tmp_path / REPORT).read_text(encoding="utf-8")):
+                    started.setdefault(pid, start)
+            left = kill_left(started)
+    assert left == [], f"processes ran on after the launcher exited, and were killed: {left}"
+    assert exited == code
+
+
+def adopted(launcher, report, started):
+    """The orphans `report` names, each as (PID, start time), noted in `started`, each found
+    adopted: its PPid in /proc/<pid>/status is the launcher's PID. The server wrote `report`
+    once it had reaped each orphan's middle process, and before it served /health, so before
+    ready."""
+    orphans = []
+    for pid, middle, start in json.loads(report.read_text(encoding="utf-8")):
+        started[pid] = start
+        found = proc_stat(pid)
+        assert found is not None and found.start == start, f"orphan {pid} is gone"
+        # Its middle's session and process group, not the server's: no signal to the server's
+        # group reaches it, and the server's tree holds it only as a child of the launcher.
+        assert (found.session, found.pgrp) == (middle, middle), found
+        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as fh:
+            parent = render.status_field(fh.read(), "PPid")
+        assert parent == str(launcher), f"orphan {pid} has PPid {parent}, not {launcher}"
+        orphans.append((pid, start))
+    return orphans
+
+
+def start_with_orphan(s, tmp_path, then, started):
+    """Start the server with one orphan that does `then` (ORPHANING), note FAKE_VLLM's two
+    processes in `started`, and the orphan, found adopted; return the orphan's PID and start
+    time, and the lines read after ready to find FAKE_VLLM's pids line, if ready's log lacks it."""
+    venv = fake_venv(tmp_path, server=ORPHANING + FAKE_VLLM)
+    said = ask(s, 1, "hello", venv=venv, run_root=str(tmp_path / "runs"), run_id="r1")
+    # The boot script runs the launcher in its own process: the one this test started.
+    assert said["pid"] == s.proc.pid
+    config = {"orphans": [then], "report": str(tmp_path / REPORT)}
+    ask(s, 2, "files", files=encoded({"config.json": json.dumps(config).encode()}))
+    ready = ask(s, 3, "start", mode="off", min_available=0)
+    lines = []
+    while not any(PIDS_LINE.fullmatch(line) for line in logged(ready, lines)):
+        lines.append(s.next())
+        assert lines[-1].get("event") != "end", lines
+    pids = logged_pids(logged(ready, lines))
+    assert pids[0] == ready["pid"]
+    for pid in pids:
+        found = proc_stat(pid)
+        assert found is not None, f"the server's process {pid} is gone at ready"
+        started[pid] = found.start
+    [(orphan, start)] = adopted(said["pid"], tmp_path / REPORT, started)
+    return orphan, start, lines
+
+
+def state_until_gone(pid, start, timeout):
+    """None once `pid`, started at `start`, has no /proc entry, within `timeout` seconds; its
+    state then otherwise. An exited process keeps its entry, State Z, until its parent reaps it."""
+    deadline = time.monotonic() + timeout
+    while True:
+        found = proc_stat(pid)
+        if found is None or found.start != start:
+            return None
+        if time.monotonic() >= deadline:
+            return found.state
+        time.sleep(0.05)
+
+
+@LINUX_ONLY
+@X86_64_ONLY
+def test_an_adopted_orphans_listener_off_127_0_0_1_trips_the_watch_of_its_roots_tree(tmp_path):
+    with booting(tmp_path, 1) as (s, started):
+        with pinging(s, 1.0):
+            orphan, start, lines = start_with_orphan(s, tmp_path, "listen", started)
+        # It listens only now, adopted, and only the server's tree can take it in, as the
+        # launcher's child: the watch must trip and kill it with the server's group.
+        send_signal(orphan, start, signal.SIGUSR1)
+        lines += s.until_end()
+        end = lines[-1]
+        assert (end["why"], end["code"], end["left"]) == ("net", -signal.SIGKILL, []), end
+        listens = re.compile(rf"process {orphan} listens on 127\.0\.0\.2:[0-9]+")
+        assert any(listens.fullmatch(problem) for problem in end["problems"]), end
+        assert [pid for pid, at in started.items() if running(pid, at)] == []
+
+
+@LINUX_ONLY
+@X86_64_ONLY
+def test_an_adopted_orphan_that_exits_while_the_launcher_runs_is_reaped_by_it(tmp_path):
+    with booting(tmp_path, 0) as (s, started):
+        with pinging(s, 1.0):
+            orphan, start, lines = start_with_orphan(s, tmp_path, "exit", started)
+            send_signal(orphan, start, signal.SIGUSR1)
+            # Only its parent can reap it: until the launcher does, its entry stays, State Z.
+            state = state_until_gone(orphan, start, REAP_TIMEOUT)
+            assert state is None, f"orphan {orphan} has State {state} {REAP_TIMEOUT:.0f} s on"
+            assert s.proc.poll() is None, "the launcher ended before the orphan's entry went"
+        s.close()
+        lines += s.until_end()
+        # The end of stdin ended the launcher: it ran on until then.
+        end = lines[-1]
+        assert (end["why"], end["problems"], end["left"]) == ("eof", [], []), end
+
+
+@LINUX_ONLY
+@X86_64_ONLY
+def test_an_adopted_orphan_running_when_stdin_ends_is_stopped_by_its_roots_group(tmp_path):
+    with booting(tmp_path, 0) as (s, started):
+        with pinging(s, 1.0):
+            orphan, start, lines = start_with_orphan(s, tmp_path, "stay", started)
+        assert running(orphan, start)
+        s.close()
+        lines += s.until_end()
+        end = lines[-1]
+        assert (end["why"], end["code"], end["problems"], end["left"]) == (
+            "eof",
+            -signal.SIGTERM,
+            [],
+            [],
+        ), end
+        # Out of the server's process group, the orphan is reached only as a member of the
+        # server's tree: its group signals each member through a pidfd before the end event.
+        assert not running(orphan, start), f"orphan {orphan} runs on after the end event"
+        assert [pid for pid, at in started.items() if running(pid, at)] == []
