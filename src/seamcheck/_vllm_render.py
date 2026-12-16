@@ -10,9 +10,9 @@ Usage: /usr/bin/python3 -I -S <boot> <sha256> <length>, with this file's source 
 makes itself the subreaper of what it starts (become_subreaper); denies io_uring to itself and
 to all it starts, with a seccomp filter on each of its threads that every process it starts
 inherits and none can lift (deny_io_uring), and proves the filter holds (prove_filter); and
-proves on sockets of its own that the watch can read socket protocols (prove_protocols). When
-any of these fails, or the machine is not x86_64, it exits with status 2 and the reason on
-stderr.
+proves on sockets of its own that the watch reads each socket's own inode and protocol
+(prove_protocols). When any of these fails, or the machine is not x86_64, it exits with status
+2 and the reason on stderr.
 
 Protocol, on the rest of stdin and on stdout:
 
@@ -52,17 +52,18 @@ The watch looks every POLL_INTERVAL seconds from hello on, over the trees of the
 and the server (Tree): their processes, the sockets in the fd folders of each one's tasks, and
 /proc/net's tables, which show every distro's sockets. A socket in tcp, tcp6, udp or udp6 must
 keep round 1's loopback rules (net_problems), and one in any other table read (OTHER_TABLES)
-trips the watch. Right after each socket's fd link, the watch reads the protocol sockfs names
-the socket by, and keeps it only when the fd's link, read again, still names that socket:
-AF_UNIX's and AF_NETLINK's stay on the machine, the tables judge the sockets of their own
-protocols, and a socket of any other protocol, such as AF_VSOCK's, which can reach the host,
-trips the watch. So does a look that fails (ruling S3). The watch sees the sockets the trees'
-fd tables hold at each look; the filter keeps io_uring, whose rings can hold sockets no fd table
-shows, from the trees. Not seen: a socket that lives between two looks, one in flight in an
-SCM_RIGHTS message, and one held by a ring made outside the trees and passed in, whose
-submissions need no syscall under SQPOLL. An orphan among what the launcher starts becomes its
-child, as their subreaper: it belongs to the tree of the root started most recently at or
-before it, the only tree that watches and stops it, and the launcher reaps it.
+trips the watch. For each fd whose link names a socket, the watch pins the file the fd holds,
+with an O_PATH open of the fd's /proc path, and reads the socket's inode and the protocol sockfs
+names it by from that one file, so the two always belong to the same socket: AF_UNIX's and
+AF_NETLINK's stay on the machine, the tables judge the sockets of their own protocols, and a
+socket of any other protocol, such as AF_VSOCK's, which can reach the host, trips the watch. So
+does a look that fails (ruling S3). The watch sees the sockets the trees' fd tables hold at each
+look; the filter keeps io_uring, whose rings can hold sockets no fd table shows, from the
+trees. Not seen: a socket that lives between two looks, one in flight in an SCM_RIGHTS message,
+and one held by a ring made outside the trees and passed in, whose submissions need no syscall
+under SQPOLL. An orphan among what the launcher starts becomes its child, as their subreaper:
+it belongs to the tree of the root started most recently at or before it, the only tree that
+watches and stops it, and the launcher reaps it.
 
 The end: {"event": "end", "why", "code", "polls", "problems", "left"}. why is stop, eof (stdin
 ended, or stdout could not be written), heartbeat, net (the watch tripped), exit (the server
@@ -78,7 +79,6 @@ from __future__ import annotations
 import base64
 import contextlib
 import ctypes
-import errno
 import hashlib
 import http.client
 import ipaddress
@@ -98,6 +98,7 @@ import time
 import traceback
 import types
 from collections.abc import Callable, Iterable, Mapping
+from stat import S_ISSOCK
 from typing import IO, Any, NamedTuple, TypeAlias, TypeVar
 
 HOST = "127.0.0.1"
@@ -247,7 +248,7 @@ LOOPBACK = ipaddress.IPv4Address(HOST)
 _ADDRESS = re.compile(r"([0-9A-Fa-f]{8}|[0-9A-Fa-f]{32}):([0-9A-Fa-f]{4})")
 _STATE = re.compile(r"[0-9A-Fa-f]{2}")
 _NUMBER = re.compile(r"[0-9]+")
-_SOCKET = re.compile(r"socket:\[([0-9]+)\]")
+_SOCKET = re.compile(r"socket:\[[0-9]+\]")
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 
 Op = Callable[[dict[str, Any]], dict[str, Any] | None]
@@ -372,14 +373,26 @@ class Proc:
     def link(self, pid: int, task: int, fd: str) -> str:
         return os.readlink(posixpath.join("/proc", str(pid), "task", str(task), "fd", fd))
 
-    def protocol(self, pid: int, task: int, fd: str) -> str:
-        """The name of the protocol of the socket an fd holds, SOCKPROTONAME through the fd's
-        link; a file that is no socket raises OSError (EOPNOTSUPP)."""
+    def pinned_socket(self, pid: int, task: int, fd: str) -> tuple[int, str] | None:
+        """The inode and the protocol's name of the socket an fd holds, both from one pinned
+        file: an O_PATH open of the fd's path follows its link to the file the fd holds at that
+        moment, and pins it, whatever the fd holds next. The inode comes from fstat, the name
+        sockfs gives the socket from SOCKPROTONAME. None for a file that is no socket. The
+        pinned fd is closed whatever happens."""
         if sys.platform != "linux":
             raise OSError(LINUX_ONLY)
         path = posixpath.join("/proc", str(pid), "task", str(task), "fd", fd)
+        pinned = os.open(path, os.O_PATH | os.O_CLOEXEC)
+        try:
+            status = os.fstat(pinned)
+            if not S_ISSOCK(status.st_mode):
+                return None
+            # fgetxattr refuses an O_PATH fd; this thread's /proc link to it leads to the file.
+            name = os.getxattr(f"/proc/thread-self/fd/{pinned}", SOCKPROTONAME)
+        finally:
+            os.close(pinned)
         # The kernel ends the name with a NUL.
-        return os.getxattr(path, SOCKPROTONAME).partition(b"\0")[0].decode("ascii", "replace")
+        return status.st_ino, name.partition(b"\0")[0].decode("ascii", "replace")
 
 
 class Stat(NamedTuple):
@@ -632,7 +645,8 @@ class Tree:
     started no earlier than the root, and than its parent where that is a member (ruling S5: a
     process whose PID was reused stays out). A member that is gone leaves the tree. Every member
     descends from the launcher, so it runs under the launcher's io_uring filter (deny_io_uring):
-    the kernel copies the filter at each fork and clone, and execve keeps it.
+    the kernel copies the filter at each fork and clone, and execve keeps it. The watch reads
+    each member's sockets from files it pins (Proc.pinned_socket).
     """
 
     def __init__(
@@ -709,11 +723,12 @@ class Look(NamedTuple):
 class Watch:
     """The distro watch over `trees`: a look reads their processes, the sockets in the fd
     folders of each one's tasks (a thread may have a file table of its own), each socket's
-    protocol right after its fd's link, and /proc/net's tables, TABLES and OTHER_TABLES, which
-    hold every distro's sockets, so only the trees' inodes count. A socket no fd table holds
-    is not seen: one in flight in an SCM_RIGHTS message, or one held by an io_uring ring, which
-    the trees can make none of (deny_io_uring) but can be passed: a ring made outside them,
-    whose submissions need no syscall under SQPOLL.
+    inode and protocol from the file its fd held when the watch pinned it (Proc.pinned_socket),
+    and /proc/net's tables, TABLES and OTHER_TABLES, which hold every distro's sockets, so only
+    the trees' inodes count. Not seen: a socket that lives between two looks, one in flight in
+    an SCM_RIGHTS message, and one held by a ring made outside the trees and passed in, whose
+    submissions need no syscall under SQPOLL; the trees can make no ring of their own
+    (deny_io_uring).
 
     Whatever net_problems finds trips the watch, as does any of the trees' sockets in
     OTHER_TABLES or of a protocol that protocol_problems finds no rule for, and so does a look
@@ -811,8 +826,10 @@ class Watch:
 
     def _sockets(self, pid: int, task: int, stat: Stat) -> list[Held]:
         """The sockets among the fds of one task of `pid`; none for a task that exits while read.
-        A socket whose fd closes or holds another file, or whose task or process goes, between
-        its link and its protocol is skipped; any other error raises."""
+        Each fd whose link names a socket is pinned (Proc.pinned_socket), and the socket kept is
+        the pinned one, by its own inode and protocol, even when the fd held another socket as
+        its link was read. An fd that is closed or holds a file that is no socket by the pin, or
+        whose task or process goes, is skipped; any other error raises."""
         try:
             fds = self.proc.fds(pid, task)
         except OSError:
@@ -829,11 +846,10 @@ class Watch:
                 if self._task_gone(pid, task, stat):
                     break
                 raise
-            match = _SOCKET.fullmatch(target)
-            if match is None:
+            if _SOCKET.fullmatch(target) is None:
                 continue
             try:
-                protocol = self._protocol(pid, task, fd, target)
+                pinned = self.proc.pinned_socket(pid, task, fd)
             except (FileNotFoundError, ProcessLookupError):
                 continue  # the fd, its task or its process gone since the link was read
             except OSError:
@@ -841,23 +857,10 @@ class Watch:
                 if self._task_gone(pid, task, stat):
                     break
                 raise
-            if protocol is not None:
-                found.append(Held(pid, int(match.group(1)), protocol))
+            if pinned is not None:
+                inode, protocol = pinned
+                found.append(Held(pid, inode, protocol))
         return found
-
-    def _protocol(self, pid: int, task: int, fd: str, target: str) -> str | None:
-        """The protocol of the socket `target` names, read through `fd`; None once the fd holds
-        another file. The kernel resolves the fd anew at each read, and between two the fd may
-        be closed and its number reused, so the name counts only when the link read after it
-        still names the socket."""
-        try:
-            protocol = self.proc.protocol(pid, task, fd)
-        except OSError as exc:
-            # A file that is no socket has no protocol: skipped when it took the socket's fd.
-            if exc.errno == errno.EOPNOTSUPP and self.proc.link(pid, task, fd) != target:
-                return None
-            raise
-        return protocol if self.proc.link(pid, task, fd) == target else None
 
     def _task_gone(self, pid: int, task: int, stat: Stat) -> bool:
         """_gone for the process's own task; for another, true when `pid` names another process
@@ -1122,15 +1125,23 @@ def own_sockets() -> list[OwnSocket]:
 
 
 def check_protocols(proc: Proc, sockets: Iterable[OwnSocket]) -> None:
-    """Read each socket's protocol as the watch reads the trees', through the launcher's own
-    /proc/<pid>/task/<tid>/fd folder. OSError for one that cannot be read, or that reads as a
-    protocol outside its class."""
+    """Read each socket as the watch reads the trees' (Proc.pinned_socket), through the
+    launcher's own /proc/<pid>/task/<tid>/fd folder. OSError for one that cannot be read, that
+    does not read as a socket, that reads as an inode other than its own, or whose protocol is
+    outside its class."""
     pid, task = os.getpid(), threading.get_native_id()
     for own in sockets:
+        fd = own.sock.fileno()
         try:
-            protocol = proc.protocol(pid, task, str(own.sock.fileno()))
+            pinned = proc.pinned_socket(pid, task, str(fd))
         except OSError as exc:
             raise OSError(f"the watch cannot read the protocol of {own.what}: {exc}") from exc
+        if pinned is None:
+            raise OSError(f"the watch does not read {own.what} as a socket")
+        inode, protocol = pinned
+        own_inode = os.fstat(fd).st_ino
+        if inode != own_inode:
+            raise OSError(f"the watch reads {own.what} as inode {inode}, not its own {own_inode}")
         if protocol not in own.allowed:
             raise OSError(f"the watch reads {own.what} as {protocol!r}, outside its class")
 
@@ -1753,8 +1764,9 @@ def main() -> int:
     """Run the launcher on this process's stdin and stdout, once it is the subreaper of what it
     starts, has denied io_uring to itself and to all it starts (deny_io_uring, before it reads a
     request or starts a thread or a process) and proved the filter (prove_filter), and the watch
-    has read its own sockets' protocols (prove_protocols); otherwise exit with status 2, the
-    reason on stderr. It takes no arguments: sys.argv is the boot script's."""
+    has read its own sockets, each as itself and by its protocol, from pinned files
+    (prove_protocols); otherwise exit with status 2, the reason on stderr. It takes no
+    arguments: sys.argv is the boot script's."""
     if sys.platform != "linux":
         print("_vllm_render.py runs inside the lab's Linux distro only", file=sys.stderr)
         return 2

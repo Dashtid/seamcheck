@@ -22,12 +22,14 @@ import queue
 import re
 import shlex
 import signal
+import socket
 import struct
 import subprocess
 import sys
 import threading
 import time
 from datetime import UTC, datetime, timedelta, timezone
+from stat import S_IFIFO, S_IFSOCK
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -131,18 +133,18 @@ class FakeProc(render.Proc):
         self.threads = {}
         # A task ID to its fds' links.
         self.links = {}
-        # A task's fd to what it holds at each read of its link or its protocol, one after
-        # another, the last for good: the kernel resolves the fd anew at each read. None: closed.
+        # A task's fd to what it holds at each read of its link and at each pin, one after
+        # another, the last for good: the kernel resolves the fd anew at each. None: closed.
         self.reads = {}
         # A socket inode to the protocol sockfs names it by: TCP's unless named here.
         self.protocols = {}
         # Keyed by a read's parts, by ("task", pid), by ("fd", task), by ("link", task, fd), by
-        # ("protocol", task, fd) or by "pids".
+        # ("socket", task, fd), the pin, or by "pids".
         self.errors = {}
         # A PID to the stat it has once its fd folder is read: another process's, or None.
         self.exiting = {}
-        # The same, once a socket's protocol is read through its fd.
-        self.exiting_at_protocol = {}
+        # The same, once one of its fds is pinned.
+        self.exiting_at_pin = {}
 
     def add(self, pid, ppid, start, session=SERVER, state="S", fds=(), threads=1):
         self.stats[pid] = stat(pid, ppid, start, session, state, threads=threads)
@@ -188,7 +190,7 @@ class FakeProc(render.Proc):
             del self.stats[pid]
         else:
             self.stats[pid] = replaced
-        raise PermissionError(f"the fd folder of {pid}")
+        raise PermissionError(errno.EACCES, f"the fd folder of {pid}")
 
     def fds(self, pid, task):
         if ("fd", task) in self.errors:
@@ -212,15 +214,17 @@ class FakeProc(render.Proc):
             raise self.errors[("link", task, fd)]
         return self._target(task, fd)
 
-    def protocol(self, pid, task, fd):
-        if ("protocol", task, fd) in self.errors:
-            raise self.errors[("protocol", task, fd)]
-        if pid in self.exiting_at_protocol:
-            self._exit(pid, self.exiting_at_protocol)
+    def pinned_socket(self, pid, task, fd):
+        """The pin: what `fd` holds at this read, its inode and protocol when it is a socket."""
+        if ("socket", task, fd) in self.errors:
+            raise self.errors[("socket", task, fd)]
+        if pid in self.exiting_at_pin:
+            self._exit(pid, self.exiting_at_pin)
         match = re.fullmatch(r"socket:\[([0-9]+)\]", self._target(task, fd))
         if match is None:
-            raise OSError(errno.EOPNOTSUPP, "no socket")
-        return self.protocols.get(int(match.group(1)), "TCP")
+            return None
+        inode = int(match.group(1))
+        return inode, self.protocols.get(inode, "TCP")
 
 
 SERVER_ROW = row("127.0.0.1", 8791, inode=SERVED)
@@ -545,84 +549,167 @@ def test_a_threads_socket_of_another_protocol_trips_the_watch():
 @pytest.mark.parametrize(
     "error", [FileNotFoundError(errno.ENOENT, "gone"), ProcessLookupError(errno.ESRCH, "gone")]
 )
-def test_a_socket_whose_fd_goes_before_its_protocol_is_read_is_skipped(error):
+def test_a_socket_whose_fd_goes_before_it_is_pinned_is_skipped(error):
     proc = holding("AF_VSOCK")
-    proc.errors[("protocol", CHILD, "1")] = error
+    proc.errors[("socket", CHILD, "1")] = error
     assert watching(proc).look() == render.Look([], ["127.0.0.1:8791"])
 
 
-def test_a_process_that_exits_before_its_sockets_protocol_is_read_is_skipped():
+def test_a_process_that_exits_before_its_socket_is_pinned_is_skipped():
     proc = holding("AF_VSOCK")
-    # Its memory let go between the link and the protocol: its fd folder is root's now.
-    proc.exiting_at_protocol[CHILD] = stat(CHILD, SERVER, START + 50, SERVER, "R", vsize=0)
+    # Its memory let go between the link and the pin: its fd folder is root's now (EACCES).
+    proc.exiting_at_pin[CHILD] = stat(CHILD, SERVER, START + 50, SERVER, "R", vsize=0)
     assert watching(proc).look() == render.Look([], ["127.0.0.1:8791"])
 
 
 @pytest.mark.parametrize(
     "error",
-    [PermissionError(errno.EPERM, "not permitted"), OSError(errno.EOPNOTSUPP, "not supported")],
+    [
+        PermissionError(errno.EPERM, "not permitted"),
+        # Denied while the task still runs: the watch cannot tell it from a hidden socket.
+        PermissionError(errno.EACCES, "denied"),
+        OSError(errno.EOPNOTSUPP, "not supported"),
+    ],
 )
-def test_a_protocol_that_cannot_be_read_trips_the_watch(error):
-    # The fd still holds the socket when its link is read again: no other file took it over.
+def test_a_socket_that_cannot_be_pinned_and_read_trips_the_watch(error):
     proc = fake()
-    proc.errors[("protocol", CHILD, "1")] = error
+    proc.errors[("socket", CHILD, "1")] = error
     assert watching(proc).look().problems == [
         f"the network watch could not look: {type(error).__name__}: {error}"
     ]
 
 
-def test_a_name_read_after_the_fd_took_another_socket_waits_for_the_next_look():
-    # Between the link and the name read, fd 1 was closed and its number reused by socket 8000:
-    # the name is 8000's, not HELD's, and the link read again says so.
-    proc = holding("UNIX-STREAM")
-    proc.protocols[8000] = "AF_VSOCK"
+@pytest.mark.parametrize(
+    ("protocol", "tcp", "problem"),
+    [
+        ("AF_VSOCK", [SERVER_ROW], "process 101 has a socket of protocol 'AF_VSOCK'"),
+        # Judged by its table under its own inode.
+        ("TCP", [SERVER_ROW, row(ANY4, 9000, inode=8000)], "process 101 listens on 0.0.0.0:9000"),
+    ],
+)
+def test_a_socket_pinned_after_its_fd_took_another_is_judged_as_itself(protocol, tcp, problem):
+    # Between the link and the pin, fd 1 was closed and its number reused by socket 8000: the
+    # pinned file is 8000's, so the look keeps 8000, by its own inode and protocol.
+    proc = holding("UNIX-STREAM", tcp=tcp)
+    proc.protocols[8000] = protocol
     proc.reads[(CHILD, "1")] = [f"socket:[{HELD}]", "socket:[8000]"]
-    watch = watching(proc)
-    assert watch.look() == render.Look([], ["127.0.0.1:8791"])
-    assert watch.look().problems == ["process 101 has a socket of protocol 'AF_VSOCK'"]
+    assert watching(proc).look().problems == [problem]
 
 
-def test_a_reading_paired_with_the_wrong_socket_hides_no_other():
-    # HELD, an AF_VSOCK socket, is in a thread's own file table too; while that fd is read, it
-    # is closed, reused by TCP socket 8000 and given HELD again, so its reading is TCP's.
+def test_each_fds_socket_is_kept_so_that_none_hides_another():
+    # HELD, an AF_VSOCK socket, is in a thread's own file table too; that fd is closed and its
+    # number reused by TCP socket 8000 between its link and its pin: the look keeps 8000 for
+    # the thread's fd and HELD for the child's.
     proc = holding("AF_VSOCK")
     proc.thread(CHILD, THREAD, START + 60, fds=[f"socket:[{HELD}]"])
-    proc.reads[(THREAD, "0")] = [f"socket:[{HELD}]", "socket:[8000]", f"socket:[{HELD}]"]
+    proc.reads[(THREAD, "0")] = [f"socket:[{HELD}]", "socket:[8000]"]
     assert watching(proc).look().problems == ["process 101 has a socket of protocol 'AF_VSOCK'"]
 
 
 @pytest.mark.parametrize("then", ["/etc/hosts", None])
-def test_a_socket_whose_fd_takes_another_file_before_its_protocol_is_read_is_skipped(then):
-    # getaddrinfo closed its NETLINK socket and opened /etc/hosts at the same fd: the name read
-    # fails with EOPNOTSUPP, and the fd, read again, holds the file or is closed.
+def test_a_socket_whose_fd_takes_another_file_before_it_is_pinned_is_skipped(then):
+    # getaddrinfo closed its NETLINK socket and opened /etc/hosts at the same fd: the pinned
+    # file is no socket, or the fd is closed by the pin.
     proc = holding("NETLINK")
-    proc.reads[(CHILD, "1")] = [f"socket:[{HELD}]", "/etc/hosts", then]
+    proc.reads[(CHILD, "1")] = [f"socket:[{HELD}]", then]
     assert watching(proc).look() == render.Look([], ["127.0.0.1:8791"])
 
 
-class FakeSocket:
-    """A socket of the start's self-test, by its fd alone; it notes that it was closed."""
+# The pin in Linux, at v6.6's line, then v7.3's: an O_PATH open follows the fd's link (fs/proc/
+# base.c, proc_pid_get_link: 1741, 1800), skips may_open, which refuses a socket (fs/namei.c,
+# do_o_path: 3765, 4967), and opens nothing of the file's (fs/open.c, do_dentry_open: 886, 947).
+class FakeOs:
+    """os as Proc.pinned_socket uses it, faked: each open of a path in `files` gives a new fd,
+    for which fstat and getxattr answer as `files` says; each open's flags and each close are
+    noted."""
 
-    def __init__(self, fd):
-        self.fd = fd
+    O_PATH, O_CLOEXEC = 0o10000000, 0o2000000  # Linux's, on x86
+
+    def __init__(self, files):
+        # A path to its file's mode, its inode and the name getxattr gives, or what it raises.
+        self.files = files
+        self.opened = {}
+        self.flags = []
+        self.closed = []
+
+    def open(self, path, flags):
+        self.flags.append(flags)
+        if path not in self.files:
+            raise FileNotFoundError(errno.ENOENT, path)
+        fd = 100 + len(self.opened)
+        self.opened[fd] = path
+        return fd
+
+    def fstat(self, fd):
+        mode, inode, _ = self.files[self.opened[fd]]
+        return SimpleNamespace(st_mode=mode, st_ino=inode)
+
+    def getxattr(self, path, attribute):
+        # fgetxattr refuses an O_PATH fd (fs/file.c, fdget: 1030, 1206), but its /proc link
+        # leads to the socket (fget_task: 939, 1122; fs/proc/fd.c, proc_fd_link: 169, 174), and
+        # sockfs gives its dentry's name, NUL and all (net/socket.c, sockfs_xattr_get: 370, 403).
+        fd = int(path.rpartition("/")[2])
+        assert (path, attribute) == (f"/proc/thread-self/fd/{fd}", "system.sockprotoname")
+        name = self.files[self.opened[fd]][2]
+        if isinstance(name, OSError):
+            raise name
+        return name
+
+    def close(self, fd):
+        self.closed.append(fd)
+
+
+def test_the_pin_reads_one_file_and_closes_it_whatever_happens(monkeypatch):
+    fd_path = "/proc/101/task/201/fd/"
+    files = {
+        f"{fd_path}1": (S_IFSOCK | 0o777, HELD, b"UNIX-STREAM\0"),
+        f"{fd_path}2": (S_IFIFO | 0o600, 7, None),
+        f"{fd_path}3": (S_IFSOCK | 0o777, 8000, OSError(errno.EOPNOTSUPP, "no such name")),
+    }
+    fake_os = FakeOs(files)
+    monkeypatch.setattr(render, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(render, "os", fake_os)
+    proc = render.Proc()
+    assert proc.pinned_socket(CHILD, THREAD, "1") == (HELD, "UNIX-STREAM")
+    assert proc.pinned_socket(CHILD, THREAD, "2") is None
+    with pytest.raises(OSError, match="no such name"):
+        proc.pinned_socket(CHILD, THREAD, "3")
+    with pytest.raises(FileNotFoundError):
+        proc.pinned_socket(CHILD, THREAD, "4")
+    # Each open follows the fd's link (no O_NOFOLLOW), and each pinned fd is closed once.
+    assert fake_os.flags == [FakeOs.O_PATH | FakeOs.O_CLOEXEC] * 4
+    assert fake_os.closed == [100, 101, 102]
+
+
+class FakeSocket:
+    """A socket of the start's self-test, faked by a new file at `path`, open at an fd of this
+    process; it notes that it was closed."""
+
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL)
         self.closed = False
 
     def fileno(self):
         return self.fd
 
     def close(self):
+        if not self.closed:
+            os.close(self.fd)
         self.closed = True
 
 
-def own_fakes(proc, *protocols):
+def own_fakes(proc, folder, *protocols):
     """The self-test's sockets as own_sockets opens them, faked: for each (class, protocol), a
-    socket of this thread's own task in `proc` that reads as `protocol`."""
+    file in `folder` whose fd, in this thread's own task in `proc`, pins as a socket of
+    `protocol` with the file's own inode. Each is named by its place, from 3."""
     task = threading.get_native_id()
     sockets = []
-    for fd, (allowed, protocol) in enumerate(protocols, start=3):
-        proc.links.setdefault(task, {})[str(fd)] = f"socket:[{9100 + fd}]"
-        proc.protocols[9100 + fd] = protocol
-        sockets.append(render.OwnSocket(f"socket {fd}", FakeSocket(fd), allowed))
+    for place, (allowed, protocol) in enumerate(protocols, start=3):
+        sock = FakeSocket(folder / f"socket-{place}")
+        inode = os.fstat(sock.fileno()).st_ino
+        proc.links.setdefault(task, {})[str(sock.fileno())] = f"socket:[{inode}]"
+        proc.protocols[inode] = protocol
+        sockets.append(render.OwnSocket(f"socket {place}", sock, allowed))
     return sockets
 
 
@@ -654,9 +741,11 @@ SELF_TEST_CLASSES = [
         ),
     ],
 )
-def test_the_start_self_test_holds_each_socket_to_its_class(monkeypatch, protocols, refusal):
+def test_the_start_self_test_holds_each_socket_to_its_class(
+    monkeypatch, tmp_path, protocols, refusal
+):
     proc = FakeProc()
-    sockets = own_fakes(proc, *zip(SELF_TEST_CLASSES, protocols, strict=True))
+    sockets = own_fakes(proc, tmp_path, *zip(SELF_TEST_CLASSES, protocols, strict=True))
     monkeypatch.setattr(render, "own_sockets", lambda: sockets)
     if refusal is None:
         render.prove_protocols(proc)
@@ -664,6 +753,9 @@ def test_the_start_self_test_holds_each_socket_to_its_class(monkeypatch, protoco
         with pytest.raises(OSError, match=re.escape(refusal)):
             render.prove_protocols(proc)
     assert all(own.sock.closed for own in sockets)
+
+
+SELF_TEST_NAMES = ["UNIX-STREAM", "UNIX-STREAM", "UNIX", "UNIX", "TCP", "UDP", "NETLINK"]
 
 
 @pytest.mark.parametrize(
@@ -674,49 +766,95 @@ def test_the_start_self_test_holds_each_socket_to_its_class(monkeypatch, protoco
         FileNotFoundError(errno.ENOENT, "gone"),
     ],
 )
-def test_the_start_self_test_refuses_a_protocol_it_cannot_read(monkeypatch, error):
+def test_the_start_self_test_refuses_a_protocol_it_cannot_read(monkeypatch, tmp_path, error):
     proc = FakeProc()
-    names = ["UNIX-STREAM", "UNIX-STREAM", "UNIX", "UNIX", "TCP", "UDP", "NETLINK"]
-    sockets = own_fakes(proc, *zip(SELF_TEST_CLASSES, names, strict=True))
-    proc.errors[("protocol", threading.get_native_id(), "7")] = error
+    sockets = own_fakes(proc, tmp_path, *zip(SELF_TEST_CLASSES, SELF_TEST_NAMES, strict=True))
+    proc.errors[("socket", threading.get_native_id(), str(sockets[4].sock.fileno()))] = error
     monkeypatch.setattr(render, "own_sockets", lambda: sockets)
     with pytest.raises(OSError, match=re.escape(f"the protocol of socket 7: {error}")):
         render.prove_protocols(proc)
     assert all(own.sock.closed for own in sockets)
 
 
+@pytest.mark.parametrize("then", ["/dev/null", "another socket"])
+def test_the_start_self_test_refuses_a_socket_pinned_as_anything_but_itself(
+    monkeypatch, tmp_path, then
+):
+    proc = FakeProc()
+    sockets = own_fakes(proc, tmp_path, *zip(SELF_TEST_CLASSES, SELF_TEST_NAMES, strict=True))
+    fd = sockets[4].sock.fileno()
+    own_inode = os.fstat(fd).st_ino
+    other = max(os.fstat(own.sock.fileno()).st_ino for own in sockets) + 1
+    proc.protocols[other] = "UNIX"
+    if then == "/dev/null":
+        refusal = "the watch does not read socket 7 as a socket"
+    else:
+        then = f"socket:[{other}]"
+        refusal = f"the watch reads socket 7 as inode {other}, not its own {own_inode}"
+    proc.reads[(threading.get_native_id(), str(fd))] = [then]
+    monkeypatch.setattr(render, "own_sockets", lambda: sockets)
+    with pytest.raises(OSError, match=re.escape(refusal)):
+        render.prove_protocols(proc)
+    assert all(own.sock.closed for own in sockets)
+
+
 @pytest.mark.skipif(sys.platform == "linux", reason="the launcher runs on Linux")
-def test_protocols_are_read_on_linux_only():
+def test_sockets_are_pinned_on_linux_only():
     with pytest.raises(OSError, match="Linux only"):
-        render.Proc().protocol(1, 1, "0")
+        render.Proc().pinned_socket(1, 1, "0")
     with pytest.raises(OSError, match="Linux only"):
         render.own_sockets()
 
 
 @LINUX_ONLY
-def test_sockfs_names_real_sockets_by_their_protocols():
+def test_the_pin_reads_real_sockets_by_their_inodes_and_protocols():
     # Linux 5.15 gave AF_UNIX stream sockets a name of their own.
     release = tuple(int(part) for part in re.findall(r"[0-9]+", platform.release())[:2])
     stream = "UNIX-STREAM" if release >= (5, 15) else "UNIX"
     proc, pid, task = render.Proc(), os.getpid(), threading.get_native_id()
+    before = sorted(os.listdir("/proc/thread-self/fd"))
     sockets = render.own_sockets()
     try:
-        names = [proc.protocol(pid, task, str(own.sock.fileno())) for own in sockets]
+        pins = [proc.pinned_socket(pid, task, str(own.sock.fileno())) for own in sockets]
+        inodes = [os.fstat(own.sock.fileno()).st_ino for own in sockets]
     finally:
         for own in sockets:
             own.sock.close()
     assert [own.allowed for own in sockets] == SELF_TEST_CLASSES
-    assert names == [stream, stream, "UNIX", "UNIX", "TCP", "UDP", "NETLINK"]
-    # A file that is no socket has no protocol: a pipe's inode has no xattrs at all.
+    names = [stream, stream, "UNIX", "UNIX", "TCP", "UDP", "NETLINK"]
+    assert pins == list(zip(inodes, names, strict=True))
+    # A file that is no socket: a pipe.
     read_end, write_end = os.pipe()
     try:
-        with pytest.raises(OSError) as raised:
-            proc.protocol(pid, task, str(read_end))
+        assert proc.pinned_socket(pid, task, str(read_end)) is None
     finally:
         os.close(read_end)
         os.close(write_end)
-    assert raised.value.errno == errno.EOPNOTSUPP
+    # Every pinned fd was closed.
+    assert sorted(os.listdir("/proc/thread-self/fd")) == before
     render.prove_protocols(proc)
+
+
+@LINUX_ONLY
+def test_a_pinned_socket_reads_as_itself_once_its_fd_is_closed():
+    proc, pid, task = render.Proc(), os.getpid(), threading.get_native_id()
+    first = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    number, inode = first.fileno(), os.fstat(first.fileno()).st_ino
+    pinned = os.open(f"/proc/{pid}/task/{task}/fd/{number}", os.O_PATH | os.O_CLOEXEC)
+    try:
+        first.close()
+        # Only the pin holds the socket now, and its fd number is free for the next.
+        second = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            assert proc.pinned_socket(pid, task, str(pinned)) == (inode, "UDP")
+            assert proc.pinned_socket(pid, task, str(second.fileno())) == (
+                os.fstat(second.fileno()).st_ino,
+                "TCP",
+            )
+        finally:
+            second.close()
+    finally:
+        os.close(pinned)
 
 
 @LINUX_ONLY
