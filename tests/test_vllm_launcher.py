@@ -1794,6 +1794,89 @@ def test_the_launcher_reaps_its_orphans_and_leaves_its_roots_to_their_groups(mon
     assert reaped == [(101, 5100), (300, 5200)]
 
 
+# What waitid gives, in part, for a child that has exited: _reap reads only that it is not None.
+EXITED = SimpleNamespace(si_pid=300)
+
+
+class FakeWaits:
+    """os as _reap uses it, faked, with Linux's constants (include/uapi/linux/wait.h): waitid
+    answers `exited`, None while the child runs, or raises it; each call is noted."""
+
+    P_PID, WNOHANG, WEXITED, WNOWAIT = 1, 0x00000001, 0x00000004, 0x01000000
+
+    def __init__(self, exited):
+        self.exited = exited
+        self.calls = []
+
+    def waitid(self, idtype, pid, options):
+        self.calls.append(("waitid", idtype, pid, options))
+        if isinstance(self.exited, OSError):
+            raise self.exited
+        return self.exited
+
+    def waitpid(self, pid, options):
+        self.calls.append(("waitpid", pid, options))
+        return pid, 0
+
+
+@pytest.mark.parametrize(
+    ("exited", "start", "reaped"),
+    [
+        (None, 5200, False),
+        (EXITED, 5200, True),
+        # Its PID names another child now, one that has exited: a root, say, its group's to reap.
+        (EXITED, 5300, False),
+        # Reaped between the peek and the check: it has no entry.
+        (EXITED, None, False),
+        (ChildProcessError(errno.ECHILD, "no child"), 5200, False),
+    ],
+    ids=["running", "exited", "pid reused", "no entry", "no child of the launcher's"],
+)
+def test_a_child_is_reaped_only_once_it_has_exited_and_its_start_time_holds(
+    monkeypatch, exited, start, reaped
+):
+    proc = FakeProc()
+    if start is not None:
+        proc.add(300, LAUNCHER, start, session=300, state="S" if exited is None else "Z")
+    waits = FakeWaits(exited)
+    monkeypatch.setattr(render, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(render, "os", waits)
+    render._reap(proc, 300, 5200)
+    # A peek that leaves the child unreaped (WNOWAIT), so that its PID stays its own while its
+    # start time is checked; then the reap, which waits for nothing.
+    flags = FakeWaits.WEXITED | FakeWaits.WNOHANG | FakeWaits.WNOWAIT
+    peek, reap = ("waitid", FakeWaits.P_PID, 300, flags), ("waitpid", 300, FakeWaits.WNOHANG)
+    assert waits.calls == ([peek, reap] if reaped else [peek])
+
+
+def test_a_trips_kill_reaches_the_group_and_each_member_at_once(monkeypatch):
+    proc = FakeProc()
+    proc.add(400, LAUNCHER, 5500, session=400)  # the server
+    proc.add(401, 400, 5600, session=400)
+    proc.add(600, LAUNCHER, 5700, session=600)  # its orphan, out of its process group
+    tree = render.Tree(proc, 400, 5500, foster=LAUNCHER, owner=lambda pid, start: (400, 5500))
+    tree.refresh()
+    sent = []
+    monkeypatch.setattr(render, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(render, "signal", SimpleNamespace(SIGKILL=9))
+    monkeypatch.setattr(render, "_signal_group", lambda pgid, sig: sent.append((pgid, sig)))
+    monkeypatch.setattr(
+        render, "_signal_process", lambda _, pid, start, sig: sent.append((pid, start, sig))
+    )
+    # The server runs: the thread that waits for it waits until the test lets it go.
+    exits = threading.Event()
+    monkeypatch.setattr(render, "_wait_unreaped", lambda pid: exits.wait(60))
+    group = render.Group(SimpleNamespace(pid=400, wait=lambda: -9), tree)
+    try:
+        group.kill()
+    finally:
+        exits.set()
+    assert group.exited.wait(60)
+    # kill() itself, with no stop after it: the group through its ID, which the unreaped server
+    # keeps its own, and each member through a pidfd, the orphan out of the group among them.
+    assert sent == [(400, 9), (400, 5500, 9), (401, 5600, 9), (600, 5700, 9)]
+
+
 @pytest.mark.skipif(sys.platform == "linux", reason="the launcher runs on Linux")
 def test_the_launcher_is_no_subreaper_off_linux():
     with pytest.raises(OSError, match="Linux only"):
