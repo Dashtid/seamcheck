@@ -6,7 +6,10 @@ so that every record's source hash covers it. It needs only the standard library
 __file__, and runs on Linux only.
 
 Usage: /usr/bin/python3 -I -S <boot> <sha256> <length>, with this file's source as the first
-<length> bytes of stdin.
+<length> bytes of stdin. Before it reads a request, the launcher makes itself the subreaper of
+what it starts (become_subreaper) and proves on sockets of its own that the watch can read
+socket protocols (prove_protocols); when either fails, it exits with status 2 and the reason on
+stderr.
 
 Protocol, on the rest of stdin and on stdout:
 
@@ -42,15 +45,24 @@ Ops:
       127.0.0.1:PORT: listeners are its tree's TCP listeners, log the lines it wrote until then.
       Once.
 
+The watch looks every POLL_INTERVAL seconds from hello on, over the trees of the facts script
+and the server (Tree): their processes, the sockets in the fd folders of each one's tasks, and
+/proc/net's tables, which show every distro's sockets. A socket in tcp, tcp6, udp or udp6 must
+keep round 1's loopback rules (net_problems), and one in any other table read (OTHER_TABLES)
+trips the watch. Right after each socket's fd link, the watch reads the protocol sockfs names
+the socket by: AF_UNIX's and AF_NETLINK's stay on the machine, the tables judge the sockets of
+their own protocols, and a socket of any other protocol, such as AF_VSOCK's, which can reach the
+host, trips the watch. So does a look that fails (ruling S3). An orphan among what the launcher
+starts becomes its child, as their subreaper: it belongs to the tree of the root started most
+recently at or before it, the only tree that watches and stops it, and the launcher reaps it.
+
 The end: {"event": "end", "why", "code", "polls", "problems", "left"}. why is stop, eof (stdin
 ended, or stdout could not be written), heartbeat, net (the watch tripped), exit (the server
 exited), signal (SIGTERM, SIGINT or SIGHUP) or error; code is the server's exit status, or null;
 polls counts the watch's looks and problems lists what they found; left names the PIDs still
-running after the stop. Problems name addresses: they go to vllm-lab's terminal, never into a
-record. The stop sends SIGTERM to the server's process group and to each process of its tree,
-and SIGKILL STOP_GRACE seconds later; when the watch trips, SIGKILL at once. The launcher is the
-subreaper of what it starts (become_subreaper): an orphan among them becomes its child, which
-the trees take in and the launcher reaps.
+running after the stop. Problems name addresses and protocols: they go to vllm-lab's terminal,
+never into a record. The stop sends SIGTERM to the server's process group and to each process
+of its tree, and SIGKILL STOP_GRACE seconds later; when the watch trips, SIGKILL at once.
 """
 
 from __future__ import annotations
@@ -160,6 +172,27 @@ TABLES = (*TCP_TABLES, "udp", "udp6")
 # The tables of sockets the server has no use for: UDP-Lite, raw, ping and packet sockets. Any of
 # the trees' inodes in one trips the watch; a table the kernel lacks holds no socket.
 OTHER_TABLES = ("udplite", "udplite6", "raw", "raw6", "icmp", "icmp6", "packet")
+# sockfs names each socket after its protocol's struct proto, and the xattr SOCKPROTONAME of its
+# fd gives that name (net/socket.c). Here, the name of each table's protocol: the table judges
+# such a socket, and one absent from its table has no address and no peer.
+TABLE_PROTOCOLS = {
+    "tcp": "TCP",
+    "tcp6": "TCPv6",
+    "udp": "UDP",
+    "udp6": "UDPv6",
+    "udplite": "UDP-Lite",
+    "udplite6": "UDPLITEv6",
+    "raw": "RAW",
+    "raw6": "RAWv6",
+    "icmp": "PING",
+    "icmp6": "PINGv6",
+    "packet": "PACKET",
+}
+JUDGED_PROTOCOLS = frozenset(TABLE_PROTOCOLS.values())
+# The local-only protocols: AF_UNIX's, whose stream sockets have a name of their own since Linux
+# 5.15, and AF_NETLINK's. A socket of any protocol in neither class trips the watch.
+LOCAL_PROTOCOLS = frozenset({"UNIX", "UNIX-STREAM", "NETLINK"})
+SOCKPROTONAME = "system.sockprotoname"
 # A process that has exited: it holds no files any more.
 DEAD = frozenset({"Z", "X", "x"})
 # prctl's option that makes a process the subreaper of its descendants (linux/prctl.h).
@@ -294,6 +327,15 @@ class Proc:
 
     def link(self, pid: int, task: int, fd: str) -> str:
         return os.readlink(posixpath.join("/proc", str(pid), "task", str(task), "fd", fd))
+
+    def protocol(self, pid: int, task: int, fd: str) -> str:
+        """The name of the protocol of the socket an fd holds, SOCKPROTONAME through the fd's
+        link; a file that is no socket raises OSError (EOPNOTSUPP)."""
+        if sys.platform != "linux":
+            raise OSError(LINUX_ONLY)
+        path = posixpath.join("/proc", str(pid), "task", str(task), "fd", fd)
+        # The kernel ends the name with a NUL.
+        return os.getxattr(path, SOCKPROTONAME).partition(b"\0")[0].decode("ascii", "replace")
 
 
 class Stat(NamedTuple):
@@ -447,6 +489,26 @@ def net_problems(sockets: Iterable[Socket], owners: Mapping[int, int]) -> list[s
     return problems
 
 
+class Held(NamedTuple):
+    """A socket of the trees': the PID whose fd folder showed it, and its protocol's name."""
+
+    pid: int
+    protocol: str
+
+
+def protocol_problems(held: Iterable[Held]) -> list[str]:
+    """What the watched sockets may not be: of a protocol neither local-only (LOCAL_PROTOCOLS)
+    nor of a table the watch reads (JUDGED_PROTOCOLS), such as AF_VSOCK's, which can reach the
+    host, SCTP's or MPTCP's: no rule judges them."""
+    return sorted(
+        {
+            f"process {sock.pid} has a socket of protocol {sock.protocol!r}"
+            for sock in held
+            if sock.protocol not in LOCAL_PROTOCOLS and sock.protocol not in JUDGED_PROTOCOLS
+        }
+    )
+
+
 def listening(sockets: Iterable[Socket], owners: Mapping[int, int]) -> list[str]:
     """The addresses the watched TCP sockets listen on."""
     return sorted(
@@ -517,11 +579,12 @@ def status_bytes(status: str, key: str) -> int:
 class Tree:
     """The processes of one start: the root; every process in its session while the root is
     unreaped, so that the session's ID is still its own; every process whose parent is a
-    member; and with `foster`, the PID of the launcher as their subreaper, every child of the
-    launcher but the processes it started (`is_root`, given a PID and a start time): an orphan
-    it adopted, which a double fork may have taken out of the session. Each started no earlier
-    than the root, and than its parent where that is a member (ruling S5: a process whose PID
-    was reused stays out). A member that is gone leaves the tree.
+    member; and with `foster`, the PID of the launcher as their subreaper, each child of the
+    launcher that `owner` gives this root (`owner` takes a PID and a start time, and names a
+    root by both): an orphan it adopted, which a double fork may have taken out of the session.
+    `owner` alone places a child of the launcher, so that each orphan has one tree. Each member
+    started no earlier than the root, and than its parent where that is a member (ruling S5: a
+    process whose PID was reused stays out). A member that is gone leaves the tree.
     """
 
     def __init__(
@@ -531,13 +594,13 @@ class Tree:
         start: int,
         *,
         foster: int | None = None,
-        is_root: Callable[[int, int], bool] | None = None,
+        owner: Callable[[int, int], tuple[int, int] | None] | None = None,
     ) -> None:
         self.proc = proc
         self.root = root
         self.start = start
         self.foster = foster
-        self.is_root = is_root
+        self.owner = owner
         self._members = {root: start}
         self._lock = threading.Lock()
 
@@ -557,10 +620,12 @@ class Tree:
                     stats[pid] = parse_stat(self.proc.read(str(pid), "stat"))
                 except (FileNotFoundError, ProcessLookupError):
                     continue
+            # `owner` places each child of the launcher, kept or taken in; None for the rest.
+            fostered = {pid: self._fostered(pid, stat) for pid, stat in stats.items()}
             members = {
                 pid: start
                 for pid, start in self._members.items()
-                if pid in stats and stats[pid].start == start
+                if pid in stats and stats[pid].start == start and fostered[pid] is not False
             }
             grew = True
             while grew:
@@ -568,20 +633,24 @@ class Tree:
                 for pid, stat in stats.items():
                     if pid in members or stat.start < self.start:
                         continue
-                    parent = members.get(stat.ppid)
-                    by_parent = parent is not None and stat.start >= parent
-                    in_session = self.root in members and stat.session == self.root
-                    if by_parent or in_session or self._adopted(pid, stat):
+                    joins = fostered[pid]
+                    if joins is None:
+                        parent = members.get(stat.ppid)
+                        by_parent = parent is not None and stat.start >= parent
+                        in_session = self.root in members and stat.session == self.root
+                        joins = by_parent or in_session
+                    if joins:
                         members[pid] = stat.start
                         grew = True
             self._members = members
             return {pid: stats[pid] for pid in members}
 
-    def _adopted(self, pid: int, stat: Stat) -> bool:
-        """True for a child of the launcher, as their subreaper, that it did not start itself."""
-        if self.foster is None or stat.ppid != self.foster:
-            return False
-        return self.is_root is None or not self.is_root(pid, stat.start)
+    def _fostered(self, pid: int, stat: Stat) -> bool | None:
+        """For a child of the launcher, as their subreaper: whether `owner` gives it this root.
+        None for any other process, which its parent and session place."""
+        if self.foster is None or self.owner is None or stat.ppid != self.foster:
+            return None
+        return self.owner(pid, stat.start) == (self.root, self.start)
 
 
 class Look(NamedTuple):
@@ -591,16 +660,16 @@ class Look(NamedTuple):
 
 class Watch:
     """The distro watch over `trees`: a look reads their processes, the sockets in the fd
-    folders of each one's tasks (a thread may have a file table of its own) and /proc/net's
-    tables, TABLES and OTHER_TABLES, which hold every distro's sockets, so only the trees'
-    inodes count.
+    folders of each one's tasks (a thread may have a file table of its own), each socket's
+    protocol right after its fd's link, and /proc/net's tables, TABLES and OTHER_TABLES, which
+    hold every distro's sockets, so only the trees' inodes count.
 
     Whatever net_problems finds trips the watch, as does any of the trees' sockets in
-    OTHER_TABLES, and so does a look that fails: any read or parse error, but for a process or
-    a thread that exits while it is read, or a table the kernel lacks (ruling S3). Every look
-    must also find the launcher's own listener (`own`, its inode) on 127.0.0.1 in
-    /proc/net/tcp, and, once server_listening is set, a listener of the trees on
-    127.0.0.1:PORT.
+    OTHER_TABLES or of a protocol that protocol_problems finds no rule for, and so does a look
+    that fails: any read or parse error, but for a process, a thread or an fd that goes while
+    it is read, or a table the kernel lacks (ruling S3). Every look must also find the
+    launcher's own listener (`own`, its inode) on 127.0.0.1 in /proc/net/tcp, and, once
+    server_listening is set, a listener of the trees on 127.0.0.1:PORT.
     """
 
     def __init__(self, proc: Proc, own: int) -> None:
@@ -624,13 +693,18 @@ class Watch:
                 members: dict[int, Stat] = {}
                 for tree in self.trees:
                     members.update(tree.refresh())
-                owners = self._owners(members)
+                held = self._held(members)
+                owners = {inode: sock.pid for inode, sock in held.items()}
                 sockets = [
                     sock
                     for table in TABLES
                     for sock in parse_table(table, self.proc.read("net", table))
                 ]
-                found = net_problems(sockets, owners) + self._other_sockets(owners)
+                found = (
+                    net_problems(sockets, owners)
+                    + self._other_sockets(owners)
+                    + protocol_problems(held.values())
+                )
                 if not any(_own_listener(sock, self.own) for sock in sockets):
                     found.append(
                         "the network watch could not look: /proc/net/tcp does not show its socket"
@@ -666,11 +740,11 @@ class Watch:
             ]
         return found
 
-    def _owners(self, members: Mapping[int, Stat]) -> dict[int, int]:
-        """Socket inode to PID, from the fd folders of the members' tasks: a thread may have a
-        file table of its own (unshare(CLONE_FILES)), and the threads of a process whose first
+    def _held(self, members: Mapping[int, Stat]) -> dict[int, Held]:
+        """The members' sockets by inode, from the fd folders of their tasks: a thread may have
+        a file table of its own (unshare(CLONE_FILES)), and the threads of a process whose first
         thread exited hold its files."""
-        owners: dict[int, int] = {}
+        held: dict[int, Held] = {}
         for pid, stat in members.items():
             if _exited(stat):
                 continue
@@ -679,31 +753,44 @@ class Watch:
             except (FileNotFoundError, ProcessLookupError):
                 continue  # exited since its stat was read
             for task in tasks:
-                for target in self._targets(pid, task, stat):
-                    match = _SOCKET.fullmatch(target)
-                    if match is not None:
-                        owners[int(match.group(1))] = pid
-        return owners
+                for inode, protocol in self._sockets(pid, task, stat):
+                    held[inode] = Held(pid, protocol)
+        return held
 
-    def _targets(self, pid: int, task: int, stat: Stat) -> list[str]:
-        """What the fds of one task of `pid` name; none for a task that exits while read."""
+    def _sockets(self, pid: int, task: int, stat: Stat) -> list[tuple[int, str]]:
+        """The inode and protocol of each socket among the fds of one task of `pid`; none for a
+        task that exits while read. A socket whose fd closes, or whose task or process goes,
+        between its link and its protocol is skipped; any other error raises."""
         try:
             fds = self.proc.fds(pid, task)
         except OSError:
             if self._task_gone(pid, task, stat):
                 return []
             raise
-        targets: list[str] = []
+        found: list[tuple[int, str]] = []
         for fd in fds:
             try:
-                targets.append(self.proc.link(pid, task, fd))
+                target = self.proc.link(pid, task, fd)
             except FileNotFoundError:
                 continue  # closed since the folder was read
             except OSError:
                 if self._task_gone(pid, task, stat):
                     break
                 raise
-        return targets
+            match = _SOCKET.fullmatch(target)
+            if match is None:
+                continue
+            try:
+                protocol = self.proc.protocol(pid, task, fd)
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # the fd, its task or its process gone since the link was read
+            except OSError:
+                # As for a link: denied once an exiting process's fd folder is root's.
+                if self._task_gone(pid, task, stat):
+                    break
+                raise
+            found.append((int(match.group(1)), protocol))
+        return found
 
     def _task_gone(self, pid: int, task: int, stat: Stat) -> bool:
         """_gone for the process's own task; for another, true when `pid` names another process
@@ -794,6 +881,64 @@ def become_subreaper() -> None:
     if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         errno = ctypes.get_errno()
         raise OSError(errno, f"prctl(PR_SET_CHILD_SUBREAPER) failed: {os.strerror(errno)}")
+
+
+class OwnSocket(NamedTuple):
+    """A socket of the start's self-test: what it is, and the protocols it may read as."""
+
+    what: str
+    sock: socket.socket
+    allowed: frozenset[str]
+
+
+def own_sockets() -> list[OwnSocket]:
+    """The self-test's sockets: a socketpair of each type, TCP and UDP sockets bound to
+    127.0.0.1 and a NETLINK_ROUTE socket. When one cannot be opened, those open are closed."""
+    if sys.platform != "linux":
+        raise OSError(LINUX_ONLY)
+    opened: list[OwnSocket] = []
+    try:
+        for kind, name in ((socket.SOCK_STREAM, "stream"), (socket.SOCK_DGRAM, "datagram")):
+            for end in socket.socketpair(socket.AF_UNIX, kind):
+                opened.append(
+                    OwnSocket(f"an AF_UNIX {name} socketpair's end", end, LOCAL_PROTOCOLS)
+                )
+        for kind, name in ((socket.SOCK_STREAM, "TCP"), (socket.SOCK_DGRAM, "UDP")):
+            sock = socket.socket(socket.AF_INET, kind)
+            opened.append(OwnSocket(f"a {name} socket on {HOST}", sock, JUDGED_PROTOCOLS))
+            sock.bind((HOST, 0))
+        netlink = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+        opened.append(OwnSocket("a NETLINK_ROUTE socket", netlink, LOCAL_PROTOCOLS))
+    except BaseException:
+        for own in opened:
+            own.sock.close()
+        raise
+    return opened
+
+
+def check_protocols(proc: Proc, sockets: Iterable[OwnSocket]) -> None:
+    """Read each socket's protocol as the watch reads the trees', through the launcher's own
+    /proc/<pid>/task/<tid>/fd folder. OSError for one that cannot be read, or that reads as a
+    protocol outside its class."""
+    pid, task = os.getpid(), threading.get_native_id()
+    for own in sockets:
+        try:
+            protocol = proc.protocol(pid, task, str(own.sock.fileno()))
+        except OSError as exc:
+            raise OSError(f"the watch cannot read the protocol of {own.what}: {exc}") from exc
+        if protocol not in own.allowed:
+            raise OSError(f"the watch reads {own.what} as {protocol!r}, outside its class")
+
+
+def prove_protocols(proc: Proc) -> None:
+    """The start's self-test, before any server starts: check_protocols on own_sockets, which
+    are closed after, whatever it finds."""
+    sockets = own_sockets()
+    try:
+        check_protocols(proc, sockets)
+    finally:
+        for own in sockets:
+            own.sock.close()
 
 
 class Group:
@@ -957,8 +1102,9 @@ class Launcher:
         self._groups: list[Group] = []
         self._server: Group | None = None
         self._pump: threading.Thread | None = None
-        # The processes the launcher started, PID to start time. _spawning is held while one
-        # starts, so that no tree takes in a new root as an adopted orphan.
+        # The processes the launcher started, the roots, PID to start time: each orphan is the
+        # tree's of one of them (_owner). _spawning is held while one starts, so that no tree
+        # takes in a new root as an orphan.
         self._roots: dict[int, int] = {}
         self._spawning = threading.Lock()
 
@@ -1249,13 +1395,26 @@ class Launcher:
                 _kill_unreaped(popen)
                 raise
             self._roots[popen.pid] = start
-        tree = Tree(self.proc, popen.pid, start, foster=os.getpid(), is_root=self._is_root)
+        tree = Tree(self.proc, popen.pid, start, foster=os.getpid(), owner=self._owner)
         return Group(popen, tree, on_exit)
 
     def _is_root(self, pid: int, start: int) -> bool:
         """True for a process the launcher started itself; waits while one starts."""
         with self._spawning:
             return self._roots.get(pid) == start
+
+    def _owner(self, pid: int, start: int) -> tuple[int, int] | None:
+        """The root a child of the launcher belongs to, by PID and start time: a root to itself,
+        an orphan to the root registered most recently at or before the orphan's start, and an
+        orphan older than every root to none. Waits while a root starts."""
+        with self._spawning:
+            if self._roots.get(pid) == start:
+                return pid, start
+            owner: tuple[int, int] | None = None
+            for root, root_start in self._roots.items():
+                if root_start <= start and (owner is None or root_start >= owner[1]):
+                    owner = root, root_start
+            return owner
 
     def _reap_adopted(self) -> None:
         """Reap the orphans the trees adopted that have exited, each by its PID and start time;
@@ -1381,13 +1540,15 @@ class Launcher:
 
 
 def main() -> int:
-    """Run the launcher on this process's stdin and stdout. It takes no arguments: sys.argv is
-    the boot script's."""
+    """Run the launcher on this process's stdin and stdout, once it is the subreaper of what it
+    starts and the watch has read its own sockets' protocols (prove_protocols); otherwise exit
+    with status 2, the reason on stderr. It takes no arguments: sys.argv is the boot script's."""
     if sys.platform != "linux":
         print("_vllm_render.py runs inside the lab's Linux distro only", file=sys.stderr)
         return 2
     try:
         become_subreaper()
+        prove_protocols(Proc())
     except OSError as exc:
         print(f"_vllm_render.py: {exc}", file=sys.stderr)
         return 2

@@ -9,6 +9,7 @@ vllm that serves /health.
 
 import base64
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import io
@@ -124,11 +125,15 @@ class FakeProc(render.Proc):
         self.threads = {}
         # A task ID to its fds' links.
         self.links = {}
-        # Keyed by a read's parts, by ("task", pid), by ("fd", task), by ("link", task, fd) or
-        # by "pids".
+        # A socket inode to the protocol sockfs names it by: TCP's unless named here.
+        self.protocols = {}
+        # Keyed by a read's parts, by ("task", pid), by ("fd", task), by ("link", task, fd), by
+        # ("protocol", task, fd) or by "pids".
         self.errors = {}
         # A PID to the stat it has once its fd folder is read: another process's, or None.
         self.exiting = {}
+        # The same, once a socket's protocol is read through its fd.
+        self.exiting_at_protocol = {}
 
     def add(self, pid, ppid, start, session=SERVER, state="S", fds=(), threads=1):
         self.stats[pid] = stat(pid, ppid, start, session, state, threads=threads)
@@ -167,16 +172,20 @@ class FakeProc(render.Proc):
             raise FileNotFoundError(str(pid))
         return [pid, *sorted(self.threads.get(pid, {}))]
 
+    def _exit(self, pid, exiting):
+        """`pid` exits as `exiting` says: its stat replaced, or gone; its fd folder is root's."""
+        replaced = exiting.pop(pid)
+        if replaced is None:
+            del self.stats[pid]
+        else:
+            self.stats[pid] = replaced
+        raise PermissionError(f"the fd folder of {pid}")
+
     def fds(self, pid, task):
         if ("fd", task) in self.errors:
             raise self.errors[("fd", task)]
         if task == pid and pid in self.exiting:
-            replaced = self.exiting.pop(pid)
-            if replaced is None:
-                del self.stats[pid]
-            else:
-                self.stats[pid] = replaced
-            raise PermissionError(f"the fd folder of {pid}")
+            self._exit(pid, self.exiting)
         if pid not in self.stats or (task != pid and task not in self.threads.get(pid, {})):
             raise FileNotFoundError(str(task))
         return list(self.links[task])
@@ -185,6 +194,16 @@ class FakeProc(render.Proc):
         if ("link", task, fd) in self.errors:
             raise self.errors[("link", task, fd)]
         return self.links[task][fd]
+
+    def protocol(self, pid, task, fd):
+        if ("protocol", task, fd) in self.errors:
+            raise self.errors[("protocol", task, fd)]
+        if pid in self.exiting_at_protocol:
+            self._exit(pid, self.exiting_at_protocol)
+        match = re.fullmatch(r"socket:\[([0-9]+)\]", self.links[task][fd])
+        if match is None:
+            raise OSError(errno.EOPNOTSUPP, "no socket")
+        return self.protocols.get(int(match.group(1)), "TCP")
 
 
 SERVER_ROW = row("127.0.0.1", 8791, inode=SERVED)
@@ -407,6 +426,277 @@ def test_a_socket_the_rules_accept_leaves_the_watch_quiet(name, sock):
     assert look_with(name, sock).problems == []
 
 
+# --- socket protocols ----------------------------------------------------------------
+
+# The names sockfs gives sockets, each its struct proto's (net/socket.c, sock_alloc_file), as
+# Linux v6.6 and v7.3 have them; with the table that judges the protocol, LOCAL for one that
+# stays on the machine, and None for one no rule judges.
+LOCAL = "local"
+KERNEL_PROTOCOLS = [
+    # net/unix/af_unix.c: unix_dgram_proto, for datagram and seqpacket sockets, and since Linux
+    # 5.15 unix_stream_proto for stream sockets; before, unix_proto named them all "UNIX".
+    ("UNIX", LOCAL),
+    ("UNIX-STREAM", LOCAL),
+    ("NETLINK", LOCAL),  # net/netlink/af_netlink.c: netlink_proto
+    ("TCP", "tcp"),  # net/ipv4/tcp_ipv4.c: tcp_prot
+    ("TCPv6", "tcp6"),  # net/ipv6/tcp_ipv6.c: tcpv6_prot
+    ("UDP", "udp"),  # net/ipv4/udp.c: udp_prot
+    ("UDPv6", "udp6"),  # net/ipv6/udp.c: udpv6_prot
+    # net/ipv4/udplite.c and net/ipv6/udplite.c, which Linux 7.1 removed.
+    ("UDP-Lite", "udplite"),
+    ("UDPLITEv6", "udplite6"),
+    ("RAW", "raw"),  # net/ipv4/raw.c: raw_prot
+    ("RAWv6", "raw6"),  # net/ipv6/raw.c: rawv6_prot
+    ("PING", "icmp"),  # net/ipv4/ping.c: ping_prot
+    ("PINGv6", "icmp6"),  # net/ipv6/ping.c: pingv6_prot
+    ("PACKET", "packet"),  # net/packet/af_packet.c: packet_proto
+    ("AF_VSOCK", None),  # net/vmw_vsock/af_vsock.c: vsock_proto
+    ("SCTP", None),  # net/sctp/socket.c: sctp_prot
+    ("SCTPv6", None),  # net/sctp/socket.c: sctpv6_prot
+    ("MPTCP", None),  # net/mptcp/protocol.c: mptcp_prot
+    ("MPTCPv6", None),  # net/mptcp/protocol.c: mptcp_v6_prot, named in mptcp_proto_v6_init
+    ("", None),  # net/socket.c: a socket that had no sock when its file was made
+]
+
+
+def holding(protocol, **tables):
+    """fake(**tables), the child's socket HELD of `protocol`."""
+    proc = fake(**tables)
+    proc.protocols[HELD] = protocol
+    return proc
+
+
+def test_the_kernels_protocols_fall_in_their_classes():
+    assert render.LOCAL_PROTOCOLS == {name for name, where in KERNEL_PROTOCOLS if where == LOCAL}
+    assert render.TABLE_PROTOCOLS == {
+        where: name for name, where in KERNEL_PROTOCOLS if where not in (LOCAL, None)
+    }
+    assert set(render.TABLE_PROTOCOLS) == {*render.TABLES, *render.OTHER_TABLES}
+    held = [render.Held(CHILD, name) for name, _ in KERNEL_PROTOCOLS]
+    assert render.protocol_problems(held) == sorted(
+        f"process 101 has a socket of protocol {name!r}"
+        for name, where in KERNEL_PROTOCOLS
+        if where is None
+    )
+
+
+@pytest.mark.parametrize("protocol", sorted(render.LOCAL_PROTOCOLS))
+def test_a_local_only_socket_leaves_the_watch_quiet(protocol):
+    assert watching(holding(protocol)).look() == render.Look([], ["127.0.0.1:8791"])
+
+
+@pytest.mark.parametrize(
+    ("name", "problem"),
+    [
+        ("tcp", "process 101 listens on 0.0.0.0:9000"),
+        ("tcp6", "process 101 listens on [::]:9000"),
+        ("udp", "process 101 has a UDP socket on 0.0.0.0:9000"),
+        ("udp6", "process 101 has a UDP socket on [::]:9000"),
+        *((name, f"process 101 has a socket in /proc/net/{name}") for name in render.OTHER_TABLES),
+    ],
+)
+def test_a_socket_of_a_tables_protocol_is_judged_by_its_table(name, problem):
+    protocol = render.TABLE_PROTOCOLS[name]
+    # Absent from its table, the socket has no address and no peer yet: nothing to judge.
+    assert watching(holding(protocol)).look().problems == []
+    if name in render.OTHER_TABLES:
+        proc = holding(protocol)
+        proc.files[("net", name)] = other_table(name, HELD)
+    else:
+        unspecified = ANY6 if name.endswith("6") else ANY4
+        tables = {"tcp": [SERVER_ROW]}
+        tables.setdefault(name, []).append(row(unspecified, 9000, state=CLOSE, inode=HELD))
+        proc = holding(protocol, **tables)
+    assert watching(proc).look().problems == [problem]
+
+
+@pytest.mark.parametrize("protocol", [name for name, where in KERNEL_PROTOCOLS if where is None])
+def test_a_socket_of_any_other_protocol_trips_the_watch(protocol):
+    assert watching(holding(protocol)).look().problems == [
+        f"process 101 has a socket of protocol {protocol!r}"
+    ]
+
+
+def test_a_threads_socket_of_another_protocol_trips_the_watch():
+    # In the thread's own file table only (unshare(CLONE_FILES)).
+    proc = fake()
+    proc.thread(CHILD, THREAD, START + 60, fds=["socket:[8000]"])
+    proc.protocols[8000] = "AF_VSOCK"
+    assert watching(proc).look().problems == ["process 101 has a socket of protocol 'AF_VSOCK'"]
+
+
+@pytest.mark.parametrize(
+    "error", [FileNotFoundError(errno.ENOENT, "gone"), ProcessLookupError(errno.ESRCH, "gone")]
+)
+def test_a_socket_whose_fd_goes_before_its_protocol_is_read_is_skipped(error):
+    proc = holding("AF_VSOCK")
+    proc.errors[("protocol", CHILD, "1")] = error
+    assert watching(proc).look() == render.Look([], ["127.0.0.1:8791"])
+
+
+def test_a_process_that_exits_before_its_sockets_protocol_is_read_is_skipped():
+    proc = holding("AF_VSOCK")
+    # Its memory let go between the link and the protocol: its fd folder is root's now.
+    proc.exiting_at_protocol[CHILD] = stat(CHILD, SERVER, START + 50, SERVER, "R", vsize=0)
+    assert watching(proc).look() == render.Look([], ["127.0.0.1:8791"])
+
+
+@pytest.mark.parametrize(
+    "error",
+    [PermissionError(errno.EPERM, "not permitted"), OSError(errno.EOPNOTSUPP, "not supported")],
+)
+def test_a_protocol_that_cannot_be_read_trips_the_watch(error):
+    proc = fake()
+    proc.errors[("protocol", CHILD, "1")] = error
+    assert watching(proc).look().problems == [
+        f"the network watch could not look: {type(error).__name__}: {error}"
+    ]
+
+
+class FakeSocket:
+    """A socket of the start's self-test, by its fd alone; it notes that it was closed."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        self.closed = False
+
+    def fileno(self):
+        return self.fd
+
+    def close(self):
+        self.closed = True
+
+
+def own_fakes(proc, *protocols):
+    """The self-test's sockets as own_sockets opens them, faked: for each (class, protocol), a
+    socket of this thread's own task in `proc` that reads as `protocol`."""
+    task = threading.get_native_id()
+    sockets = []
+    for fd, (allowed, protocol) in enumerate(protocols, start=3):
+        proc.links.setdefault(task, {})[str(fd)] = f"socket:[{9100 + fd}]"
+        proc.protocols[9100 + fd] = protocol
+        sockets.append(render.OwnSocket(f"socket {fd}", FakeSocket(fd), allowed))
+    return sockets
+
+
+# own_sockets' classes, in its order: a stream socketpair, a datagram one, TCP, UDP and netlink.
+SELF_TEST_CLASSES = [
+    *[render.LOCAL_PROTOCOLS] * 4,
+    *[render.JUDGED_PROTOCOLS] * 2,
+    render.LOCAL_PROTOCOLS,
+]
+
+
+@pytest.mark.parametrize(
+    ("protocols", "refusal"),
+    [
+        (["UNIX-STREAM", "UNIX-STREAM", "UNIX", "UNIX", "TCP", "UDP", "NETLINK"], None),
+        # Before Linux 5.15, every AF_UNIX socket was "UNIX".
+        (["UNIX", "UNIX", "UNIX", "UNIX", "TCP", "UDP", "NETLINK"], None),
+        (
+            ["UNIX-STREAM", "UNIX-STREAM", "UNIX", "UNIX", "UNIX", "UDP", "NETLINK"],
+            "the watch reads socket 7 as 'UNIX', outside its class",
+        ),
+        (
+            ["UNIX-STREAM", "UNIX-STREAM", "UNIX", "UNIX", "TCP", "UDP", "AF_VSOCK"],
+            "the watch reads socket 9 as 'AF_VSOCK', outside its class",
+        ),
+        (
+            ["", "UNIX-STREAM", "UNIX", "UNIX", "TCP", "UDP", "NETLINK"],
+            "the watch reads socket 3 as '', outside its class",
+        ),
+    ],
+)
+def test_the_start_self_test_holds_each_socket_to_its_class(monkeypatch, protocols, refusal):
+    proc = FakeProc()
+    sockets = own_fakes(proc, *zip(SELF_TEST_CLASSES, protocols, strict=True))
+    monkeypatch.setattr(render, "own_sockets", lambda: sockets)
+    if refusal is None:
+        render.prove_protocols(proc)
+    else:
+        with pytest.raises(OSError, match=re.escape(refusal)):
+            render.prove_protocols(proc)
+    assert all(own.sock.closed for own in sockets)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PermissionError(errno.EPERM, "not permitted"),
+        OSError(errno.EOPNOTSUPP, "not supported"),
+        FileNotFoundError(errno.ENOENT, "gone"),
+    ],
+)
+def test_the_start_self_test_refuses_a_protocol_it_cannot_read(monkeypatch, error):
+    proc = FakeProc()
+    names = ["UNIX-STREAM", "UNIX-STREAM", "UNIX", "UNIX", "TCP", "UDP", "NETLINK"]
+    sockets = own_fakes(proc, *zip(SELF_TEST_CLASSES, names, strict=True))
+    proc.errors[("protocol", threading.get_native_id(), "7")] = error
+    monkeypatch.setattr(render, "own_sockets", lambda: sockets)
+    with pytest.raises(OSError, match=re.escape(f"the protocol of socket 7: {error}")):
+        render.prove_protocols(proc)
+    assert all(own.sock.closed for own in sockets)
+
+
+@pytest.mark.skipif(sys.platform == "linux", reason="the launcher runs on Linux")
+def test_protocols_are_read_on_linux_only():
+    with pytest.raises(OSError, match="Linux only"):
+        render.Proc().protocol(1, 1, "0")
+    with pytest.raises(OSError, match="Linux only"):
+        render.own_sockets()
+
+
+@LINUX_ONLY
+def test_sockfs_names_real_sockets_by_their_protocols():
+    # Linux 5.15 gave AF_UNIX stream sockets a name of their own.
+    release = tuple(int(part) for part in re.findall(r"[0-9]+", platform.release())[:2])
+    stream = "UNIX-STREAM" if release >= (5, 15) else "UNIX"
+    proc, pid, task = render.Proc(), os.getpid(), threading.get_native_id()
+    sockets = render.own_sockets()
+    try:
+        names = [proc.protocol(pid, task, str(own.sock.fileno())) for own in sockets]
+    finally:
+        for own in sockets:
+            own.sock.close()
+    assert [own.allowed for own in sockets] == SELF_TEST_CLASSES
+    assert names == [stream, stream, "UNIX", "UNIX", "TCP", "UDP", "NETLINK"]
+    # A file that is no socket has no protocol: a pipe's inode has no xattrs at all.
+    read_end, write_end = os.pipe()
+    try:
+        with pytest.raises(OSError) as raised:
+            proc.protocol(pid, task, str(read_end))
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+    assert raised.value.errno == errno.EOPNOTSUPP
+    render.prove_protocols(proc)
+
+
+@LINUX_ONLY
+def test_the_launcher_exits_2_when_its_self_test_fails():
+    # In a process of its own: main() makes the process a subreaper.
+    path = str(SRC / "_vllm_render.py")
+    script = (
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('launcher', {path!r})\n"
+        "launcher = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(launcher)\n"
+        "def refuse(proc):\n"
+        "    raise OSError('the watch reads socket 7 as UNIX, outside its class')\n"
+        "launcher.prove_protocols = refuse\n"
+        "sys.exit(launcher.main())\n"
+    )
+    out = subprocess.run(  # noqa: S603 - this test's own Python, fixed arguments
+        [sys.executable, "-I", "-c", script],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert out.returncode == 2
+    assert out.stderr == b"_vllm_render.py: the watch reads socket 7 as UNIX, outside its class\n"
+
+
 # --- the watch -----------------------------------------------------------------------
 
 
@@ -605,36 +895,94 @@ def test_the_tree_takes_in_the_session_and_what_started_after_the_root():
 
 
 def adopting(proc, roots):
-    """The tree of root 100, started at 5000, under the launcher as subreaper; `roots` holds the
-    PIDs and start times of the processes the launcher started."""
-    return render.Tree(
-        proc, 100, 5000, foster=LAUNCHER, is_root=lambda pid, start: (pid, start) in roots
-    )
+    """The trees of `roots`, PID to start time in the order the launcher started them, under the
+    launcher as their subreaper, which places each orphan by its own rule (_owner)."""
+    launcher = render.Launcher(io.BytesIO(), io.BytesIO(), proc=proc)
+    launcher._roots.update(roots)
+    return {
+        root: render.Tree(proc, root, start, foster=LAUNCHER, owner=launcher._owner)
+        for root, start in roots.items()
+    }
 
 
-def test_the_tree_adopts_the_orphans_the_launcher_reaps_for_it():
+def test_each_orphan_joins_the_tree_of_the_last_root_started_at_or_before_it():
     proc = FakeProc()
-    proc.add(100, LAUNCHER, 5000)
+    proc.add(100, LAUNCHER, 5000)  # the facts script
     proc.add(101, 100, 5100)
     # A double fork between two looks: the middle process is gone, and the orphan, in a session
     # of its own, has the launcher as its parent; the orphan's child joins through it.
     proc.add(300, LAUNCHER, 5200, session=300)
     proc.add(301, 300, 5300, session=300)
-    proc.add(302, LAUNCHER, 4000, session=302)  # older than the root
+    proc.add(302, LAUNCHER, 4000, session=302)  # older than every root
     proc.add(303, 1, 5400, session=303)  # another subreaper's orphan: init's
-    proc.add(400, LAUNCHER, 5500, session=400)  # another process the launcher started
-    proc.add(500, LAUNCHER, 5600, session=500)  # an orphan with the PID of an older root
-    roots = {(100, 5000), (400, 5500), (500, 4500)}
-    assert set(adopting(proc, roots).refresh()) == {100, 101, 300, 301, 500}
+    proc.add(400, LAUNCHER, 5500, session=400)  # the server
+    proc.add(500, LAUNCHER, 5500, session=500)  # an orphan of the server's own tick
+    proc.add(600, LAUNCHER, 5600, session=600)
+    trees = adopting(proc, {100: 5000, 400: 5500})
+    # 300 started between the roots, so it is the facts script's; 500 and 600 the server's.
+    assert set(trees[100].refresh()) == {100, 101, 300, 301}
+    assert set(trees[400].refresh()) == {400, 500, 600}
     # Without the launcher as their subreaper, no orphan is taken in.
     assert set(render.Tree(proc, 100, 5000).refresh()) == {100, 101}
+
+
+def test_an_orphan_with_a_reaped_roots_pid_is_no_root():
+    proc = FakeProc()
+    proc.add(400, LAUNCHER, 5500, session=400)
+    # The facts script, 100, is reaped, and an orphan of the server's has its PID.
+    proc.add(100, LAUNCHER, 5700, session=700)
+    trees = adopting(proc, {100: 5000, 400: 5500})
+    assert trees[100].refresh() == {}
+    assert set(trees[400].refresh()) == {100, 400}
+
+
+class Stopping:
+    """A group whose processes outlive the stop: stop notes the grace it was given and the
+    members it stopped, and returns them as still running."""
+
+    code = None
+
+    def __init__(self, tree):
+        self.tree = tree
+        self.stops = []
+
+    def stop(self, grace, hurry):
+        running = sorted(self.tree.refresh())
+        self.stops.append((grace, running))
+        return running
+
+
+def test_each_orphan_is_stopped_once_by_its_own_roots_group(monkeypatch):
+    proc = FakeProc()
+    # The facts script, 100, is reaped; an orphan it left runs on.
+    proc.add(300, LAUNCHER, 5200, session=300)
+    proc.add(400, LAUNCHER, 5500, session=400)  # the server
+    proc.add(401, 400, 5600, session=400)
+    proc.add(600, LAUNCHER, 5700, session=600)  # the server's daemon, by a double fork
+    out = io.BytesIO()
+    launcher = render.Launcher(io.BytesIO(), out, proc=proc, grace=7.0)
+    launcher._roots.update({100: 5000, 400: 5500})
+    facts_group, server = (
+        Stopping(render.Tree(proc, root, start, foster=LAUNCHER, owner=launcher._owner))
+        for root, start in launcher._roots.items()
+    )
+    launcher._groups += [facts_group, server]
+    launcher._server = server
+    launcher._why = "stop"
+    monkeypatch.setattr(render, "_reap", lambda proc, pid, start: None)
+    assert launcher._finish() == 1
+    end = json.loads(out.getvalue().splitlines()[-1])
+    assert (end["why"], end["left"]) == ("stop", [300, 400, 401, 600])
+    # The facts script's group, stopped first and with no grace, holds none of the server's.
+    assert facts_group.stops == [(0.0, [300])]
+    assert server.stops == [(7.0, [400, 401, 600])]
 
 
 def test_an_orphan_the_launcher_adopted_joins_the_watch():
     proc = fake(tcp=[SERVER_ROW, row(ANY4, 9000, inode=8000)])
     watch = render.Watch(proc, OWN)
     watch.trees = (
-        render.Tree(proc, SERVER, START, foster=LAUNCHER, is_root=lambda pid, start: False),
+        render.Tree(proc, SERVER, START, foster=LAUNCHER, owner=lambda pid, start: (SERVER, START)),
     )
     # A double fork's orphan in a session of its own, reparented to init: out of the tree.
     proc.add(300, 1, START + 100, session=300, fds=["socket:[8000]"])
@@ -651,7 +999,7 @@ def test_the_launcher_reaps_its_orphans_and_leaves_its_roots_to_their_groups(mon
     proc.add(300, LAUNCHER, 5200, session=300)
     launcher = render.Launcher(io.BytesIO(), io.BytesIO(), proc=proc)
     launcher._roots[100] = 5000
-    tree = render.Tree(proc, 100, 5000, foster=LAUNCHER, is_root=launcher._is_root)
+    tree = render.Tree(proc, 100, 5000, foster=LAUNCHER, owner=launcher._owner)
     tree.refresh()
     launcher._groups.append(SimpleNamespace(tree=tree))
     reaped = []
