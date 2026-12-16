@@ -2575,6 +2575,8 @@ REPORT = "orphans.json"
 # The launcher reaps after each look of its watch, one a second: generous, for a loaded VM.
 REAP_TIMEOUT = 15.0
 PIDS_LINE = re.compile(r"pids [0-9]+ [0-9]+")
+# FAKE_VLLM logs its pids line before it serves /health: in ready's log, or soon after ready.
+PIDS_TIMEOUT = 60.0
 
 
 def proc_stat(pid):
@@ -2673,8 +2675,11 @@ def start_with_orphan(s, tmp_path, then, started):
     config = {"orphans": [then], "report": str(tmp_path / REPORT)}
     ask(s, 2, "files", files=encoded({"config.json": json.dumps(config).encode()}))
     ready = ask(s, 3, "start", mode="off", min_available=0)
-    lines = []
+    # The pings keep the launcher running and its memory events come every 5 s, so no read
+    # times out: the deadline bounds the wait.
+    lines, deadline = [], time.monotonic() + PIDS_TIMEOUT
     while not any(PIDS_LINE.fullmatch(line) for line in logged(ready, lines)):
+        assert time.monotonic() < deadline, f"no pids line {PIDS_TIMEOUT:.0f} s on: {lines}"
         lines.append(s.next())
         assert lines[-1].get("event") != "end", lines
     pids = logged_pids(logged(ready, lines))
