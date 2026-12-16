@@ -2594,6 +2594,14 @@ def running(pid, start):
     return found is not None and found.start == start and found.state not in render.DEAD
 
 
+def ignores(pid, sig):
+    """True when `pid` ignores `sig`: SigIgn in /proc/<pid>/status, a mask in hex, has bit
+    sig - 1 (fs/proc/array.c, render_sigset_t)."""
+    with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as fh:
+        mask = int(render.status_field(fh.read(), "SigIgn"), 16)
+    return bool(mask >> (sig - 1) & 1)
+
+
 def send_signal(pid, start, sig):
     """Send `sig` to `pid` through a pidfd opened before its start time is checked."""
     fd = os.pidfd_open(pid)
@@ -2672,6 +2680,11 @@ def start_with_orphan(s, tmp_path, then, started):
     said = ask(s, 1, "hello", venv=venv, run_root=str(tmp_path / "runs"), run_id="r1")
     # The boot script runs the launcher in its own process: the one this test started.
     assert said["pid"] == s.proc.pid
+    # A launcher that ignores SIGCHLD, as it would when its starter did (an ignored signal stays
+    # ignored across fork and execve), has the kernel reap its children for it (kernel/signal.c,
+    # do_notify_parent): an orphan's entry would go without its reap, and the server's exit
+    # status would read as 0.
+    assert not ignores(said["pid"], signal.SIGCHLD), "the launcher runs with SIGCHLD ignored"
     config = {"orphans": [then], "report": str(tmp_path / REPORT)}
     ask(s, 2, "files", files=encoded({"config.json": json.dumps(config).encode()}))
     ready = ask(s, 3, "start", mode="off", min_available=0)
@@ -2735,9 +2748,15 @@ def test_an_adopted_orphan_that_exits_while_the_launcher_runs_is_reaped_by_it(tm
             assert s.proc.poll() is None, "the launcher ended before the orphan's entry went"
         s.close()
         lines += s.until_end()
-        # The end of stdin ended the launcher: it ran on until then.
+        # The end of stdin ended the launcher: it ran on until then. The server's status is its
+        # group's SIGTERM: had the kernel reaped the launcher's children itself, it would read 0.
         end = lines[-1]
-        assert (end["why"], end["problems"], end["left"]) == ("eof", [], []), end
+        assert (end["why"], end["code"], end["problems"], end["left"]) == (
+            "eof",
+            -signal.SIGTERM,
+            [],
+            [],
+        ), end
 
 
 @LINUX_ONLY
