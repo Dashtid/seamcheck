@@ -1721,6 +1721,30 @@ def test_start_refuses_while_a_process_of_the_facts_script_runs(monkeypatch):
         launcher.start(request)
 
 
+def test_start_refuses_below_min_available_bytes_of_memavailable(monkeypatch):
+    launcher = render.Launcher(io.BytesIO(), io.BytesIO(), proc=FakeProc())
+    launcher._run, launcher._venv = RUN, VENV
+    launcher._watch = render.Watch(launcher.proc, OWN)
+
+    def spawn(*args):
+        raise render.LauncherError("spawned")
+
+    monkeypatch.setattr(launcher, "_spawn", spawn)
+    available = 4000000 * 1024  # FakeProc's MemAvailable
+    request = {"id": 4, "op": "start", "mode": "off"}
+    below = f"the VM has {available} bytes available, below {available + 1}"
+    with pytest.raises(render.LauncherError, match=re.escape(below)):
+        launcher.start(request | {"min_available": available + 1})
+    # At exactly min_available bytes, start goes on to start the server.
+    with pytest.raises(render.LauncherError, match="spawned"):
+        launcher.start(request | {"min_available": available})
+    # vllm-lab's threshold must come as a JSON integer, never negative.
+    with pytest.raises(render.BadRequest, match="min_available must not be negative"):
+        launcher.start(request | {"min_available": -1})
+    with pytest.raises(render.BadRequest, match="min_available must be an integer"):
+        launcher.start(request | {"min_available": float(available)})
+
+
 class Stopping:
     """A group whose processes outlive the stop: stop notes the grace it was given and the
     members it stopped, and returns them as still running."""

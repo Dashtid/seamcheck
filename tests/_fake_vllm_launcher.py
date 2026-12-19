@@ -204,7 +204,8 @@ class FakeLauncher:
     def start(self, request: dict[str, Any]) -> dict[str, Any]:
         if self.args.start_error:
             raise Refused(self.args.start_error)
-        floor = request["min_available"]
+        # As the launcher reads it: a min_available that is not an integer is refused.
+        floor = self.launcher.argument(request, "min_available", int)
         if self.args.available < floor:
             raise Refused(f"the VM has {self.args.available} bytes available, below {floor}")
         mode = request["mode"]
