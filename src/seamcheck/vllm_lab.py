@@ -74,8 +74,10 @@ VERIFIED_VLLM = "0.35.0"
 VLLM_VERSIONS = (VERIFIED_VLLM, f"{VERIFIED_VLLM}+cpu")
 # The libraries that render a template, which the server and the helper must share.
 SHARED_LIBRARIES = ("transformers", "tokenizers", "jinja2")
-# The VM's MemAvailable the server starts with, and the floor below which a run stops.
-VM_MIN_AVAILABLE = int(2.5 * 2**30)
+# The VM's MemAvailable the server starts with: the server's measured peak (VmHWM summed over its
+# processes, with Qwen3-0.6B's tokenizer and no weights) plus 1 GiB, rounded up to a quarter GiB.
+VM_MIN_AVAILABLE = int(2.25 * 2**30)
+# The VM's MemAvailable below which a run stops.
 VM_FLOOR = 512 * 2**20
 STARTED_BY = "seamcheck vllm-lab"
 RUNTIME = "linux, WSL2 distro"
