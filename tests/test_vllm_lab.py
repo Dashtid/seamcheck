@@ -1119,8 +1119,17 @@ def test_an_access_line_from_any_client_but_127_0_0_1_counts_against_the_run(cli
         'INFO:     10.0.0.5:40010 - "get /x?a="b" HTTP/1.0" 599 ',
         'INFO:     10.0.0.5:40010 - "PRI * HTTP/2" 200 OK',
         'INFO:     10.0.0.5:40010 - "M-SEARCH /\xa0 HTTP/1.1" 405 Method Not Allowed',
+        # uvicorn logs a WebSocket handshake by the same prefix, not by its access logger.
+        'INFO:     10.0.0.5:40010 - "WebSocket /v1/realtime" [accepted]',
+        'INFO:     10.0.0.5:40010 - "WebSocket /x?a=%22" 403',
     ],
-    ids=["lower-case-method-quote-in-query", "http-2", "odd-method-and-path"],
+    ids=[
+        "lower-case-method-quote-in-query",
+        "http-2",
+        "odd-method-and-path",
+        "websocket-accepted",
+        "websocket-refused",
+    ],
 )
 def test_an_odd_request_from_another_client_still_counts(line):
     problem = vllm_lab.access_problem([*FROM_LOOPBACK, line])
@@ -2019,6 +2028,23 @@ def test_an_access_log_that_shows_no_request_from_loopback_aborts_the_record(
     assert (tmp_path / "records" / "render.json").is_file()
     assert not lab.port_in_use(port)
     check_no_local_detail(record)
+
+
+@WINDOWS_ONLY
+def test_requests_after_ready_from_another_client_abort_the_record(tmp_path, monkeypatch, capsys):
+    # The launcher's own GET /health, before ready, came from 127.0.0.1; every request after it
+    # names 10.0.0.5, as one forwarded from another host would.
+    flags = ("--render", json.dumps({"forwarded_host": "10.0.0.5"}))
+    record, _ = _render(tmp_path, monkeypatch, flags=flags)
+    assert record["run"]["aborted"] == vllm_lab.ACCESS_TRIPPED
+    said = "access line(s) from a client other than 127.0.0.1, the first from '10.0.0.5:"
+    assert said in capsys.readouterr().err
+    assert record["engine"]["network"]["claim"] == hf_lab.NETWORK_CLAIM
+    kept = tmp_path / "records" / "render.labfacts.json"
+    log = json.loads(kept.read_text(encoding="utf-8"))["server_log"]
+    clients = [found["client"] for line in log if (found := vllm_lab.ACCESS_LOG.fullmatch(line))]
+    assert clients[0].startswith("127.0.0.1:") and len(clients) > 1
+    assert all(client.startswith("10.0.0.5:") for client in clients[1:])
 
 
 @WINDOWS_ONLY

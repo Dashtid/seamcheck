@@ -17,8 +17,8 @@ files into its run folder, reports the venv's facts, starts `vllm launch render`
 127.0.0.1:PORT and watches its sockets in the distro; WSL forwards the port to Windows'
 loopback. On Windows the helper's network watch also checks, in every poll, that 127.0.0.1:PORT
 listens and that no socket on PORT is off loopback, whatever process holds it (RenderWatch).
-Once all stopped, a record whose server logged no request, or one from a client other than
-127.0.0.1 (access_problem), is marked aborted.
+Once all stopped, a record is marked aborted unless the server's access log is on, which the
+launcher's own GET /health shows, and names no client but 127.0.0.1 (access_problem).
 
 The record names lab.json's paths by placeholders only (distro_roots). What only the lab may
 keep, the distro's own facts, the server's whole log and the netstat rows of its port among
@@ -132,10 +132,13 @@ CONTENT_FORMAT_LOG = re.compile(r"Detected the chat template content format to b
 SYSTEM_FIRST_LOG = "The chat template requires system-first ordering"
 DEVELOPER_LOG = "Chat template does not support the 'developer' message role"
 REJECTED_LOG = "Chat template rejected the request"
-# uvicorn's access line in its default format (config.py LOGGING_CONFIG, logging.py
-# AccessFormatter): INFO: and its padding, the client as host:port, the request line, the
-# status. The client is all the line holds before its request, a malformed one included.
-ACCESS_LOG = re.compile(r'INFO: {5}(?P<client>.*) - "[^ ]+ [^ ]+ HTTP/\d(?:\.\d)?" \d{3}(?: .*)?')
+# uvicorn's default access line (config.py LOGGING_CONFIG, logging.py AccessFormatter), or its
+# WebSocket handshake line (protocols/websockets): INFO: and its padding, the client, the
+# request, the status. The client is all the line holds before its request, malformed or not.
+ACCESS_LOG = re.compile(
+    r'INFO: {5}(?P<client>.*) - "(?:[^ ]+ [^ ]+ HTTP/\d(?:\.\d)?|WebSocket [^ ]+)" '
+    r"(?:\d{3}|\[accepted\])(?: .*)?"
+)
 # A client on 127.0.0.1 as uvicorn writes a TCP peer, whose port is 1 to 65535.
 LOOPBACK_CLIENT = re.compile(r"127\.0\.0\.1:([1-9][0-9]{0,4})")
 # Printed at start and kept in labfacts.json; vllm-lab does not check them.
@@ -146,8 +149,9 @@ PRECONDITIONS = (
 )
 # How a record whose network watch tripped is marked aborted, as hf_lab marks one.
 TRIPPED = "the network watch saw a socket off loopback, or could not look"
-# How a record is marked aborted whose server's access log, the one sign that forwarded requests
-# reach the server from loopback, holds a request from another client, or none.
+# How a record is marked aborted whose server's access log names a client other than 127.0.0.1,
+# or is empty. A pass shows the log on, by the launcher's own GET /health at least, and every
+# client in it on 127.0.0.1; it does not show that a forwarded request was logged.
 ACCESS_TRIPPED = (
     "the render server logged a request from a client other than 127.0.0.1, or logged no request"
 )

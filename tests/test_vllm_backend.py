@@ -743,9 +743,24 @@ def test_the_fake_logs_uvicorns_access_line_for_each_request_from_the_client_it_
     with FakeRender(access_host="10.0.0.5") as server:
         port = _health(server)
         assert server.log[1:] == [f'INFO:     10.0.0.5:{port} - "GET /health HTTP/1.1" 200 OK']
+    with FakeRender(forwarded_host="10.0.0.5") as server:
+        port = _health(server)
+        Client(server.base_url).get("/v1/models")
+        health, models = server.log[1:]
+        assert health == f'INFO:     127.0.0.1:{port} - "GET /health HTTP/1.1" 200 OK'
+        assert models.startswith("INFO:     10.0.0.5:")
+        assert models.endswith(' - "GET /v1/models HTTP/1.1" 200 OK')
     with FakeRender(access_log=False) as server:
         _health(server)
         assert server.log == [CONTENT_FORMAT_LOG.format(STRING)]
+
+
+def test_the_fake_logs_a_status_without_a_phrase_bare_as_uvicorn_does():
+    with FakeRender(status=599) as server:
+        with pytest.raises(ServerError) as caught:
+            Client(server.base_url).post(RENDER_PATHS[CHAT], {"model": "seamcheck"})
+        assert caught.value.status == 599
+        assert server.log[-1].endswith(f' - "POST {RENDER_PATHS[CHAT]} HTTP/1.1" 599 ')
 
 
 def test_the_fake_serves_health_its_model_list_and_tokenize():

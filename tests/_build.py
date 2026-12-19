@@ -728,7 +728,8 @@ class FakeRender:
     prompt encoded with special tokens; `sanitize_on_200`, a sanitizer request rendered
     sanitized and answered 200; `system_first`, the start-up warning that inline system
     messages are merged; `access_host`, the host every access line names in place of the
-    client's; `access_log` False, no access line, as uvicorn with its access log off. A
+    client's; `forwarded_host`, the same for every access line but GET /health's, the
+    launcher's own; `access_log` False, no access line, as uvicorn with its access log off. A
     request's channel is found by the marker it carries. `log` keeps the server's log lines,
     uvicorn's access line for each request answered among them, `requests` each (path, body).
     """
@@ -749,6 +750,7 @@ class FakeRender:
         sanitize_on_200: bool = False,
         system_first: bool = False,
         access_host: str | None = None,
+        forwarded_host: str | None = None,
         access_log: bool = True,
     ) -> None:
         if mode not in RENDER_MODES:
@@ -766,6 +768,7 @@ class FakeRender:
         self.add_special = add_special
         self.sanitize_on_200 = sanitize_on_200
         self.access_host = access_host
+        self.forwarded_host = forwarded_host
         self.access_log = access_log
         self.log = [CONTENT_FORMAT_LOG.format(content_format)]
         if system_first:
@@ -796,7 +799,12 @@ class FakeRender:
         if not self.access_log:
             return
         host = client[0] if self.access_host is None else self.access_host
-        phrase = HTTPStatus(status).phrase
+        if self.forwarded_host is not None and not request.startswith("GET /health "):
+            host = self.forwarded_host
+        try:
+            phrase = HTTPStatus(status).phrase
+        except ValueError:  # uvicorn's AccessFormatter writes a status it cannot name bare
+            phrase = ""
         line = ACCESS_LOG.format(
             host=host, port=client[1], request=request, status=status, phrase=phrase
         )
