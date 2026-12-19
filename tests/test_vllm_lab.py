@@ -1036,6 +1036,105 @@ def test_the_servers_log_says_what_it_merged_and_converted():
     assert vllm_lab.flagged_lines(lines) == ["ERROR something else"]
 
 
+def _access(client, request="GET /health", status="200 OK"):
+    """An access line as uvicorn writes one by default."""
+    return f'INFO:     {client} - "{request} HTTP/1.1" {status}'
+
+
+# A run's requests as the render server logs them, each from 127.0.0.1.
+FROM_LOOPBACK = [
+    _access("127.0.0.1:40001"),
+    _access("127.0.0.1:40002", "POST /v1/chat/completions/render", "404 Not Found"),
+    _access("127.0.0.1:40003", "POST /tokenize"),
+]
+# The server's other lines, some naming another host: uvicorn's own, vLLM's, a traceback's.
+NOT_ACCESS = [
+    "INFO:     Started server process [7]",
+    "INFO:     Waiting for application startup.",
+    "INFO:     Application startup complete.",
+    "INFO:     Uvicorn running on http://10.0.0.5:8791 (Press CTRL+C to quit)",
+    "(APIServer pid=7) INFO 01-02 03:04:05 [api_server.py:1] Serving on http://10.0.0.5:8791",
+    f"(APIServer pid=7) INFO 01-02 03:04:06 [launcher.py:2] {_access('10.0.0.5:40004')}",
+    "(APIServer pid=7) ERROR 01-02 03:04:07 [serving.py:3] Error with model error=ErrorInfo()",
+    "Traceback (most recent call last):",
+    f'  File "{VENV}/lib/python3.12/site-packages/uvicorn/main.py", line 4, in run',
+    f"RuntimeError: {_access('10.0.0.5:40005')}",
+    "INFO:     Shutting down",
+]
+NO_ACCESS_LINE = "the render server's log holds no access line"
+
+
+def test_an_access_log_whose_every_request_came_from_127_0_0_1_says_nothing_against_the_run():
+    assert vllm_lab.access_problem([*NOT_ACCESS[:3], *FROM_LOOPBACK, *NOT_ACCESS[3:]]) is None
+
+
+def test_a_log_without_an_access_line_counts_against_the_run():
+    # The lines that name 10.0.0.5 are none of them an access line.
+    assert vllm_lab.access_problem(NOT_ACCESS) == NO_ACCESS_LINE
+    assert vllm_lab.access_problem([]) == NO_ACCESS_LINE
+
+
+@pytest.mark.parametrize(
+    "client",
+    [
+        "10.0.0.5:40009",
+        "::1:40009",
+        "0.0.0.0:40009",
+        "localhost:40009",
+        "127.0.0.2:40009",
+        "::ffff:127.0.0.1:40009",
+        "127.0.0.1",
+        "",
+        "127.0.0.1:0",
+        "127.0.0.1:65536",
+        "127.0.0.1:08791",
+        "127.0.0.1:40009 10.0.0.5",
+    ],
+    ids=[
+        "lan",
+        "ipv6-loopback",
+        "any-address",
+        "localhost",
+        "other-loopback",
+        "ipv4-mapped",
+        "no-port",
+        "no-client",
+        "port-0",
+        "port-out-of-range",
+        "leading-zero",
+        "trailing-text",
+    ],
+)
+def test_an_access_line_from_any_client_but_127_0_0_1_counts_against_the_run(client):
+    lines = [*FROM_LOOPBACK, _access(client), *FROM_LOOPBACK]
+    assert vllm_lab.access_problem(lines) == (
+        "the render server's log holds 1 access line(s) from a client other than 127.0.0.1, "
+        f"the first from {client!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'INFO:     10.0.0.5:40010 - "get /x?a="b" HTTP/1.0" 599 ',
+        'INFO:     10.0.0.5:40010 - "PRI * HTTP/2" 200 OK',
+        'INFO:     10.0.0.5:40010 - "M-SEARCH /\xa0 HTTP/1.1" 405 Method Not Allowed',
+    ],
+    ids=["lower-case-method-quote-in-query", "http-2", "odd-method-and-path"],
+)
+def test_an_odd_request_from_another_client_still_counts(line):
+    problem = vllm_lab.access_problem([*FROM_LOOPBACK, line])
+    assert problem is not None and problem.endswith("the first from '10.0.0.5:40010'")
+
+
+def test_the_problem_counts_the_access_lines_from_other_clients_and_names_the_first():
+    lines = [_access("::1:40011"), *FROM_LOOPBACK, _access("10.0.0.5:40012")]
+    assert vllm_lab.access_problem(lines) == (
+        "the render server's log holds 2 access line(s) from a client other than 127.0.0.1, "
+        "the first from '::1:40011'"
+    )
+
+
 # --- the record ------------------------------------------------------------------------------
 
 RUN = f"{RUN_ROOT}/20261216T000000Z-0a1b2c3d"
@@ -1811,6 +1910,25 @@ def test_an_off_run_makes_a_complete_record_and_stops_everything(tmp_path, monke
 
 
 @WINDOWS_ONLY
+@pytest.mark.parametrize(
+    "facts, libraries",
+    [
+        ({"dxg": True}, False),
+        ({"dxg": True, "wsl_lib": []}, False),
+        ({"wsl_lib": ["libdxcore.so"]}, True),
+    ],
+    ids=["device-node-only", "empty-library-folder", "libraries"],
+)
+def test_gpu_libraries_are_wsls_libraries_in_the_distro_never_its_device_node(
+    tmp_path, monkeypatch, facts, libraries
+):
+    # WSL keeps /dev/dxg even with [gpu] enabled=false; the off run above has neither.
+    record, _ = _render(tmp_path, monkeypatch, flags=("--facts", json.dumps(facts)))
+    assert record["engine"]["isolation"]["gpu_libraries"] is libraries
+    assert "aborted" not in record["run"]
+
+
+@WINDOWS_ONLY
 @pytest.mark.parametrize("mode", ["request", "server"])
 def test_a_request_or_server_run_ends_before_channel_1_as_the_sanitizer_is_refused(
     tmp_path, monkeypatch, mode
@@ -1876,6 +1994,43 @@ def test_a_port_off_loopback_on_windows_mid_run_trips_the_record(tmp_path, monke
     # channel, is marked aborted at the end.
     assert record["run"]["aborted"].endswith(vllm_lab.TRIPPED)
     check_no_local_detail(record)
+
+
+@WINDOWS_ONLY
+@pytest.mark.parametrize(
+    "render, said",
+    [
+        (
+            {"access_host": "10.0.0.5"},
+            "access line(s) from a client other than 127.0.0.1, the first from '10.0.0.5:",
+        ),
+        ({"access_log": False}, f"[-] {NO_ACCESS_LINE}: the record is marked aborted"),
+    ],
+    ids=["client-off-loopback", "no-access-line"],
+)
+def test_an_access_log_that_shows_no_request_from_loopback_aborts_the_record(
+    tmp_path, monkeypatch, capsys, render, said
+):
+    record, port = _render(tmp_path, monkeypatch, flags=("--render", json.dumps(render)))
+    assert record["run"]["aborted"] == vllm_lab.ACCESS_TRIPPED
+    assert said in capsys.readouterr().err
+    # Neither watch saw a thing: the access log alone tells.
+    assert record["engine"]["network"]["claim"] == hf_lab.NETWORK_CLAIM
+    assert (tmp_path / "records" / "render.json").is_file()
+    assert not lab.port_in_use(port)
+    check_no_local_detail(record)
+
+
+@WINDOWS_ONLY
+def test_a_tripped_run_whose_access_log_names_another_client_keeps_both_reasons(
+    tmp_path, monkeypatch
+):
+    flags = ("--inject", "net", "--render", json.dumps({"access_host": "10.0.0.5"}))
+    record, _ = _render(tmp_path, monkeypatch, flags=flags)
+    assert record["run"]["aborted"] == (
+        f"NetworkError in channel 1 of 4; {vllm_lab.TRIPPED}; {vllm_lab.ACCESS_TRIPPED}"
+    )
+    assert record["engine"]["network"]["claim"] == hf_lab.NETWORK_TRIPPED
 
 
 def _stopped(tmp_path, monkeypatch, **options):

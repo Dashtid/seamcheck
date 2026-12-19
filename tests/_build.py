@@ -11,6 +11,7 @@ import re
 import struct
 import threading
 from collections.abc import Collection, Iterator, Sequence
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType
@@ -678,6 +679,8 @@ DEVELOPER_LOG = (
     "messages to 'system' role."
 )
 REJECTED_LOG = "WARNING Chat template rejected the request: {}"
+# uvicorn's access line in its default format, which the server writes once it answers.
+ACCESS_LOG = 'INFO:     {host}:{port} - "{request}" {status} {phrase}'
 _MARKER = re.compile(f"{re.escape(START)} .*? {re.escape(END)}", re.DOTALL)
 
 
@@ -699,6 +702,13 @@ def _strings(value: Any) -> Iterator[str]:
             yield from _strings(item)
 
 
+class _RenderHandler(_ServeHandler):
+    # send_response calls it as each answer starts, where uvicorn logs the access line.
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        request = f"{self.command} {self.path} {self.request_version}"
+        self.server.fake.access(self.client_address, request, int(code))
+
+
 class FakeRender:
     """Stands in for `vllm launch render` serving the fake's model as "seamcheck".
 
@@ -717,8 +727,10 @@ class FakeRender:
     status every render route answers; `served`, the model list; `add_special`, a BOS for each
     prompt encoded with special tokens; `sanitize_on_200`, a sanitizer request rendered
     sanitized and answered 200; `system_first`, the start-up warning that inline system
-    messages are merged. A request's channel is found by the marker it carries. `log` keeps
-    the server's log lines, `requests` each (path, body).
+    messages are merged; `access_host`, the host every access line names in place of the
+    client's; `access_log` False, no access line, as uvicorn with its access log off. A
+    request's channel is found by the marker it carries. `log` keeps the server's log lines,
+    uvicorn's access line for each request answered among them, `requests` each (path, body).
     """
 
     def __init__(
@@ -736,6 +748,8 @@ class FakeRender:
         add_special: bool = False,
         sanitize_on_200: bool = False,
         system_first: bool = False,
+        access_host: str | None = None,
+        access_log: bool = True,
     ) -> None:
         if mode not in RENDER_MODES:
             raise ValueError(f"unknown mode {mode!r}")
@@ -751,12 +765,14 @@ class FakeRender:
         self.served = list(served)
         self.add_special = add_special
         self.sanitize_on_200 = sanitize_on_200
+        self.access_host = access_host
+        self.access_log = access_log
         self.log = [CONTENT_FORMAT_LOG.format(content_format)]
         if system_first:
             self.log.append(SYSTEM_FIRST_LOG)
         self.requests: list[tuple[str, Any]] = []
         self._lock = threading.Lock()
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _ServeHandler)
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _RenderHandler)
         self._httpd.fake = self
         self._thread = threading.Thread(
             target=self._httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
@@ -774,6 +790,18 @@ class FakeRender:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+    def access(self, client: tuple[str, int], request: str, status: int) -> None:
+        """Log uvicorn's access line for a request answered `status`, from `client`."""
+        if not self.access_log:
+            return
+        host = client[0] if self.access_host is None else self.access_host
+        phrase = HTTPStatus(status).phrase
+        line = ACCESS_LOG.format(
+            host=host, port=client[1], request=request, status=status, phrase=phrase
+        )
+        with self._lock:
+            self.log.append(line)
 
     def get(self, path: str) -> tuple[int, Any]:
         if path == "/health":

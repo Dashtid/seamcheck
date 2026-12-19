@@ -10,6 +10,7 @@ never gives.
 from __future__ import annotations
 
 import copy
+import http.client
 import json
 import os
 import sys
@@ -716,7 +717,35 @@ def test_the_fake_logs_what_vllm_logs_at_start_up_and_on_a_refusal():
             Client(server.base_url).post(RENDER_PATHS[CHAT], body)
         assert caught.value.status == 400
         assert json.loads(caught.value.body) == vllm_error(TOKENIZE_REFUSED, "BadRequestError", 400)
-        assert server.log[-1] == REJECTED_LOG.format(TOKENIZE_REFUSED)
+        # vLLM's own line, then uvicorn's access line as the answer goes out.
+        rejected, access = server.log[-2:]
+        assert rejected == REJECTED_LOG.format(TOKENIZE_REFUSED)
+        assert access.endswith(f' - "POST {RENDER_PATHS[CHAT]} HTTP/1.1" 400 Bad Request')
+
+
+def _health(server):
+    """GET /health from a client whose port the test reads: that port."""
+    port = int(server.base_url.rpartition(":")[2])
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.request("GET", "/health")
+        mine = connection.sock.getsockname()[1]
+        assert connection.getresponse().read() == b""
+    finally:
+        connection.close()
+    return mine
+
+
+def test_the_fake_logs_uvicorns_access_line_for_each_request_from_the_client_it_saw():
+    with FakeRender() as server:
+        port = _health(server)
+        assert server.log[1:] == [f'INFO:     127.0.0.1:{port} - "GET /health HTTP/1.1" 200 OK']
+    with FakeRender(access_host="10.0.0.5") as server:
+        port = _health(server)
+        assert server.log[1:] == [f'INFO:     10.0.0.5:{port} - "GET /health HTTP/1.1" 200 OK']
+    with FakeRender(access_log=False) as server:
+        _health(server)
+        assert server.log == [CONTENT_FORMAT_LOG.format(STRING)]
 
 
 def test_the_fake_serves_health_its_model_list_and_tokenize():

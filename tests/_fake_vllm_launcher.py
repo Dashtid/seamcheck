@@ -5,9 +5,10 @@ starts wsl.exe. As the boot script does, it reads <length> bytes of launcher sou
 and refuses, on stderr with exit code 3, unless their sha256 is <sha256>; it never runs them.
 Then it speaks the launcher's protocol on the rest of stdin and on stdout, without a distro:
 hello answers the run folder vllm-lab named and makes nothing; files hashes what it was sent;
-facts answers FACTS with the date of now; start serves _build.FakeRender on 127.0.0.1:P and
-answers with the launcher's own server_args and server_env, the fake's listener and its start-up
-log. From then on it streams the fake's new log lines, and a memory event every
+facts answers FACTS with the date of now; start serves _build.FakeRender on 127.0.0.1:P, asks
+it GET /health as the launcher does before ready, and answers with the launcher's own
+server_args and server_env, the fake's listener and its start-up log, that request's access line
+in it. From then on it streams the fake's new log lines, and a memory event every
 --memory-interval seconds. Once stdin ends or stop comes, it stops serving and sends the end
 line, the last it writes. Its stderr says when the fake starts and stops serving (SERVING,
 STOPPED), which the tests' netstat reads, and how many pings it read.
@@ -29,6 +30,7 @@ import argparse
 import base64
 import datetime
 import hashlib
+import http.client
 import importlib
 import importlib.util
 import json
@@ -208,6 +210,7 @@ class FakeLauncher:
         mode = request["mode"]
         self.server = self.render_server(mode)
         print(SERVING, file=sys.stderr, flush=True)
+        self.health()
         log = list(self.server.log)
         self.shown = len(log)
         if self.args.no_content_format:
@@ -239,6 +242,16 @@ class FakeLauncher:
         self.build.ThreadingHTTPServer = OnPort
         options = json.loads(self.args.render) if self.args.render else {}
         return Render(mode=mode, **options)
+
+    def health(self) -> None:
+        """GET /health, as the launcher waits for it before ready: its access line goes into
+        the start-up log."""
+        connection = http.client.HTTPConnection("127.0.0.1", self.args.port, timeout=10)
+        try:
+            connection.request("GET", "/health")
+            connection.getresponse().read()
+        finally:
+            connection.close()
 
     def rendered(self) -> None:
         with self._state:

@@ -17,6 +17,8 @@ files into its run folder, reports the venv's facts, starts `vllm launch render`
 127.0.0.1:PORT and watches its sockets in the distro; WSL forwards the port to Windows'
 loopback. On Windows the helper's network watch also checks, in every poll, that 127.0.0.1:PORT
 listens and that no socket on PORT is off loopback, whatever process holds it (RenderWatch).
+Once all stopped, a record whose server logged no request, or one from a client other than
+127.0.0.1 (access_problem), is marked aborted.
 
 The record names lab.json's paths by placeholders only (distro_roots). What only the lab may
 keep, the distro's own facts, the server's whole log and the netstat rows of its port among
@@ -130,6 +132,12 @@ CONTENT_FORMAT_LOG = re.compile(r"Detected the chat template content format to b
 SYSTEM_FIRST_LOG = "The chat template requires system-first ordering"
 DEVELOPER_LOG = "Chat template does not support the 'developer' message role"
 REJECTED_LOG = "Chat template rejected the request"
+# uvicorn's access line in its default format (config.py LOGGING_CONFIG, logging.py
+# AccessFormatter): INFO: and its padding, the client as host:port, the request line, the
+# status. The client is all the line holds before its request, a malformed one included.
+ACCESS_LOG = re.compile(r'INFO: {5}(?P<client>.*) - "[^ ]+ [^ ]+ HTTP/\d(?:\.\d)?" \d{3}(?: .*)?')
+# A client on 127.0.0.1 as uvicorn writes a TCP peer, whose port is 1 to 65535.
+LOOPBACK_CLIENT = re.compile(r"127\.0\.0\.1:([1-9][0-9]{0,4})")
 # Printed at start and kept in labfacts.json; vllm-lab does not check them.
 PRECONDITIONS = (
     "no seamcheck lab runs on a port other than its default",
@@ -138,6 +146,11 @@ PRECONDITIONS = (
 )
 # How a record whose network watch tripped is marked aborted, as hf_lab marks one.
 TRIPPED = "the network watch saw a socket off loopback, or could not look"
+# How a record is marked aborted whose server's access log, the one sign that forwarded requests
+# reach the server from loopback, holds a request from another client, or none.
+ACCESS_TRIPPED = (
+    "the render server logged a request from a client other than 127.0.0.1, or logged no request"
+)
 SHARED_NAMESPACE = (
     "every WSL2 distro shares the VM's network namespace: a process in another distro can reach "
     f"127.0.0.1:{PORT}, and neither watch sees it"
@@ -1056,6 +1069,26 @@ def flagged_lines(lines: Iterable[str]) -> list[str]:
     ]
 
 
+def access_problem(lines: Iterable[str]) -> str | None:
+    """What the server's access log says against the run: it holds no access line (ACCESS_LOG),
+    or one whose client is not LOOPBACK_CLIENT. None when every access line came from there."""
+    clients = [found["client"] for line in lines if (found := ACCESS_LOG.fullmatch(line))]
+    if not clients:
+        return "the render server's log holds no access line"
+    others = [client for client in clients if not _loopback_client(client)]
+    if others:
+        return (
+            f"the render server's log holds {len(others)} access line(s) from a client other "
+            f"than 127.0.0.1, the first from {others[0]!r}"
+        )
+    return None
+
+
+def _loopback_client(client: str) -> bool:
+    found = LOOPBACK_CLIENT.fullmatch(client)
+    return found is not None and int(found[1]) <= 65535
+
+
 # --- the record ---------------------------------------------------------------------------------
 
 
@@ -1317,7 +1350,9 @@ class _RenderRun(hf_lab.HelperRun):
             "isolation": {
                 "windows_drives": False,
                 "interop": False,
-                "gpu_libraries": bool(facts.get("dxg")) or bool(facts.get("wsl_lib")),
+                # WSL's GPU libraries in the distro. /dev/dxg, which WSL keeps even with [gpu]
+                # enabled=false, is a lab-only fact.
+                "gpu_libraries": bool(facts.get("wsl_lib")),
             },
             "args": hf_lab.record_args(args, self.roots),
             "helper_args": hf_lab.record_args(
@@ -1521,6 +1556,10 @@ def _finish(
         print("[-] the network watch tripped: the record is marked aborted", file=sys.stderr)
         hf_lab._mark_aborted(record, TRIPPED)
     lines = lab_run.server_log()
+    unproven = access_problem(lines)
+    if unproven is not None:
+        print(f"[-] {unproven}: the record is marked aborted", file=sys.stderr)
+        hf_lab._mark_aborted(record, ACCESS_TRIPPED)
     engine["server_log"] = server_log_flags(lines)
     flagged = flagged_lines(lines)
     if flagged:
