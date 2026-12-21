@@ -35,6 +35,8 @@ import importlib
 import importlib.util
 import json
 import posixpath
+import socket
+import socketserver
 import sys
 import threading
 import time
@@ -86,6 +88,13 @@ FACTS: dict[str, Any] = {
 }
 # What the launcher's watch would find, for --inject net.
 NET_PROBLEM = "process 4243 has a connection to 192.0.2.7:443"
+
+
+def no_host_lookup(name: str = "") -> str:
+    """The fake's socket.getfqdn. GitHub's macOS runners take about 35 s in each new process to
+    answer one, longer than vllm-lab waits for start, so the fake looks up no host name, and
+    one that it did would fail start on every platform."""
+    raise AssertionError(f"the fake looked up the name of {name!r}")
 
 
 def load_launcher() -> ModuleType:
@@ -234,6 +243,13 @@ class FakeLauncher:
             ) -> None:
                 super().__init__((address[0], port), handler)
 
+            def server_bind(self) -> None:
+                # TCPServer's bind alone: HTTPServer's also looks up the host's name
+                # (socket.getfqdn), which on GitHub's macOS runners takes about 35 s in each new
+                # process, longer than vllm-lab waits for start.
+                socketserver.TCPServer.server_bind(self)
+                self.server_name, self.server_port = "127.0.0.1", port
+
         class Render(self.build.FakeRender):
             def _render(self, endpoint: str, body: dict[str, Any]) -> tuple[int, Any]:
                 if body.get("model", SERVED_MODEL) == SERVED_MODEL:
@@ -311,6 +327,7 @@ def main(argv: list[str] | None = None) -> int:
         print(BOOT_REFUSAL, file=sys.stderr)
         return 3
     sys.path[:0] = [str(TESTS), str(SRC)]
+    socket.getfqdn = no_host_lookup
     fake = FakeLauncher(args, stdout, load_launcher(), importlib.import_module("_build"))
     try:
         fake.serve(stdin)
