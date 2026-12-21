@@ -21,11 +21,14 @@ from seamcheck import cli, disclosure
 from seamcheck.backend import APPLY_TEMPLATE, COUNT, CROSS_CHECKS, REPLAY, SKIPPED_NO_COUNT, Sent
 from seamcheck.client import Client
 from seamcheck.gate import (
+    FINDINGS,
     FROM_LIBRARY,
     FROM_RENDER,
     FROM_SERVE_CAPTURE,
     FROM_SLOT_FILE,
     PROMPT_SOURCES,
+    evaluate,
+    load_record,
 )
 from seamcheck.helper import HelperClient
 from seamcheck.labels import (
@@ -48,6 +51,7 @@ from seamcheck.probe import (
     NOT_RENDERED,
     NOT_SUPPORTED_STATUS,
     RAW,
+    REJECTED,
     RESIDUE,
     SKIPPED_NOT_SENDABLE,
     SWAP_SANITIZED,
@@ -888,6 +892,150 @@ def test_readme_describes_the_5_27_0_recheck():
     assert "the three records with a `leak` hold the same leaks" in readme
     for path in RECHECK.values():
         assert f"(results/{path.name})" in readme, path.name
+
+
+# The fifth result: vLLM 0.35.0's render server with the sanitizer off, on the fourth result's
+# Qwen3 and SmolLM3 snapshots. The README compares the two records side by side, under the
+# column names of the fourth result's library records of the same models.
+FIFTH = {
+    "Qwen3 off": _RESULTS / "2026-12-19-vllm-render-0.35.0-qwen3-0.6b-sanitizer-off.json",
+    "SmolLM3 off": _RESULTS
+    / "2026-12-19-vllm-render-0.35.0-smollm3-3b-tokenizer-sanitizer-off.json",
+}
+
+
+def test_the_vllm_records_are_committed():
+    assert set(FIFTH.values()) <= set(RECORDS)
+    records = {label: _load(path) for label, path in FIFTH.items()}
+    for label, record in records.items():
+        engine = record["engine"]
+        assert (engine["name"], engine["mode"], engine["version"]) == (
+            "vllm-render",
+            "sanitizer:off",
+            "0.35.0+cpu",
+        ), label
+        assert engine["sanitizer"]["requested"] is False, label
+        # The fourth result's snapshot of the same model, without its weights (the render server
+        # loads none), and its spellings; the helper ran from its requirements file.
+        library = _load(FOURTH_LIBRARY[label])
+        for key in ("model", "literals", "families", "held_back"):
+            assert record[key] == library[key], (label, key)
+        assert record["model"]["weights"] == "absent", label
+        assert engine["helper_lock_sha256"] == library["engine"]["lock_sha256"], label
+        # The README's engine paragraph: the server's libraries, its distro's isolation, and the
+        # helper's transformers, tokenizers and Jinja2, which are the server's.
+        assert engine["libraries"] == {
+            "python": "3.12.3",
+            "vllm": "0.35.0+cpu",
+            "transformers": "5.25.1",
+            "tokenizers": "0.23.3",
+            "jinja2": "3.1.6",
+            "torch": "2.14.0+cpu",
+            "huggingface_hub": "2.5.0",
+        }, label
+        assert engine["isolation"] == {
+            "windows_drives": False,
+            "interop": False,
+            "gpu_libraries": False,
+        }, label
+        for name in ("transformers", "tokenizers", "jinja2"):
+            assert engine["helper_libraries"][name] == engine["libraries"][name], (label, name)
+        # Run before the version moved on from 0.2.0, as the README's "How sure" says.
+        assert record["tool"]["version"] == "0.2.0", label
+        # Every channel's control and every probe with IDs passed replay, none skipped it.
+        for channel in record["channels"]:
+            assert channel["control"]["cross_check"] == REPLAY, (label, channel["id"])
+            for probe in channel["probes"]:
+                if "prompt_ids_sha256" in probe:
+                    assert probe["cross_check"] == REPLAY, (label, channel["id"], probe["literal"])
+    assert [record["model"]["repo"] for record in records.values()] == [
+        "Qwen/Qwen3-0.6B",
+        "HuggingFaceTB/SmolLM3-3B",
+    ]
+
+
+def test_readme_compares_the_vllm_records_side_by_side():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    records = [_load(path) for path in FIFTH.values()]
+    assert compare(records, labels=list(FIFTH), markdown=True) in readme
+
+
+def test_readme_states_the_vllm_records_counts():
+    # Whitespace folded, so a phrase holds across the paragraph's line breaks.
+    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    records = {label: _load(path) for label, path in FIFTH.items()}
+    spellings = {
+        label: sum(literal["text"] != NEGATIVE_CONTROL for literal in record["literals"])
+        for label, record in records.items()
+    }
+    assert (
+        f"The spellings are the fourth result's: {spellings['Qwen3 off']} for Qwen3 and "
+        f"{spellings['SmolLM3 off']} for SmolLM3."
+    ) in readme
+    entries = [
+        (label, channel["id"], probe)
+        for label, record in records.items()
+        for channel in record["channels"]
+        for probe in channel["probes"]
+    ]
+    probes = [probe for _, _, probe in entries]
+    as_ids = [probe for probe in probes if probe["verdict"] == CONTROL_TOKEN]
+    as_text = [probe for probe in probes if probe["verdict"] == TEXT]
+    assert {probe["shape"] for probe in as_ids + as_text} == {"swap"}
+    assert {probe["literal"] for probe in as_text} == {NEGATIVE_CONTROL}
+    assert (
+        f"all {len(as_ids):,} `control-token` and {len(as_text):,} `text` verdicts have shape "
+        "`swap` (every `text` verdict is the negative control's)"
+    ) in readme
+    # The one rejected probe is Qwen3's prefill with </think>, refused with HTTP 400. It holds
+    # no token list; every other probe's rebuilds.
+    rejected = [entry for entry in entries if entry[2]["verdict"] == REJECTED]
+    assert len(rejected) == 1
+    label, channel_id, probe = rejected[0]
+    assert (label, channel_id, probe["literal"], probe["http_status"]) == (
+        "Qwen3 off",
+        "chat.assistant.prefill",
+        "</think>",
+        400,
+    )
+    assert "continue_final_message" in probe["error"]
+    assert (
+        "The `rejected` probe is Qwen3's prefill with `</think>`: vLLM answers HTTP 400 with "
+        "transformers' `continue_final_message` error."
+    ) in readme
+    assert "prompt_ids_sha256" not in probe
+    rebuilt = sum(check_prompt_ids(record) for record in records.values())
+    assert rebuilt == len(probes) - len(rejected)
+    assert f"all {rebuilt:,} (the one `rejected` probe has none)" in readme
+    # The altered rows are </think> alone: with Qwen3 in an earlier assistant turn, and with
+    # SmolLM3 in a system message (a developer message and Responses' instructions become one).
+    altered = [
+        (label, channel_id, probe["literal"])
+        for label, channel_id, probe in entries
+        if probe["verdict"] == ALTERED
+    ]
+    assert {literal for _, _, literal in altered} == {"</think>"}
+    assert {channel_id for label, channel_id, _ in altered if label == "Qwen3 off"} == {
+        "chat.assistant.history",
+        "chat.assistant.parts",
+        "responses.input.assistant",
+    }
+    assert {channel_id for label, channel_id, _ in altered if label == "SmolLM3 off"} == {
+        "chat.system",
+        "chat.system.parts",
+        "chat.developer",
+        "responses.instructions",
+        "responses.input.system",
+        "messages.system",
+        "messages.system.blocks",
+    }
+    assert "The `altered` rows are `</think>`, as in the fourth result" in readme
+    # Both records hold control-token verdicts, so check fails them; the README links each.
+    for path in FIFTH.values():
+        _, loaded = load_record(path)
+        assert evaluate(loaded, f"results/{path.name}").outcome == FINDINGS, path.name
+        assert f"(results/{path.name})" in readme, path.name
+    assert "5. `check` fails both committed records." in readme
 
 
 def _tracked_text_files():

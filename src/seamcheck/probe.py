@@ -48,8 +48,9 @@ covers (a positive control), and labels each control-token verdict
 marked literal has the shape swap-sanitized, and a control-token window that
 holds the sanitizer's markers escaped as text the shape residue. A run that
 asks for the sanitizer stops as a refusal (SanitizerRefusedError) where every
-positive control that failed came back rejected, as the render server refuses
-every chat request that asks for it; any other failure stops it as not
+positive control that failed came back rejected, as when the render server
+renders the model's Hugging Face chat template to text and refuses every chat
+request that asks for the sanitizer; any other failure stops it as not
 applied (SanitizerNotAppliedError).
 """
 
@@ -424,8 +425,9 @@ class SanitizerNotAppliedError(RuntimeError):
 class SanitizerRefusedError(SanitizerNotAppliedError):
     """The run asked for the sanitizer, and the engine refused its positive control's request.
 
-    A server that renders chat requests with tokenize=False, as vLLM's render server does,
-    refuses every one that asks for it: transformers' sanitizer needs tokenize=True.
+    A server that renders chat requests with tokenize=False, as vLLM's render server does for a
+    Hugging Face chat template unless --enable-prompt-embeds is set, refuses every one that asks
+    for it: transformers' sanitizer needs tokenize=True.
     """
 
 

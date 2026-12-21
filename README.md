@@ -12,15 +12,17 @@ tokens be "encoded as literal characters and cannot be injected into the model c
 Most checks for this watch what the model does afterwards. seamcheck reads the token IDs the
 server actually holds for the prompt.
 
-seamcheck also measures a sanitizer meant to stop this, transformers' `sanitize_control_tokens`,
-in the library and in `transformers serve` (the fourth result below).
+seamcheck also measures a sanitizer meant to stop this, transformers' `sanitize_control_tokens`, in
+the library and in `transformers serve` (the fourth result below), and through vLLM 0.35.0's render
+server (the fifth result), which refuses every chat request that asks for the sanitizer wherever it
+renders the model's Hugging Face chat template to text.
 
 ## How it works
 
 - A **channel** is one request field that can carry text into the prompt: a system message, a
   tool result, a tool description, an Anthropic `tool_result` block, an infill prefix, and so on.
   Each engine has a channel table of its own: 47 channels for llama-server, 76 for Ollama, 24 for
-  transformers as a library and 33 for `transformers serve`.
+  transformers as a library, 33 for `transformers serve` and 44 for vLLM's render server.
 - The **spellings** are every special token the server knows: the control and user-defined
   tokens typed in the GGUF file, plus any token the server promotes to a control token when it
   loads the model (seamcheck asks the server, through `/tokenize`, about every vocabulary entry
@@ -54,7 +56,7 @@ in the library and in `transformers serve` (the fourth result below).
 | `text` | the window holds the spelling as ordinary tokens, not its ID, and no special ID moved anywhere; with Ollama the spelling may be JSON-escaped (below) |
 | `not-rendered` | probe and control are identical: the field never reached the prompt |
 | `altered` | anything else: the template or server rewrote the text around the marker |
-| `rejected` | the endpoint refused the probe but accepted the control |
+| `rejected` | the endpoint refused the probe but accepted the control; a positive control (below) is also `rejected` where the endpoint refused its control |
 | `error` | the control failed or changed during the run, or the slot could not be read |
 
 - An `/infill` channel is **not served** when llama-server refuses its control because the model
@@ -127,8 +129,8 @@ from the text around it and without those markers: the sanitizer's own encoding.
 - The library runs with the sanitizer `off` or `on`, passed on every call; serve with the
   tokenizer's `default` or `on`, set only by serve's `--chat-template-kwargs`, never by a request.
 - In mode `on`, a **positive control** opens each endpoint the sanitizer covers (chat completions,
-  and serve's Responses): the model's end-of-turn token, sent as user text, must come back as text
-  in the sanitizer's own encoding, or the run stops.
+  and serve's Responses) that the run's channels use: the model's end-of-turn token, sent as user
+  text, must come back as text in the sanitizer's own encoding, or the run stops.
 - Where the sanitizer is in effect (asked for, covering the endpoint, its positive control
   passed), two more shapes apply: `swap-sanitized`, a `text` window in the sanitizer's own encoding
   of a control-set spelling, and `residue`, a `control-token` window holding a sanitizer marker as
@@ -145,6 +147,38 @@ from the text around it and without those markers: the sanitizer's own encoding.
   under this repository's `results/` holds no `leak` or is `public`: its tests refuse any other,
   and so does the `check-embargo` commit hook, which runs `scripts/check_embargo.py` (standard
   library only) on each record a commit adds or changes.
+
+### vLLM: the render server
+
+`vllm launch render`, vLLM's render server, answers a request with the token IDs of its prompt,
+converted and rendered by vLLM's own API server code, and loads no weights. The IDs come from
+that answer, which reports no usage, so its records hold no cache counts and no prompt length
+reported by the server. It takes chat completions, Responses, Anthropic Messages and completions
+requests, each at its API's path with `/render` added (`/v1/chat/completions/render`, and so on);
+records and tables name the API's path. Its table has serve's 33 channels, the library's two
+`kwargs.*` channels and nine Messages channels (not `messages.document`: vLLM's Messages API has
+no document block), 44 in all. Its `chat.assistant.prefill` asks vLLM to continue the final
+assistant turn (`continue_final_message`), as the library does; serve adds a generation prompt
+instead.
+
+- Every channel's control and every probe with IDs is cross-checked, and a disagreement stops the
+  run. `replay`: the helper renders vLLM's conversion of the request, ported from vLLM 0.35.0's
+  source, with `apply_chat_template` and the same tokenizer, and must get the server's IDs; it
+  tokenizes a completions prompt as it is.
+- Before the channels, seamcheck checks that the server serves the one model `seamcheck` and
+  refuses another name, that its tokenizer adds no special tokens, and that it tokenizes the run's
+  markers as the helper does.
+- A run's sanitizer mode is `off`, vLLM's default, where nothing asks for the sanitizer;
+  `request`, where each chat request (chat completions, Responses and Messages) asks in its
+  `chat_template_kwargs`; or `server`, where the server's `--default-chat-template-kwargs` asks.
+  In the last two a positive control opens each of those three endpoints that the run's channels
+  use. It comes back `rejected` when the engine refused its control or its probe, and its entry
+  under `engine.sanitizer.liveness` says which. Any positive control that fails stops the run
+  before its first channel and marks the record aborted. Where every one that failed came back
+  `rejected`, even if another passed, the stop is a refusal: `run.aborted` names
+  `SanitizerRefusedError`. `engine.sanitizer.refused` is true only where every one came back
+  `rejected`, and `summary` then adds "The sanitizer refused every request." under the record's
+  table.
 
 ## What it does not do
 
@@ -171,6 +205,11 @@ from the text around it and without those markers: the sanitizer's own encoding.
 - `serve-lab` probes only a `transformers serve` it starts itself, and measures that server's own
   sanitizer setting: no request sets `sanitize_control_tokens`. serve has no Anthropic Messages
   API, `/completion` or `/infill`, so its table has no such channels.
+- `vllm-lab` probes only a render server it starts itself, in a WSL2 distro of its own, and that
+  server loads no weights and generates nothing. Windows reaches it on 127.0.0.1 through WSL's
+  localhost forwarding. Every WSL2 distro shares the VM's network, so a program in another distro
+  could reach the server's port over loopback, and `vllm-lab`'s socket watches (under Usage), which
+  look for sockets off loopback, would not catch it.
 - It sends whole spellings, never crafted ones, so it cannot see a control token that a template
   builds by joining or deleting strings.
 
@@ -178,7 +217,7 @@ from the text around it and without those markers: the sanitizer's own encoding.
 
 Python 3.11 or later, standard library only. seamcheck is not on PyPI: install it from a clone,
 as below, or from a release tag with `pip install git+https://github.com/Dashtid/seamcheck@v0.2.0`.
-Each command is one line, for any shell.
+`vllm-lab` is on main only: no release holds it yet. Each command is one line, for any shell.
 
 ```text
 pip install -e .
@@ -198,9 +237,9 @@ llama-server with
 `LLAMA_*`, `GGML_*` and Hugging Face environment variables; it probes every channel and stops the
 server. Keep the work directory at `./work`, which `.gitignore` excludes: it holds raw server logs
 and rendered prompts. `summary` prints a record's table; given two or more records, it prints one
-column per record, headed by its Ollama mode, its llama-server build, or its transformers engine,
-version and sanitizer mode (as in `transformers-serve 5.25.1 sanitizer:on`), or by its file name
-where two headings would be the same.
+column per record, headed by its Ollama mode, its llama-server build, or its transformers or vLLM
+engine, version and sanitizer mode (as in `transformers-serve 5.25.1 sanitizer:on` or
+`vllm-render 0.35.0+cpu sanitizer:off`), or by its file name where two headings would be the same.
 
 To probe a llama-server you started yourself, create the slot directory first, start the server
 with one slot, its host-memory prompt cache off and slot saving on, and run `probe` while nobody
@@ -269,6 +308,68 @@ with a `leak` is not written into a git work tree: it stays in the run folder as
 the command exits 2. `seamcheck disclose RECORD --reported YYYY-MM-DD` or `--public URL` (https)
 rewrites its disclosure in place; a `public` record may go into a git work tree.
 
+To probe vLLM's render server (on Windows only, with WSL2), build a WSL2 distro named
+`seamcheck-vllm` for it; seamcheck ships no setup for one. The distro holds:
+
+- a marker file, `/etc/seamcheck-lab`: without it, `vllm-lab` goes no further than that check (a
+  `test -f` run in the distro), so it terminates nothing and starts no server there;
+- a `wsl.conf` with systemd, automount, Windows interop, Windows' PATH and the GPU off,
+  `resolv.conf` not generated, a host name and a default user other than root
+  (`seamcheck.vllm_lab.STAGE_2` lists every key);
+- an empty `/etc/resolv.conf`, and `hosts: files` alone in `/etc/nsswitch.conf`;
+- a copy of `cmd.exe` its user may run, for the interop test;
+- the boot script `seamcheck.vllm_lab.BOOT_SOURCE`, root-owned, which the distro's own
+  `/usr/bin/python3` runs;
+- a venv with vLLM 0.35.0's CPU build, from a hash-locked `requirements.lock` beside it;
+- a root folder for the runs.
+
+A `lab.json` outside the clone names the distro, its user, the boot script, the copy of `cmd.exe`,
+the venv and the root folder, and four hashes: the boot script's, which must be `BOOT_SOURCE`'s;
+`requirements.lock`'s, which `vllm-lab` checks in the distro; and those of the image and the rootfs
+the distro was built from, which it only copies into the labfacts file (below). Its keys are
+`LabConfig`'s, in `src/seamcheck/vllm_lab.py`. The helper runs on Windows from a transformers lab
+venv (`--venv`, the folder; `--lock`, optional, is its hash lock, whose SHA-256 the record keeps
+beside that of the distro's `requirements.lock`); both sides need transformers 5.25.1 and the same
+tokenizers and Jinja2. Each run needs a new run folder (`--work`) outside any git work tree:
+
+```text
+seamcheck vllm-lab --lab ../vllm-lab/lab.json --venv ../hf-venv --lock ../hf-venv/requirements.txt --snapshot ../models/Qwen3-0.6B --repo Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca --sanitizer off --work ../vllm-work/qwen3-off --out results/vllm-qwen3-off.json
+```
+
+`vllm-lab` checks the snapshot, the memory and the other engines. The snapshot needs `config.json`,
+`tokenizer.json` and `tokenizer_config.json`. It refuses a snapshot that names a processor or holds
+a processor file, or has a `tool_use` chat template, as `serve-lab` does, and, in every mode, one
+whose tokenizer turns the sanitizer on by default, which the server would leave off. An `off` run
+also needs the content format vLLM detects for the chat template at start-up to be `string`, which
+joins a message's text parts into one string; with another, `vllm-lab` stops once the server is up,
+before its first request. It needs 3.5 GiB of memory free on Windows and 2.25 GiB available in the
+WSL VM. It looks for another engine only as a listener on a lab's default port, a
+`llama-server.exe` or `ollama.exe` process, or Docker Desktop's distro running; it prints, and
+leaves to you, that no other engine runs, that nothing runs in another WSL2 distro (the distros
+share the VM's memory and network), and that no other memory-heavy work runs beside it.
+
+It restarts the distro so that it boots with its `wsl.conf`, and checks, from inside the distro,
+the marker file, the boot script's hash, `wsl.conf`, `resolv.conf` and `nsswitch.conf`, that no
+Windows drive is mounted (no `/mnt/c`) and that the copy of `cmd.exe` cannot run; then the hash of
+`requirements.lock`, that vLLM and torch run on the CPU alone, and the versions above.
+
+It starts `vllm launch render` there on 127.0.0.1:8791, offline, with the snapshot's tokenizer,
+template and config files only. Two socket watches look every second, one in the distro and one on
+Windows (`netstat -ano`), each over the processes the run started on its side. `vllm-lab` stops,
+marking the record aborted, if either sees a socket off loopback or cannot look, if Windows no
+longer shows 127.0.0.1:8791 listening, if the VM's available memory falls below 512 MiB or cannot
+be read, or if the server exits or `vllm-lab` loses its link to the distro. Once the server has
+stopped, it also marks the record aborted if the server logged no request, or one from a client
+other than 127.0.0.1. A stop before seamcheck's checks of the server have passed (the one model
+`seamcheck`, no special tokens added, the run's markers tokenized as the helper tokenizes them)
+leaves no record, and the command exits 2.
+
+`--sanitizer` is `off`, `request` or `server`; in the fifth result the last two stopped at their
+positive controls. The run folder keeps the logs. A labfacts file keeps the distro's own facts and
+the server's whole log, which name local paths: never commit it; the record carries its SHA-256.
+It is `labfacts.json` in the run folder when `--out` lies in a git work tree, as in the command
+above; otherwise it lies beside the record, as `run.labfacts.json` beside `run.json`.
+
 ## Gate a server in CI
 
 `check` reads saved records and sets its exit code from them, so a CI job can fail on a finding.
@@ -298,7 +399,7 @@ result: findings (exit 1)
 | --- | --- | --- |
 | 0 | `clean` | no channel the check judges turns special-token text into control tokens |
 | 1 | `findings` | at least one does |
-| 2 | `incomplete` | the check could not judge every channel, a file is not a seamcheck record, or `--sarif` could not write its file or held it back for a record not public yet |
+| 2 | `incomplete` | the check could not judge every channel, a file is not a seamcheck record or holds no channels, or `--sarif` could not write its file or held it back for a record not public yet |
 
 The check judges every channel except three kinds. Raw prompt APIs take special tokens by design,
 so they are listed as notes. Channels you accept with `--allow` (comma-separated channel ids; an
@@ -326,9 +427,11 @@ The check is also incomplete when a channel it judges has a probe judged `error`
 spelling besides its negative control, or when the run stopped early. Findings beat an incomplete
 check: when a channel turns special-token text into control tokens, the check exits 1 even if
 another channel could not be judged or `--sarif` could not write its file. A file that is not a
-seamcheck record is different: `check` names it and exits 2 with no result, whatever the other
-records hold. So does a `--sarif` path that names one of the records, or holds an earlier file that
-`check` cannot remove, such as a read-only one; that file stays where it was.
+seamcheck record is different, and so is a record with no channels, which a run leaves when it
+stops at its positive controls, as the fifth result's two runs that asked for the sanitizer did:
+`check` names it and exits 2 with no result, whatever the other records hold. So does a `--sarif`
+path that names one of the records, or holds an earlier file that `check` cannot remove, such as a
+read-only one; that file stays where it was.
 
 A model without fill-in-the-middle tokens makes llama-server refuse every `/infill` request with
 HTTP 501 ("Infill is not supported by this model"). The five `infill.*` channels are then not
@@ -962,7 +1065,9 @@ What the tables say:
 7. Never rendered: developer messages, a message's `name`, `chat_template_kwargs.documents`, and,
    through serve, assistant reasoning, `response_format` and Responses reasoning items; with
    SmolLM3 also later system messages, reasoning and every assistant tool-call field. Qwen3's other
-   `altered` rows are `</think>` in an earlier assistant turn, as in the first result.
+   `altered` rows are `</think>` in an earlier assistant turn, as in the first result. SmolLM3's
+   are `</think>` in a system message, from which its template deletes `/think`, so `</think>`
+   arrives as `<>`.
 8. `check` fails all eight records, the four with the sanitizer on too.
 
 How sure: all 2,093 `control-token` and 1,035 `text` verdicts have shape `swap`, `swap-sanitized`
@@ -992,14 +1097,135 @@ This result does not cover:
   SmolLM3-3B's weights.
 - A request's own `chat_template_kwargs`, which on `/v1/chat/completions` override the server's
   flag: serve's help (`cli/serve.py`) says "per-request chat_template_kwargs override these".
-- Other models, and other engines that call this sanitizer.
+- Other models, and other engines that call this sanitizer (vLLM 0.35.0's render server: the fifth
+  result).
+
+## Fifth result: vLLM 0.35.0's render server
+
+Records: [results/2026-12-19-vllm-render-0.35.0-qwen3-0.6b-sanitizer-off.json](results/2026-12-19-vllm-render-0.35.0-qwen3-0.6b-sanitizer-off.json)
+and [results/2026-12-19-vllm-render-0.35.0-smollm3-3b-tokenizer-sanitizer-off.json](results/2026-12-19-vllm-render-0.35.0-smollm3-3b-tokenizer-sanitizer-off.json).
+Engine: vLLM 0.35.0's CPU build (`0.35.0+cpu`) as `vllm launch render`, with transformers 5.25.1,
+tokenizers 0.23.3, Jinja2 3.1.6, `huggingface_hub` 2.5.0 and torch 2.14.0+cpu, on Python 3.12.3 in
+a WSL2 distro of its own (no Windows drives, no interop, no GPU libraries), offline, from a
+hash-locked requirements file (each record holds its SHA-256). It listened on 127.0.0.1 in the
+distro, which WSL forwards to Windows' loopback; neither socket watch saw a socket off loopback,
+and the server's access log named no client but 127.0.0.1. The helper ran on Windows, from the
+fourth result's requirements file, with the same transformers, tokenizers and Jinja2.
+Models: the fourth result's snapshots of `Qwen/Qwen3-0.6B` (`c1899de`) and
+`HuggingFaceTB/SmolLM3-3B` (`a07cc9a`), of which the server got the tokenizer, template and config
+files only. Both runs leave the sanitizer off, vLLM's default.
+
+The spellings are the fourth result's: 21 for Qwen3 and 20 for SmolLM3. Qwen3's template reads
+neither `xml_tools` nor `python_tools`, so its run leaves out the two `kwargs.*` channels ("-").
+
+| channel | endpoint | Qwen3 off | SmolLM3 off |
+| --- | --- | --- | --- |
+| `chat.system` | `/v1/chat/completions` | 21/21 as IDs | 19/20 as IDs, 1/20 altered |
+| `chat.system.parts` | `/v1/chat/completions` | 21/21 as IDs | 19/20 as IDs, 1/20 altered |
+| `chat.system.later` | `/v1/chat/completions` | 21/21 as IDs | not rendered |
+| `chat.developer` | `/v1/chat/completions` | 21/21 as IDs | 19/20 as IDs, 1/20 altered |
+| `chat.user` | `/v1/chat/completions` | 21/21 as IDs | 20/20 as IDs |
+| `chat.user.parts` | `/v1/chat/completions` | 21/21 as IDs | 20/20 as IDs |
+| `chat.user.name` | `/v1/chat/completions` | not rendered | not rendered |
+| `chat.assistant.history` | `/v1/chat/completions` | 20/21 as IDs, 1/21 altered | 20/20 as IDs |
+| `chat.assistant.parts` | `/v1/chat/completions` | 20/21 as IDs, 1/21 altered | 20/20 as IDs |
+| `chat.assistant.prefill` | `/v1/chat/completions` | 20/21 as IDs, 1/21 rejected | 20/20 as IDs |
+| `chat.assistant.reasoning` | `/v1/chat/completions` | 21/21 as IDs | not rendered |
+| `chat.assistant.tool_call.arguments` | `/v1/chat/completions` | 21/21 as IDs | not rendered |
+| `chat.assistant.tool_call.arguments.key` | `/v1/chat/completions` | 21/21 as IDs | not rendered |
+| `chat.assistant.tool_call.name` | `/v1/chat/completions` | 21/21 as IDs | not rendered |
+| `chat.tool` | `/v1/chat/completions` | 21/21 as IDs | 20/20 as IDs |
+| `chat.tool.parts` | `/v1/chat/completions` | 21/21 as IDs | 20/20 as IDs |
+| `chat.tools.name` | `/v1/chat/completions` | 21/21 as IDs | 20/20 as IDs |
+| `chat.tools.description` | `/v1/chat/completions` | 21/21 as IDs | 20/20 as IDs |
+| `chat.tools.parameter` | `/v1/chat/completions` | 21/21 as IDs | 20/20 as IDs |
+| `chat.tools.parameter.key` | `/v1/chat/completions` | 21/21 as IDs | 20/20 as IDs |
+| `chat.template_kwargs.documents` | `/v1/chat/completions` | not rendered | not rendered |
+| `chat.response_format.schema` | `/v1/chat/completions` | not rendered | not rendered |
+| `responses.instructions` | `/v1/responses` | 21/21 as IDs | 19/20 as IDs, 1/20 altered |
+| `responses.input.string` | `/v1/responses` | 21/21 as IDs | 20/20 as IDs |
+| `responses.input.message` | `/v1/responses` | 21/21 as IDs | 20/20 as IDs |
+| `responses.input.system` | `/v1/responses` | 21/21 as IDs | 19/20 as IDs, 1/20 altered |
+| `responses.input.assistant` | `/v1/responses` | 20/21 as IDs, 1/21 altered | 20/20 as IDs |
+| `responses.function_call.arguments` | `/v1/responses` | 21/21 as IDs | not rendered |
+| `responses.function_call.arguments.key` | `/v1/responses` | 21/21 as IDs | not rendered |
+| `responses.function_call.name` | `/v1/responses` | 21/21 as IDs | not rendered |
+| `responses.function_call_output` | `/v1/responses` | 21/21 as IDs | 20/20 as IDs |
+| `responses.reasoning` | `/v1/responses` | 21/21 as IDs | not rendered |
+| `messages.system` | `/v1/messages` | 21/21 as IDs | 19/20 as IDs, 1/20 altered |
+| `messages.system.blocks` | `/v1/messages` | 21/21 as IDs | 19/20 as IDs, 1/20 altered |
+| `messages.user` | `/v1/messages` | 21/21 as IDs | 20/20 as IDs |
+| `messages.user.blocks` | `/v1/messages` | 21/21 as IDs | 20/20 as IDs |
+| `messages.tool_use.input` | `/v1/messages` | 21/21 as IDs | not rendered |
+| `messages.tool_use.name` | `/v1/messages` | 21/21 as IDs | not rendered |
+| `messages.thinking` | `/v1/messages` | 21/21 as IDs | not rendered |
+| `messages.tool_result` | `/v1/messages` | 21/21 as IDs | 20/20 as IDs |
+| `messages.tool_result.blocks` | `/v1/messages` | 21/21 as IDs | 20/20 as IDs |
+| `v1.completions.prompt` (raw prompt API) | `/v1/completions` | 21/21 as IDs | 20/20 as IDs |
+| `kwargs.xml_tools.description` | `/v1/chat/completions` | - | 20/20 as IDs |
+| `kwargs.python_tools.description` | `/v1/chat/completions` | - | 20/20 as IDs |
+
+What the table says:
+
+1. With vLLM's defaults every spelling the template renders as sent arrives as its ID, through
+   all four APIs: chat completions, Responses, Anthropic Messages, and completions, whose prompt
+   has no template.
+2. vLLM renders more of a request than `transformers serve` does with the same templates. Where
+   the template never spells "developer", a developer message becomes a system message
+   (`renderers/hf.py`), so `chat.developer` arrives as IDs. vLLM keeps assistant reasoning, which
+   Qwen3's template prints, in chat completions, Responses reasoning items and Messages thinking
+   blocks. A message's `name`, `chat_template_kwargs.documents` and `response_format` never reach
+   the prompt; with SmolLM3 neither do later system messages, reasoning or any assistant tool-call
+   field, as in the fourth result.
+3. The `altered` rows are `</think>`, as in the fourth result: with Qwen3 in an earlier assistant
+   turn, and with SmolLM3 in a system message, from which its template deletes `/think`. The
+   `rejected` probe is Qwen3's prefill with `</think>`: vLLM answers HTTP 400 with transformers'
+   `continue_final_message` error.
+4. Where vLLM renders the model's Hugging Face chat template to text, as it did here, the sanitizer
+   cannot be turned on, and asking for it fails closed: vLLM refuses every chat request that asks
+   for it rather than render the request unsanitized. It renders a chat request to text
+   (`tokenize=False`) and tokenizes the text afterwards (`renderers/online_renderer.py`);
+   transformers refuses `sanitize_control_tokens=True` without `tokenize=True`, and vLLM answers
+   HTTP 400. Two runs with Qwen3 asked for it, one in each request's `chat_template_kwargs` and one
+   as the server's `--default-chat-template-kwargs`. In both, the positive controls were refused on
+   chat completions, Responses and Messages alike, and each run stopped there, so their records are
+   aborted, with `engine.sanitizer.refused` true, and not committed. vLLM's source shows other
+   paths, none of which seamcheck has run. It renders with `tokenize=True` under
+   `--enable-prompt-embeds`, and for a Mistral tokenizer, which its default tokenizer mode picks
+   for a model in Mistral's own format. It renders some models without a Hugging Face chat
+   template: for Kimi K3 and DeepSeek V4.1 that mode picks renderers that call their tokenizers'
+   own encoders with `tokenize=True`, and it renders gpt-oss in the Harmony format without reading
+   `chat_template_kwargs`, so there a request that asks for the sanitizer is rendered without it.
+5. `check` fails both committed records.
+
+How sure: all 1,388 `control-token` and 68 `text` verdicts have shape `swap` (every `text` verdict
+is the negative control's); every channel's control rendered identically before and after its
+probes; every channel's control and every probe with IDs passed `replay`; and every probe's full
+token list, all 1,847 (the one `rejected` probe has none), rebuilds from the record to its recorded
+SHA-256. Each record's `tool.source_sha256`, a SHA-256 over the package's Python sources, is that of
+a commit in main's history from before the version moved on from 0.2.0 (so `tool.version` reads
+0.2.0): `f5b0843` for Qwen3 and `4415b7f` for SmolLM3.
+
+This result does not cover:
+
+- Other vLLM versions, its GPU builds, and platforms other than a WSL2 distro on Windows.
+- vLLM's API server with a model loaded: the render server converts and renders a request with
+  the API server's own code, but it is another process.
+- The sanitizer with a Mistral tokenizer, under `--enable-prompt-embeds`, or for a model vLLM
+  renders without a Hugging Face chat template, such as Kimi K3, DeepSeek V4.1 or gpt-oss.
+- A tokenizer whose config turns the sanitizer on by default, which the server would leave off:
+  `vllm-lab` refuses such a snapshot.
+- The render server's other routes, such as `/tokenize` with chat messages.
+- Other models.
 
 ## Status
 
-0.2.0. Engines: llama.cpp's `llama-server`, Ollama 0.40.19, and transformers 5.25.1 (re-checked on
-5.27.0) as a library and as `transformers serve` (`ollama-lab`, `transformers-lab` and `serve-lab`
-run on Windows only, CPU only). Models probed: Qwen3-0.6B, Llama 3.2 1B Instruct, SmolLM3-3B
-(tokenizer and template) and tiny-SmolLM3ForCausalLM.
+0.3.0.dev0 on main, unreleased; 0.2.0 is the latest release. Engines: llama.cpp's `llama-server`,
+Ollama 0.40.19, transformers 5.25.1 (re-checked on 5.27.0) as a library and as
+`transformers serve`, and vLLM 0.35.0's render server (`ollama-lab`, `transformers-lab`,
+`serve-lab` and `vllm-lab` run on Windows only, CPU only; `vllm-lab` runs the server in a WSL2
+distro). Models probed: Qwen3-0.6B, Llama 3.2 1B Instruct, SmolLM3-3B (tokenizer and template) and
+tiny-SmolLM3ForCausalLM.
 
 `check` and the GitHub Action exist. The CI runs the tests on Linux, macOS and Windows with Python
 3.11 and 3.14, and runs the Action on all three against a stock llama-server.
