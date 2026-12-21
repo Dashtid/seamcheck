@@ -19,6 +19,8 @@ from seamcheck.gate import (
     EXIT_CODES,
     FINDINGS,
     FROM_LIBRARY,
+    FROM_RENDER,
+    FROM_SERVE_CAPTURE,
     FROM_SLOT_FILE,
     INCOMPLETE,
     MARKDOWN_LIMIT,
@@ -659,6 +661,22 @@ def test_a_schema_2_record_names_a_prompt_source_seamcheck_writes(prompt_ids):
 @pytest.mark.parametrize("source", PROMPT_SOURCES)
 def test_each_prompt_source_is_read(source):
     assert evaluate(make_record_2(make_channel(), source=source), "run.json").source == source
+
+
+def test_the_render_servers_prompt_ids_are_a_prompt_source(tmp_path):
+    assert PROMPT_SOURCES == (FROM_SLOT_FILE, FROM_LIBRARY, FROM_SERVE_CAPTURE, FROM_RENDER)
+    found = make_channel("chat.user", [("<a>", CONTROL_TOKEN), ("<b>", TEXT)])
+    record = make_record_2(found, source=FROM_RENDER)
+    record["engine"]["prompt_ids"]["cross_check"] = {CHAT: "replay"}
+    _, read = load_record(write_record(tmp_path, record))
+    evaluation = evaluate(read, "run.json")
+    assert (evaluation.source, evaluation.outcome) == ("render-token-ids", FINDINGS)
+
+
+@pytest.mark.parametrize("source", ["render", "vllm-render", "render-token-id", "Render-Token-IDs"])
+def test_a_prompt_source_like_the_render_servers_is_refused(source):
+    with pytest.raises(RecordError, match="names no prompt source seamcheck writes"):
+        evaluate(make_record_2(make_channel(), source=source), "run.json")
 
 
 def _labelled_negative_control():

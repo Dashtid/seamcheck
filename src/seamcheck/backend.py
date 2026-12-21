@@ -1,11 +1,13 @@
 """How a prober reaches an engine that has no slot to read: the Backend protocol.
 
 llama-server and Ollama are probed through a slot, by probe.Prober's own code. The
-transformers engines are probed through a Backend instead: the library through the lab's
-helper, and `transformers serve` over loopback HTTP with each prompt captured. The prober does
-the rest the same way for every engine. It builds each request body, refuses to send one that
-holds a held-back spelling or a sanitizer marker (markers.check_sendable), hands it to the
-backend, and judges the token IDs the backend reports as it judges a slot's.
+transformers engines and vLLM's render server are probed through a Backend instead: the
+library through the lab's helper, `transformers serve` over loopback HTTP with each prompt
+captured, and the render server over loopback HTTP, which returns each request's prompt IDs
+and loads no weights. The prober does the rest the same way for every engine. It builds each
+request body, refuses to send one that holds a held-back spelling or a sanitizer marker
+(markers.check_sendable), hands it to the backend, and judges the token IDs the backend
+reports as it judges a slot's.
 
 A backend answers each request with a Sent, which the prober reads in this order:
 
@@ -13,11 +15,16 @@ A backend answers each request with a Sent, which the prober reads in this order
                          record keeps beside it; a reported prompt length other than their
                          count stops the run
     rejected, or a 4xx   rejected: the engine refused the request; the library raised a
-                         ValueError (the sanitizer's, or continue_final_message's), serve
-                         answered a 4xx
+                         ValueError (the sanitizer's, or continue_final_message's), serve or
+                         the render server answered a 4xx
     failed               error: the template failed on the request, with a TypeError or a
                          jinja2 error; never with a 4xx
     anything else        error: a 5xx, or an answer with no prompt recorded
+
+A run that asks for the sanitizer stops as a refusal, probe.SanitizerRefusedError, where every
+positive control that failed (probe.Prober.check_liveness) came back rejected: where the render
+server renders the model's Hugging Face chat template to text, it refuses every chat request that
+asks for the sanitizer.
 
 Every text a backend sends its engine on its own, beyond the bodies and texts the prober hands
 it (a rendered prompt it tokenizes again, a decoded prompt, a replayed request), goes through
@@ -142,7 +149,7 @@ class Backend(Protocol):
 
     @property
     def name(self) -> str:
-        """The engine, as the prober is created with it: transformers or transformers-serve."""
+        """The engine, as the prober is created with it: one of probe.BACKEND_ENGINES."""
         ...
 
     @property

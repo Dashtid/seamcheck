@@ -177,11 +177,21 @@ def _labels_cell(summary: dict[str, Any]) -> str:
     return ", ".join(f"{name} {labels[name]}" for name in LABELS if labels.get(name)) or "-"
 
 
+def _refused_before_any_channel(result: dict[str, Any]) -> bool:
+    """Whether the record's engine block says the engine refused the sanitizer's positive
+    controls, every one: a run that stopped there has no channel to show it."""
+    engine = result.get("engine")
+    sanitizer = engine.get("sanitizer") if isinstance(engine, dict) else None
+    return isinstance(sanitizer, dict) and sanitizer.get("refused") is True
+
+
 def table(result: dict[str, Any], markdown: bool = False) -> str:
     """One row per channel: what the literals became.
 
-    A run whose observations carry labels gets a labels column, and a note
-    under the table when the sanitizer refused every request.
+    A run whose observations carry labels gets a labels column. A note under
+    the table says when the sanitizer refused every request: every probe it
+    was in effect for, or every positive control, as engine.sanitizer.refused
+    records for a run that stopped before its first channel.
     """
     rows: list[tuple[str, ...]] = []
     raw_flags: list[str] = []
@@ -194,7 +204,8 @@ def table(result: dict[str, Any], markdown: bool = False) -> str:
         rows.append((s["id"] + raw, s["endpoint"], *_channel_cells(channel, s), *labels))
     head = ("channel", "endpoint", "special-token literals", "negative control")
     rendered = _render(head + (("labels",) if labelled else ()), rows, raw_flags, markdown)
-    if labelled and sanitizer_refused_every_request(result["channels"]):
+    refused = labelled and sanitizer_refused_every_request(result["channels"])
+    if refused or _refused_before_any_channel(result):
         rendered += f"\n\n{REFUSED_EVERY_REQUEST[0].upper()}{REFUSED_EVERY_REQUEST[1:]}."
     return rendered
 

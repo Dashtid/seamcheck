@@ -889,15 +889,20 @@ class NetWatch:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
+    def look(self, netstat_text: str, pids: Collection[int]) -> list[str]:
+        """What one netstat table shows that trips the watch: what net_problems finds for
+        `pids`, and, once start() has opened it, the watch's own listener missing."""
+        found = net_problems(netstat_text, pids)
+        own = self.own_address
+        if own is not None and own not in _listening(netstat_text, [os.getpid()]):
+            found.append("the network watch could not look: netstat does not show its socket")
+        return found
+
     def poll(self) -> None:
         """One look, in the caller's thread."""
         try:
             pids = self._pids()
-            text = _netstat()
-            found = net_problems(text, pids)
-            own = self.own_address
-            if own is not None and own not in _listening(text, [os.getpid()]):
-                found.append("the network watch could not look: netstat does not show its socket")
+            found = self.look(_netstat(), pids)
         except Exception as err:
             # A look that fails trips the watch: it fails closed.
             found = [f"the network watch could not look: {type(err).__name__}"]
@@ -1238,37 +1243,35 @@ def serve_command(
 # --- a run --------------------------------------------------------------------------
 
 
-class _LabRun:
-    """One lab run: what it starts, its checks, the probe run, and stopping it all."""
+class HelperRun:
+    """What every lab run starts on Windows: the helper on the snapshot, in the run's job
+    object, and the network watch over every process the run started (trees)."""
 
     def __init__(
         self,
-        engine: str,
-        mode: str,
         python: Path,
         snapshot: Path,
         vocab: HfVocab,
         run_dir: Path,
         roots: list[tuple[str, str]],
     ) -> None:
-        self.engine = engine
-        self.mode = mode
         self.python = python
         self.snapshot = snapshot
         self.vocab = vocab
         self.run_dir = run_dir
         self.roots = roots
         self.env = lab_env(run_dir, python)
-        self.capture = run_dir / CAPTURE_NAME
         self.helper: HelperClient | None = None
         self.trees: list[ProcessTree] = []
-        self.serve: ProcessTree | None = None
-        self.port: int | None = None
-        self.watch = NetWatch(self._pids)
+        self.watch = self.new_watch()
         try:
             self.job = Job()
         except OSError as err:
             raise LabError(f"the run's job object could not be made: {err}") from err
+
+    def new_watch(self) -> NetWatch:
+        """The run's network watch, over the processes of every tree."""
+        return NetWatch(self._pids)
 
     def _pids(self) -> set[int]:
         pids: set[int] = set()
@@ -1299,6 +1302,27 @@ class _LabRun:
         facts = client.call_ok("facts")
         check_identity(self.vocab, facts)
         return client, hello, facts
+
+
+class _LabRun(HelperRun):
+    """One lab run: what it starts, its checks, the probe run, and stopping it all."""
+
+    def __init__(
+        self,
+        engine: str,
+        mode: str,
+        python: Path,
+        snapshot: Path,
+        vocab: HfVocab,
+        run_dir: Path,
+        roots: list[tuple[str, str]],
+    ) -> None:
+        super().__init__(python, snapshot, vocab, run_dir, roots)
+        self.engine = engine
+        self.mode = mode
+        self.capture = run_dir / CAPTURE_NAME
+        self.serve: ProcessTree | None = None
+        self.port: int | None = None
 
     def start_serve(self, wrapper: Path, port: int) -> subprocess.Popen[bytes]:
         """Start serve through the wrapper, in the run's job, once its port is free and memory

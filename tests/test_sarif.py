@@ -23,6 +23,7 @@ from seamcheck.cli import _dump, main
 from seamcheck.disclosure import EMBARGOED, PUBLIC, REPORTED
 from seamcheck.gate import (
     FROM_LIBRARY,
+    FROM_RENDER,
     FROM_SERVE_CAPTURE,
     FROM_SLOT_FILE,
     PROMPT_SOURCES,
@@ -589,6 +590,23 @@ def test_a_run_of_backend_records_names_their_record_of_the_prompt(tmp_path):
     # The committed records hold the slot's IDs.
     slot = build_sarif([judged(make_channel("chat.user", found))], [""], tmp_path)
     assert slot["runs"][0]["tool"]["driver"]["rules"] == rules()
+
+
+def test_the_rules_say_how_the_render_server_records_the_prompt(tmp_path):
+    assert RECORD_OF_THE_PROMPT[FROM_RENDER] == (
+        "For vLLM's render server, that record is the list of prompt IDs its render endpoint "
+        "returns for the request (preprocessing only, no weights loaded)."
+    )
+    assert RECORD_IN_SHORT[FROM_RENDER] == "the prompt IDs vLLM's render endpoint returns"
+    assert set(RECORD_OF_THE_PROMPT) == set(RECORD_IN_SHORT) == set(PROMPT_SOURCES)
+    found = make_channel("chat.user", [("<a>", CONTROL_TOKEN)])
+    render = evaluate(make_record_2(found, source=FROM_RENDER), "run.json")
+    sarif = build_sarif([render], [""], tmp_path)
+    control = sarif["runs"][0]["tool"]["driver"]["rules"][0]
+    assert f"({RECORD_IN_SHORT[FROM_RENDER]});" in control["fullDescription"]["text"]
+    how = control["help"]["markdown"].split("\n\n")[1]
+    never = "It never judges an engine by its version number."
+    assert how == f"{HOW}{RECORD_OF_THE_PROMPT[FROM_RENDER]} {never}"
 
 
 def test_a_labelled_finding_carries_its_labels(tmp_path):

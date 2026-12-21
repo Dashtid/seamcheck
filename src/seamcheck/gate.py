@@ -51,11 +51,14 @@ SUPPORTED_SCHEMA = 2
 
 # Where a record's token IDs come from (engine.prompt_ids.source): the server's
 # slot, saved after each request; the IDs the library returns; the IDs serve's
-# model received, captured. A schema 1 record holds a slot's.
+# model received, captured; the IDs vLLM's render endpoint returns, with no
+# weights loaded. The library and the render endpoint report no prompt length
+# (count None). A schema 1 record holds a slot's.
 FROM_SLOT_FILE = "slot-file"
 FROM_LIBRARY = "library-return"
 FROM_SERVE_CAPTURE = "serve-capture"
-PROMPT_SOURCES = (FROM_SLOT_FILE, FROM_LIBRARY, FROM_SERVE_CAPTURE)
+FROM_RENDER = "render-token-ids"
+PROMPT_SOURCES = (FROM_SLOT_FILE, FROM_LIBRARY, FROM_SERVE_CAPTURE, FROM_RENDER)
 
 # Why a channel's verdicts are not trusted, in the order they are checked. When
 # its control fails or changes, seamcheck marks every probe error, the negative

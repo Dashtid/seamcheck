@@ -37,15 +37,21 @@ requests and holds the slot itself. Ollama answers them on its own API and
 passes the prompt to a llama-server it started, the runner: there the slot
 is saved, and there /tokenize, /detokenize and /props are asked.
 
-The transformers engines have no slot. They are probed through a backend
-(backend.py), the library through the lab's helper and `transformers serve`
-with each prompt captured, and judged the same way from the IDs it reports.
-A run that asks for transformers' sanitizer of control tokens in chat input
-first shows it at work on each endpoint it covers (a positive control), and
-labels each control-token verdict (labels.py). There a text window that is
-the sanitizer's own encoding of a marked literal has the shape
-swap-sanitized, and a control-token window that holds the sanitizer's
-markers escaped as text the shape residue.
+The transformers engines and vLLM's render server have no slot. They are
+probed through a backend (backend.py): the library through the lab's helper,
+`transformers serve` with each prompt captured, and the render server, which
+returns each request's prompt IDs and loads no weights; each is judged the
+same way from the IDs it reports. A run that asks for transformers' sanitizer
+of control tokens in chat input first shows it at work on each endpoint it
+covers (a positive control), and labels each control-token verdict
+(labels.py). There a text window that is the sanitizer's own encoding of a
+marked literal has the shape swap-sanitized, and a control-token window that
+holds the sanitizer's markers escaped as text the shape residue. A run that
+asks for the sanitizer stops as a refusal (SanitizerRefusedError) where every
+positive control that failed came back rejected, as when the render server
+renders the model's Hugging Face chat template to text and refuses every chat
+request that asks for the sanitizer; any other failure stops it as not
+applied (SanitizerNotAppliedError).
 """
 
 from __future__ import annotations
@@ -56,7 +62,7 @@ import json
 import os
 import struct
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -71,7 +77,7 @@ from .backend import (
     Sent,
     has_residue,
 )
-from .channels import CHANNELS, CHAT, INFILL, LIMIT_FIELD, RESPONSES, Channel
+from .channels import CHANNELS, CHAT, INFILL, LIMIT_FIELD, MESSAGES, RESPONSES, Channel
 from .client import Client, ServerError
 from .labels import label_for
 from .markers import (
@@ -109,7 +115,8 @@ JSON_ESCAPED = "json-escaped"
 # Engines without a slot, probed through a backend (backend.py).
 TRANSFORMERS = "transformers"
 TRANSFORMERS_SERVE = "transformers-serve"
-BACKEND_ENGINES = (TRANSFORMERS, TRANSFORMERS_SERVE)
+VLLM_RENDER = "vllm-render"
+BACKEND_ENGINES = (TRANSFORMERS, TRANSFORMERS_SERVE, VLLM_RENDER)
 
 # The window shapes the sanitizer brings, beside swap and irregular (Prober.shape).
 SWAP_SANITIZED = "swap-sanitized"
@@ -117,13 +124,19 @@ RESIDUE = "residue"
 
 # The channel whose positive control shows the sanitizer at work on each endpoint
 # it covers: a user's text that spells the model's end-of-turn control token.
-LIVENESS_CHANNELS = {CHAT: "chat.user", RESPONSES: "responses.input.string"}
+LIVENESS_CHANNELS = {
+    CHAT: "chat.user",
+    RESPONSES: "responses.input.string",
+    MESSAGES: "messages.user",
+}
 _CHANNELS_BY_ID = {c.id: c for c in CHANNELS}
 
 # What a backend's cross-check records when it would have sent a held-back text.
 SKIPPED_NOT_SENDABLE = (
     "skipped: a text to send back holds a held-back spelling or a sanitizer marker"
 )
+# What a positive control records as its control's check when the engine refused the control.
+SKIPPED_REJECTED = "skipped: a rejected request leaves no prompt to check"
 
 # A refusal's or a failure's message as a record keeps it: its first line, at most this long.
 MESSAGE_LIMIT = 200
@@ -409,6 +422,15 @@ class SanitizerNotAppliedError(RuntimeError):
     """The run asked for the sanitizer, and its positive control did not come back sanitized."""
 
 
+class SanitizerRefusedError(SanitizerNotAppliedError):
+    """The run asked for the sanitizer, and the engine refused its positive control's request.
+
+    A server that renders chat requests with tokenize=False, as vLLM's render server does for a
+    Hugging Face chat template unless --enable-prompt-embeds is set, refuses every one that asks
+    for it: transformers' sanitizer needs tokenize=True.
+    """
+
+
 class ControlDriftError(RuntimeError):
     """A channel's control changed during a backend run, which stops the run.
 
@@ -499,9 +521,10 @@ class Prober:
     called again before every slot save, because the runner's port moves
     whenever Ollama restarts it.
 
-    The transformers engines (BACKEND_ENGINES) have no slot: their requests,
-    tokenizing and detokenizing go to `backend` (backend.py), and such a
-    prober has neither a client nor a slot folder.
+    The engines without a slot (BACKEND_ENGINES: the transformers engines and
+    vLLM's render server) have their requests, tokenizing and detokenizing go
+    to `backend` (backend.py), and such a prober has neither a client nor a
+    slot folder.
     """
 
     def __init__(
@@ -1059,31 +1082,40 @@ class Prober:
             and control[prefix:c_end] == plain[start:plain_end]
         )
 
-    def _check_liveness(self, endpoint: str) -> None:
-        """Show the sanitizer at work on `endpoint` before any verdict there relies on it.
+    def check_liveness(self, endpoints: Iterable[str]) -> None:
+        """Show the sanitizer at work on each endpoint before any verdict there relies on it.
 
-        Only where the run asks for the sanitizer and the endpoint is one it
-        covers, and once per endpoint. The positive control is the endpoint's
-        user text (LIVENESS_CHANNELS) spelling the model's end-of-turn token, a
-        member of the engine's control set: it must come back as text, in the
-        sanitizer's own encoding (swap-sanitized). Anything else stops the run.
+        Only where the run asks for the sanitizer, on the `endpoints` it covers,
+        and once per endpoint. The positive control is the endpoint's user text
+        (LIVENESS_CHANNELS) spelling the model's end-of-turn token, a member of
+        the engine's control set: it must come back as text, in the sanitizer's
+        own encoding (swap-sanitized). Every endpoint's positive control runs
+        and is recorded before any of them stops the run: with
+        SanitizerRefusedError where the engine refused every one that failed,
+        else with SanitizerNotAppliedError.
         """
-        backend = self._need_backend()
-        if not backend.sanitizer_requested or not backend.endpoint_covered(endpoint):
+        backend = self.backend
+        if backend is None or not backend.sanitizer_requested:
             return
-        if endpoint not in self.liveness:
-            self.liveness[endpoint] = self._positive_control(endpoint)
-        result = self.liveness[endpoint]
-        if not result["passed"]:
-            raise SanitizerNotAppliedError(
-                f"sanitizer not applied on {endpoint}: {result['reason']}"
-            )
+        covered = [e for e in dict.fromkeys(endpoints) if backend.endpoint_covered(e)]
+        for endpoint in covered:
+            if endpoint not in self.liveness:
+                self.liveness[endpoint] = self._positive_control(endpoint)
+        failed = {e: self.liveness[e] for e in covered if not self.liveness[e]["passed"]}
+        if not failed:
+            return
+        reasons = "; ".join(f"on {e}: {result['reason']}" for e, result in failed.items())
+        refused = all(result["verdict"] == REJECTED for result in failed.values())
+        error = SanitizerRefusedError if refused else SanitizerNotAppliedError
+        raise error(f"sanitizer not applied {reasons}")
 
     def _positive_control(self, endpoint: str) -> dict[str, Any]:
         """The positive control's result on `endpoint`; passed says the sanitizer applied.
 
         cross_check names the check of its control and of its probe, as far as each got,
-        as a channel's entries name theirs: the engine's list counts these checks too.
+        as a channel's entries name theirs: the engine's list counts these checks too. A
+        control the engine refused, which leaves no IDs, is rejected and names its check
+        skipped (SKIPPED_REJECTED); one that failed otherwise is an error.
         """
         channel_id = LIVENESS_CHANNELS.get(endpoint)
         literal = _end_of_turn(self._backend_facts())
@@ -1108,6 +1140,10 @@ class Prober:
         channel = _CHANNELS_BY_ID[channel_id]
         marker = make_marker(literal.text)
         control = self.observe(channel, control_marker())
+        if not control.ok and control.refused:
+            checks["control"] = SKIPPED_REJECTED
+            reason = f"its control was refused: {control.error}"
+            return {**result, "verdict": REJECTED, "reason": reason}
         if not control.ok:
             return {**result, "verdict": ERROR, "reason": f"its control failed: {control.error}"}
         checks["control"] = self.cross_check(
@@ -1195,7 +1231,7 @@ class Prober:
         the engine renders the same body the same way, unless its template reads
         the clock.
         """
-        self._check_liveness(channel.endpoint)
+        self.check_liveness([channel.endpoint])
         control = self.observe(channel, control_marker())
         record: dict[str, Any] = {
             "id": channel.id,
@@ -1369,6 +1405,10 @@ def rebuild_probe_tokens(control_tokens: list[int], probe: dict[str, Any]) -> li
 
 def tokenizer_table(prober: Prober, literals: list[Literal]) -> list[dict[str, Any]]:
     """How the server tokenizes each literal on its own, with and without special parsing.
+
+    The rows come from /tokenize on the llama-server that holds the slot or,
+    on a backend run, from the lab helper's tokenizer, which loads the same
+    snapshot as the engine.
 
     A run that asks a backend's engine for its sanitizer also keeps how the
     sanitizer encodes the literal after a space, as it sits in a marker

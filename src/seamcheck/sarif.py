@@ -29,6 +29,7 @@ from .disclosure import NONE
 from .gate import (
     EXIT_CODES,
     FROM_LIBRARY,
+    FROM_RENDER,
     FROM_SERVE_CAPTURE,
     FROM_SLOT_FILE,
     PROMPT_SOURCES,
@@ -69,11 +70,14 @@ RECORD_OF_THE_PROMPT = {
     "`apply_chat_template` returns for the request.",
     FROM_SERVE_CAPTURE: "For `transformers serve`, that record is the list of token IDs serve "
     "hands its model for the request, captured while it runs.",
+    FROM_RENDER: "For vLLM's render server, that record is the list of prompt IDs its render "
+    "endpoint returns for the request (preprocessing only, no weights loaded).",
 }
 RECORD_IN_SHORT = {
     FROM_SLOT_FILE: "the server's saved slot",
     FROM_LIBRARY: "the token IDs the library returns",
     FROM_SERVE_CAPTURE: "the token IDs serve hands its model, captured",
+    FROM_RENDER: "the prompt IDs vLLM's render endpoint returns",
 }
 _NEVER = "It never judges an engine by its version number."
 
