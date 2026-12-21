@@ -11,6 +11,7 @@ import base64
 import contextlib
 import ctypes
 import errno
+import gc
 import hashlib
 import importlib.util
 import io
@@ -824,6 +825,8 @@ def test_the_pin_reads_real_sockets_by_their_inodes_and_protocols():
     release = tuple(int(part) for part in re.findall(r"[0-9]+", platform.release())[:2])
     stream = "UNIX-STREAM" if release >= (5, 15) else "UNIX"
     proc, pid, task = render.Proc(), os.getpid(), threading.get_native_id()
+    # Garbage from earlier tests may hold fds that a collection between the two reads would close.
+    gc.collect()
     before = sorted(os.listdir("/proc/thread-self/fd"))
     sockets = render.own_sockets()
     try:
