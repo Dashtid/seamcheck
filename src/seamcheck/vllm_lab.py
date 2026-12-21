@@ -5,7 +5,7 @@ vllm-lab runs on Windows and drives wsl.exe. lab.json, which stays in the lab, n
 (it must be DISTRO), its Linux user, the boot script, the server's venv and run root, and the
 hashes the lab was built with (read_lab): no lab path lives in the package. The helper runs on
 Windows from the transformers lab venv, started as transformers-lab starts it
-(hf_lab.HelperRun), for REPLAY's renders, the tokenizer and the snapshot's facts.
+(hf_lab.HelperRun), for the replay check's renders, the tokenizer and the snapshot's facts.
 
 Before anything starts, vllm-lab checks the snapshot, that no other engine runs
 (check_one_engine) and that memory is free. The distro's marker must answer before vllm-lab
@@ -114,9 +114,9 @@ FORWARD_TIMEOUT = 10.0
 DATE_MARGIN = datetime.timedelta(minutes=30)
 LOOPBACK_HOSTS = ("127.0.0.1", "::1")
 WSL_CONF = "/etc/wsl.conf"
-# wsl.conf at stage 2, by section and key as configparser reads them, keys in lower case: each
-# value as given, or None for one the lab chooses (the hostname, and user.default, which must be
-# lab.json's user).
+# The wsl.conf vllm-lab requires, by section and key as configparser reads them, keys in lower
+# case: each value as given, or None for one the lab chooses (the hostname, and user.default,
+# which must be lab.json's user).
 STAGE_2: dict[str, dict[str, str | None]] = {
     "boot": {"systemd": "false"},
     "automount": {"enabled": "false", "mountfstab": "false"},
@@ -145,9 +145,12 @@ ACCESS_LOG = re.compile(
 LOOPBACK_CLIENT = re.compile(r"127\.0\.0\.1:([1-9][0-9]{0,4})")
 # Printed at start and kept in labfacts.json; vllm-lab does not check them.
 PRECONDITIONS = (
-    "no seamcheck lab runs on a port other than its default",
-    "no CI job runs in another WSL distro",
-    "no agent fan-out runs beside the lab run",
+    "no seamcheck lab runs on a port other than its default, and no other engine runs: the "
+    "one-engine check sees the labs' default ports, llama-server.exe, ollama.exe and Docker "
+    "Desktop's distro only",
+    "nothing runs in another WSL distro: the distros share the VM's memory and network, "
+    f"127.0.0.1:{PORT} included",
+    "no other memory-heavy work runs beside the lab run",
 )
 # How a record whose network watch tripped is marked aborted, as hf_lab marks one.
 TRIPPED = "the network watch saw a socket off loopback, or could not look"
@@ -238,7 +241,7 @@ ERRORS: tuple[type[Exception], ...] = (*hf_lab.ERRORS, RenderError, StartCheckEr
 class LabConfig:
     """lab.json: the lab's distro, its user, and the paths and hashes inside it. Lab-only: a
     record names its paths by placeholders, and labfacts.json keeps them. The lab's setup writes
-    these keys from its template; the venv's lock lies beside the venv, so it has no key."""
+    these keys; the venv's lock lies beside the venv, so it has no key."""
 
     distro: str
     user: str
@@ -246,7 +249,7 @@ class LabConfig:
     boot_sha256: str
     venv: str
     lock_sha256: str
-    # The Ubuntu image the setup started from, and the rootfs it imported once edited.
+    # The hashes of the image the lab's distro was built from and of the rootfs it imported.
     image_sha256: str
     rootfs_sha256: str
     run_root: str
@@ -375,7 +378,7 @@ def terminate(wsl: Wsl) -> None:
 
 
 def check_wsl_conf(text: str, user: str) -> None:
-    """wsl.conf must be stage 2 (STAGE_2), with `user` as the default user."""
+    """wsl.conf must be the one vllm-lab requires (STAGE_2), with `user` as the default user."""
     parser = configparser.ConfigParser(interpolation=None)
     try:
         parser.read_string(text)
@@ -397,7 +400,10 @@ def check_wsl_conf(text: str, user: str) -> None:
     if not found.get("network", {}).get("hostname"):
         differ.append("[network] names no hostname")
     if differ:
-        raise LabError("the distro's wsl.conf is not stage 2: " + "; ".join(differ))
+        raise LabError(
+            "the distro's wsl.conf is not the one vllm-lab requires (vllm_lab.STAGE_2): "
+            + "; ".join(differ)
+        )
 
 
 def nsswitch_hosts(text: str) -> list[list[str]]:
@@ -408,9 +414,9 @@ def nsswitch_hosts(text: str) -> list[list[str]]:
 
 def check_distro(config: LabConfig, wsl: Wsl) -> dict[str, Any]:
     """The distro's isolation, checked from inside once it booted fresh: the marker; the boot
-    script's hash; wsl.conf at stage 2; no Windows drive; interop off, so that its copy of
-    cmd.exe cannot run; an empty resolv.conf and `hosts: files`. Returns what labfacts.json keeps
-    of them."""
+    script's hash; the wsl.conf vllm-lab requires (STAGE_2); no Windows drive; interop off, so
+    that its copy of cmd.exe cannot run; an empty resolv.conf and `hosts: files`. Returns what
+    labfacts.json keeps of them."""
 
     def run(*command: str) -> WslAnswer:
         return wsl(in_distro(config, *command))
@@ -1044,9 +1050,13 @@ def check_content_format(lines: Sequence[str], mode: str) -> str:
 
     found = detected_format(lines)
     if found is None:
-        raise LabError("the render server logged no content format by ready: REPLAY needs it")
+        raise LabError(
+            "the render server logged no content format by ready: the replay check needs it"
+        )
     if found not in CONTENT_FORMATS:
-        raise LabError(f"the render server logged the content format {found!r}, unknown to REPLAY")
+        raise LabError(
+            f"the render server logged the content format {found!r}, unknown to the replay check"
+        )
     if mode == OFF and found != STRING:
         raise LabError(
             f"the render server detected the chat template's content format as {found!r}: "
@@ -1486,7 +1496,8 @@ def run(
 
     check_os()
     if mode not in RENDER_MODES:
-        raise LabError(f"the render server runs in mode {', '.join(RENDER_MODES)}, not {mode!r}")
+        modes = f"{', '.join(RENDER_MODES[:-1])} or {RENDER_MODES[-1]}"
+        raise LabError(f"the render server runs in mode {modes}, not {mode!r}")
     if not 0 < port < 65536:
         raise ValueError(f"port {port} is out of range")
     config = read_lab(Path(lab_file))

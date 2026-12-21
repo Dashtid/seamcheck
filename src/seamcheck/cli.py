@@ -1422,8 +1422,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--venv",
         required=True,
-        help="the transformers lab venv, whose Python runs the helper: REPLAY's renders, the "
-        "tokenizer and the snapshot's facts",
+        help="the transformers lab venv, whose Python runs the helper: the replay check's "
+        "renders, the tokenizer and the snapshot's facts",
     )
     p.add_argument(
         "--lab",

@@ -179,7 +179,8 @@ def finish_render(endpoint: str, body: Body, mode: str = OFF) -> Body:
     if endpoint not in RENDER_PATHS:
         raise ValueError(f"the render server has no {endpoint}")
     if mode not in RENDER_MODES:
-        raise ValueError(f"the render server runs in mode {', '.join(RENDER_MODES)}, not {mode!r}")
+        modes = f"{', '.join(RENDER_MODES[:-1])} or {RENDER_MODES[-1]}"
+        raise ValueError(f"the render server runs in mode {modes}, not {mode!r}")
     if body.get("model", SERVED_MODEL) != SERVED_MODEL:
         raise ValueError(f"a render request names the model {SERVED_MODEL!r}")
     refused = sorted(set(body) & set(_REFUSED_FIELDS))

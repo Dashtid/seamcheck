@@ -516,7 +516,7 @@ def test_a_sanitizer_that_answered_200_stops_the_run_as_possibly_applied(render,
         message += "; the endpoint and the chat render of the port's chat body agree; the helper "
         message += "differs"
     assert str(caught.value) == message
-    assert message.startswith("possibly applied: ")
+    assert message.startswith("possibly applied: the replay check ran unsanitized; triage: ")
 
 
 def test_off_mode_asks_for_no_positive_control(render):

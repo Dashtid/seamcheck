@@ -66,7 +66,7 @@ from .vllm_convert import (
 # Where the backend's IDs come from, as its facts name it (gate.FROM_RENDER).
 RENDER_IDS = "render-token-ids"
 # How a disagreement starts where the run asks for the sanitizer: REPLAY renders unsanitized.
-POSSIBLY_APPLIED = "possibly applied: REPLAY ran unsanitized; triage"
+POSSIBLY_APPLIED = "possibly applied: the replay check ran unsanitized; triage"
 # A model the server does not serve, which it must refuse with 404.
 OTHER_MODEL = "not-seamcheck"
 # A server that is gone, hangs or answers garbage: no status to record.
@@ -167,9 +167,8 @@ class RenderBackend(_HelperBackend):
         timeout: float = DEFAULT_TIMEOUT,
     ) -> None:
         if mode not in RENDER_MODES:
-            raise ValueError(
-                f"the render server runs in mode {', '.join(RENDER_MODES)}, not {mode!r}"
-            )
+            modes = f"{', '.join(RENDER_MODES[:-1])} or {RENDER_MODES[-1]}"
+            raise ValueError(f"the render server runs in mode {modes}, not {mode!r}")
         if content_format not in CONTENT_FORMATS:
             raise ValueError(f"unknown content format {content_format!r}")
         _check_loopback(client.base_url)

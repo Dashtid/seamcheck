@@ -72,8 +72,8 @@ LAB = {
     "interop_test": INTEROP,
 }
 CONFIG = vllm_lab.LabConfig(**LAB)
-# The keys of the lab setup's lab.template.json, which writes lab.json: change both or neither.
-TEMPLATE_KEYS = [
+# lab.json's keys, in the order a lab's setup writes them.
+SETUP_KEYS = [
     "distro",
     "user",
     "boot",
@@ -90,7 +90,7 @@ RELAY = 4242
 # A launch command no refused run may get to.
 NEVER = ["never-started.exe"]
 
-# wsl.conf at stage 2, with the lab's user as its default and a made-up host name.
+# The wsl.conf vllm-lab requires, with the lab's user as its default and a made-up host name.
 WSL_CONF = """\
 [boot]
 systemd = false
@@ -280,13 +280,13 @@ def test_lab_json_names_the_labs_distro_user_paths_and_hashes(tmp_path):
     assert vllm_lab.read_lab(_lab_file(tmp_path)) == CONFIG
 
 
-def test_a_lab_json_the_labs_setup_writes_from_its_template_is_read(tmp_path):
-    # The template's keys in its order, each filled in as the setup fills it.
+def test_a_lab_json_as_the_labs_setup_writes_it_is_read(tmp_path):
+    # lab.json's keys in the setup's order, each filled in as the setup fills it.
     path = tmp_path / "lab.json"
-    lab_json = json.dumps({key: LAB[key] for key in TEMPLATE_KEYS}, indent=4) + "\n"
+    lab_json = json.dumps({key: LAB[key] for key in SETUP_KEYS}, indent=4) + "\n"
     path.write_text(lab_json, encoding="utf-8")
     assert vllm_lab.read_lab(path) == CONFIG
-    assert sorted(TEMPLATE_KEYS) == sorted(field.name for field in dataclasses.fields(CONFIG))
+    assert sorted(SETUP_KEYS) == sorted(field.name for field in dataclasses.fields(CONFIG))
 
 
 def test_a_missing_lab_json_is_refused(tmp_path):
@@ -428,7 +428,7 @@ def test_the_distros_checks_read_wsl_conf_and_run_in_order():
     assert wsl.calls == DISTRO_CHECKS
 
 
-def test_wsl_conf_at_stage_2_passes():
+def test_the_wsl_conf_vllm_lab_requires_passes():
     vllm_lab.check_wsl_conf(WSL_CONF, USER)
 
 
@@ -461,7 +461,7 @@ def test_wsl_conf_at_stage_2_passes():
         "unreadable",
     ],
 )
-def test_wsl_conf_off_stage_2_is_refused(old, new, message):
+def test_a_wsl_conf_other_than_the_one_vllm_lab_requires_is_refused(old, new, message):
     assert old in WSL_CONF
     with pytest.raises(LabError) as caught:
         vllm_lab.check_wsl_conf(WSL_CONF.replace(old, new), USER)
@@ -485,7 +485,7 @@ def test_nsswitch_hosts_lines_are_read_without_comments():
         ({READ_WSL_CONF: WslAnswer(1, "")}, "the distro's /etc/wsl.conf cannot be read"),
         (
             {READ_WSL_CONF: WslAnswer(0, WSL_CONF.replace("enabled = false", "enabled = true"))},
-            "the distro's wsl.conf is not stage 2",
+            "the distro's wsl.conf is not the one vllm-lab requires (vllm_lab.STAGE_2)",
         ),
         ({DRIVES: WslAnswer(0, "")}, "the distro has /mnt/c: Windows' drives are mounted"),
         ({DRIVES: WslAnswer(126, "")}, "the distro's /mnt/c cannot be checked"),
@@ -507,7 +507,7 @@ def test_nsswitch_hosts_lines_are_read_without_comments():
         "another-boot-script",
         "boot-script-unreadable",
         "wsl-conf-unreadable",
-        "wsl-conf-not-stage-2",
+        "wsl-conf-not-the-required-one",
         "drives-mounted",
         "drives-unknown",
         "interop-test-missing",
@@ -942,9 +942,9 @@ def _format_log(name):
 
 @pytest.mark.parametrize("mode", ["off", "request", "server"])
 def test_a_content_format_must_be_logged_by_ready_in_every_mode(mode):
-    with pytest.raises(LabError, match="logged no content format by ready: REPLAY needs it"):
+    with pytest.raises(LabError, match="no content format by ready: the replay check needs it"):
         vllm_lab.check_content_format(["INFO Started the render server"], mode)
-    with pytest.raises(LabError, match="the content format 'markdown', unknown to REPLAY"):
+    with pytest.raises(LabError, match="content format 'markdown', unknown to the replay check"):
         vllm_lab.check_content_format([_format_log("markdown")], mode)
     assert vllm_lab.check_content_format([_format_log("string")], mode) == "string"
 
@@ -1525,7 +1525,7 @@ def _refused(
 def test_a_mode_the_render_server_does_not_run_in_is_refused_first(tmp_path, monkeypatch):
     wsl = FakeWsl()
     error = _refused(tmp_path, monkeypatch, mode="on", wsl=wsl)
-    assert str(error) == "the render server runs in mode off, request, server, not 'on'"
+    assert str(error) == "the render server runs in mode off, request or server, not 'on'"
     assert wsl.calls == [] and not (tmp_path / "run").exists()
 
 
