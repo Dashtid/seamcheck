@@ -46,9 +46,11 @@ of control tokens in chat input first shows it at work on each endpoint it
 covers (a positive control), and labels each control-token verdict
 (labels.py). There a text window that is the sanitizer's own encoding of a
 marked literal has the shape swap-sanitized, and a control-token window that
-holds the sanitizer's markers escaped as text the shape residue. An engine
-that refuses a positive control's request, as the render server refuses every
-chat request that asks for the sanitizer, stops the run as a refusal.
+holds the sanitizer's markers escaped as text the shape residue. A run that
+asks for the sanitizer stops as a refusal (SanitizerRefusedError) where every
+positive control that failed came back rejected, as the render server refuses
+every chat request that asks for it; any other failure stops it as not
+applied (SanitizerNotAppliedError).
 """
 
 from __future__ import annotations
@@ -1401,6 +1403,10 @@ def rebuild_probe_tokens(control_tokens: list[int], probe: dict[str, Any]) -> li
 
 def tokenizer_table(prober: Prober, literals: list[Literal]) -> list[dict[str, Any]]:
     """How the server tokenizes each literal on its own, with and without special parsing.
+
+    The rows come from /tokenize on the llama-server that holds the slot or,
+    on a backend run, from the lab helper's tokenizer, which loads the same
+    snapshot as the engine.
 
     A run that asks a backend's engine for its sanitizer also keeps how the
     sanitizer encodes the literal after a space, as it sits in a marker
