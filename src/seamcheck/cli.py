@@ -1444,8 +1444,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--sanitizer",
         required=True,
         choices=SANITIZER_MODES[VLLM_RENDER],
-        help="sanitize_control_tokens for the run: off; request, asked for by each chat-shaped "
-        "request; server, set by the server's --default-chat-template-kwargs",
+        help="sanitize_control_tokens for the run: off; request, asked for by each chat request "
+        "(chat completions, Responses and Messages); server, set by the server's "
+        "--default-chat-template-kwargs",
     )
     p.add_argument(
         "--channels",

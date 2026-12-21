@@ -366,7 +366,7 @@ def check_marker(config: LabConfig, wsl: Wsl) -> None:
     if wsl(in_distro(config, "/usr/bin/test", "-f", MARKER)).code != 0:
         raise LabError(
             f"the distro {DISTRO} has no {MARKER}: it is not the lab's, so vllm-lab terminates "
-            "nothing and starts nothing in it"
+            "nothing and starts no server in it"
         )
 
 

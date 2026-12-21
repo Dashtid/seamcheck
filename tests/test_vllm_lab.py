@@ -535,7 +535,7 @@ def _render_run(tmp_path, wsl):
 def test_without_the_marker_vllm_lab_terminates_nothing(tmp_path):
     wsl = FakeWsl({MARKER: WslAnswer(1, "")})
     lab_run = _render_run(tmp_path, wsl)
-    with pytest.raises(LabError, match="terminates nothing and starts nothing in it"):
+    with pytest.raises(LabError, match="terminates nothing and starts no server in it"):
         lab_run.prepare_distro()
     assert lab_run.shut_down() == []
     assert wsl.calls == [MARKER]
