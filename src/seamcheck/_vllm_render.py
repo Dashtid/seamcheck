@@ -51,13 +51,13 @@ Ops:
 The watch looks every POLL_INTERVAL seconds from hello on, over the trees of the facts script
 and the server (Tree): their processes, the sockets in the fd folders of each one's tasks, and
 /proc/net's tables, which show every distro's sockets. A socket in tcp, tcp6, udp or udp6 must
-keep round 1's loopback rules (net_problems), and one in any other table read (OTHER_TABLES)
+keep the loopback rules (net_problems), and one in any other table read (OTHER_TABLES)
 trips the watch. For each fd whose link names a socket, the watch pins the file the fd holds,
 with an O_PATH open of the fd's /proc path, and reads the socket's inode and the protocol sockfs
 names it by from that one file, so the two always belong to the same socket: AF_UNIX's and
 AF_NETLINK's stay on the machine, the tables judge the sockets of their own protocols, and a
 socket of any other protocol, such as AF_VSOCK's, which can reach the host, trips the watch. So
-does a look that fails (ruling S3). The watch sees the sockets the trees' fd tables hold at each
+does a look that fails. The watch sees the sockets the trees' fd tables hold at each
 look; the filter keeps io_uring, whose rings can hold sockets no fd table shows, from the
 trees. Not seen: a socket that lives between two looks, one in flight in an SCM_RIGHTS message,
 and one held by a ring made outside the trees and passed in, whose submissions need no syscall
@@ -158,7 +158,7 @@ FIXED_ENV = {
     "LANG": "C.UTF-8",
     "TZ": "UTC",
     "TOKENIZERS_PARALLELISM": "false",
-    # Round 1's offline switches.
+    # Hugging Face's offline switches.
     "HF_HUB_OFFLINE": "1",
     "TRANSFORMERS_OFFLINE": "1",
     "HF_HUB_DISABLE_TELEMETRY": "1",
@@ -519,7 +519,7 @@ def _show(address: IPAddress, port: int) -> str:
 
 
 def net_problems(sockets: Iterable[Socket], owners: Mapping[int, int]) -> list[str]:
-    """What the watched sockets (`owners`: inode to PID) may not have, by round 1's rules.
+    """What the watched sockets (`owners`: inode to PID) may not have.
 
     A TCP socket with no remote end listens, and may do so on 127.0.0.1 only (in tcp6 as
     ::ffff:127.0.0.1); one with a remote end must have it on loopback. A UDP socket may be bound
@@ -642,7 +642,7 @@ class Tree:
     launcher that `owner` gives this root (`owner` takes a PID and a start time, and names a
     root by both): an orphan it adopted, which a double fork may have taken out of the session.
     `owner` alone places a child of the launcher, so that each orphan has one tree. Each member
-    started no earlier than the root, and than its parent where that is a member (ruling S5: a
+    started no earlier than the root, and than its parent where that is a member (so that a
     process whose PID was reused stays out). A member that is gone leaves the tree. Every member
     descends from the launcher, so it runs under the launcher's io_uring filter (deny_io_uring):
     the kernel copies the filter at each fork and clone, and execve keeps it. The watch reads
@@ -733,7 +733,7 @@ class Watch:
     Whatever net_problems finds trips the watch, as does any of the trees' sockets in
     OTHER_TABLES or of a protocol that protocol_problems finds no rule for, and so does a look
     that fails: any read or parse error, but for a process, a thread or an fd that goes while
-    it is read, an fd that another file takes over, or a table the kernel lacks (ruling S3).
+    it is read, an fd that another file takes over, or a table the kernel lacks.
     Every look must also find the launcher's own listener (`own`, its inode) on 127.0.0.1 in
     /proc/net/tcp, and, once server_listening is set, a listener of the trees on
     127.0.0.1:PORT.
