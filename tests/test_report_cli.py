@@ -1338,6 +1338,8 @@ def test_a_render_server_that_refuses_the_sanitizer_stops_before_channel_1(
         assert main(["summary", str(path), *markdown]) == 0
         assert capsys.readouterr().out.endswith(REFUSED_NOTE + "\n")
     assert gate.evaluate(record, "r.json").outcome == gate.INCOMPLETE
+    assert main(["check", str(path)]) == 2
+    assert "the record holds no channels" in capsys.readouterr().err
 
 
 def test_a_sanitizer_refused_on_some_endpoints_only_is_not_said_to_refuse_every_request(tmp_path):

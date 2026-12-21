@@ -79,9 +79,13 @@ PREDATES_FAMILIES = frozenset({FIRST, *OLLAMA_PAIR})
 OLLAMA = "Ollama"
 # The record schemas seamcheck writes: 0.1 wrote 1.
 SCHEMAS = frozenset({1, 2})
-# The modes that ask for the sanitizer: transformers' on, and the render server's request (each
-# request asks) and server (the server's default asks).
-SANITIZER_ON = frozenset({"sanitizer:on", "sanitizer:request", "sanitizer:server"})
+# The modes that ask for the sanitizer, by engine: on for the library and serve, and the render
+# server's request (each request asks) and server (the server's default asks).
+SANITIZER_ON = {
+    "transformers": frozenset({"sanitizer:on"}),
+    "transformers-serve": frozenset({"sanitizer:on"}),
+    "vllm-render": frozenset({"sanitizer:request", "sanitizer:server"}),
+}
 # The prompt sources whose engine reports no prompt length: the library, and the render server,
 # which answers no usage.
 UNCOUNTED = (FROM_LIBRARY, FROM_RENDER)
@@ -320,10 +324,10 @@ def check_schema_2(record):
     A backend run records evidence for every observation. The engine names, per endpoint,
     the checks its entries and its positive control went through, skipped ones left out; a
     slot run's one check is its render (apply-template), which its entries record as
-    matched. A mode of SANITIZER_ON goes with the sanitizer requested, and an observation with
-    the sanitizer in effect with a positive control that passed on its endpoint. The
-    disclosure lists exactly the leaks the evidence gives, in every state: none lists none,
-    and public keeps them listed.
+    matched. A mode of its engine's SANITIZER_ON goes with the sanitizer requested, and an
+    observation with the sanitizer in effect with a positive control that passed on its
+    endpoint. The disclosure lists exactly the leaks the evidence gives, in every state: none
+    lists none, and public keeps them listed.
     """
     engine = record["engine"]
     source = prompt_source(record)
@@ -361,7 +365,8 @@ def check_schema_2(record):
     }
     if source != FROM_SLOT_FILE:
         requested = engine["sanitizer"]["requested"]
-        assert isinstance(requested, bool) and (engine["mode"] in SANITIZER_ON) is requested
+        assert isinstance(requested, bool)
+        assert (engine["mode"] in SANITIZER_ON[engine["name"]]) is requested
     assert record["disclosure"]["leaks"] == leaks
 
 
@@ -1164,6 +1169,7 @@ def _a_leak_listed_twice(record):
         ("render-off", _mode_request),
         ("render-off", _mode_server),
         ("render-off", _sanitizer_requested),
+        ("library-on", _mode_request),
         ("library-on", _sanitizer_request_unknown),
         ("library-on", _no_positive_control),
         ("serve-on", _positive_control_failed),
@@ -1188,6 +1194,7 @@ def _a_leak_listed_twice(record):
         "mode-request-without-the-sanitizer",
         "mode-server-without-the-sanitizer",
         "render-sanitizer-in-mode-off",
+        "library-mode-request",
         "sanitizer-request-unknown",
         "no-positive-control",
         "positive-control-failed",

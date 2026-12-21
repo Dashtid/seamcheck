@@ -714,25 +714,47 @@ def test_no_positive_control_without_the_sanitizer():
 
 
 @pytest.mark.parametrize(
-    "options, tokenizer_options, reason",
+    "options, tokenizer_options, reason, error",
     [
-        ({"ignore_sanitizer": True}, {}, "<|im_end|> came back control-token, shape swap"),
-        ({"plain_forms": True}, {}, "<|im_end|> came back text, shape irregular"),
+        (
+            {"ignore_sanitizer": True},
+            {},
+            "<|im_end|> came back control-token, shape swap",
+            SanitizerNotAppliedError,
+        ),
+        (
+            {"plain_forms": True},
+            {},
+            "<|im_end|> came back text, shape irregular",
+            SanitizerNotAppliedError,
+        ),
         (
             {},
             {"cant_sanitize": {"<|im_end|>"}},
             "it came back rejected: ValueError: Can't sanitize '<|im_end|>'",
+            SanitizerRefusedError,
         ),
-        ({"no_control_set": True}, {}, "the engine reports no control set"),
-        ({"eos": "<think>"}, {}, "the engine names no end-of-turn token in its control set"),
+        (
+            {"no_control_set": True},
+            {},
+            "the engine reports no control set",
+            SanitizerNotAppliedError,
+        ),
+        (
+            {"eos": "<think>"},
+            {},
+            "the engine names no end-of-turn token in its control set",
+            SanitizerNotAppliedError,
+        ),
     ],
 )
-def test_a_sanitizer_not_shown_at_work_stops_the_run(options, tokenizer_options, reason):
+def test_a_sanitizer_not_shown_at_work_stops_the_run(options, tokenizer_options, reason, error):
     tokenizer = MergingTokenizer(**tokenizer_options)
     engine = FakeEngine(sanitize=True, tokenizer=tokenizer, **options)
     prober = _prober(engine)
     with pytest.raises(SanitizerNotAppliedError) as caught:
         prober.run_channel(LIBRARY["chat.system"], [IM_END])
+    assert type(caught.value) is error
     assert str(caught.value).startswith(f"sanitizer not applied on {CHAT}: {reason}")
     assert prober.liveness[CHAT]["passed"] is False
     assert {channel_id for channel_id, _ in engine.requests} <= {"chat.user"}
