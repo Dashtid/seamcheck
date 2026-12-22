@@ -14,8 +14,9 @@ server actually holds for the prompt.
 
 seamcheck also measures a sanitizer meant to stop this, transformers' `sanitize_control_tokens`, in
 the library and in `transformers serve` (the fourth result below), and through vLLM 0.35.0's render
-server (the fifth result), which, with transformers 5.20.0 or later, refuses every chat request
-that asks for the sanitizer wherever it renders the model's Hugging Face chat template to text.
+server (the fifth result, run with transformers 5.25.1), which, with transformers 5.20.0 or later,
+refuses every chat request that asks for the sanitizer wherever it renders the model's Hugging Face
+chat template to text.
 
 ## How it works
 
@@ -1183,14 +1184,14 @@ What the table says:
    `continue_final_message` error.
 4. Where vLLM renders the model's Hugging Face chat template to text, as it did here, the sanitizer
    cannot be turned on. With transformers 5.20.0 or later, which added it (5.25.1 here), asking for
-   it fails closed: of the chat requests vLLM renders, it refuses every one that asks for it,
-   rather than render it unsanitized. It renders a chat request to text (`tokenize=False`) and
-   tokenizes the text afterwards (`renderers/online_renderer.py`); transformers refuses
-   `sanitize_control_tokens=True` without `tokenize=True`, and vLLM answers HTTP 400. Two runs with
-   Qwen3 asked for it, one in each request's `chat_template_kwargs` and one as the server's
-   `--default-chat-template-kwargs`. In both, the positive controls were refused on chat
-   completions, Responses and Messages alike, and each run stopped there, so their records are
-   aborted, with `engine.sanitizer.refused` true, and not committed.
+   it fails closed: of the chat requests vLLM renders that way, it refuses every one that asks for
+   it, rather than render it unsanitized. It renders a chat request to text (`tokenize=False`) and
+   tokenizes the text afterwards (`renderers/online_renderer.py`, `renderers/base.py`);
+   transformers refuses `sanitize_control_tokens=True` without `tokenize=True`, and vLLM answers
+   HTTP 400. Two runs with Qwen3 asked for it, one in each request's `chat_template_kwargs` and one
+   as the server's `--default-chat-template-kwargs`. In both, the positive controls were refused
+   on chat completions, Responses and Messages alike, and each run stopped there, so their records
+   are aborted, with `engine.sanitizer.refused` true, and not committed.
 
    vLLM's source shows other paths, none of which seamcheck has run. vLLM 0.35.0 also accepts
    transformers 5.16.1 to 5.19, which have no such option: there vLLM drops
