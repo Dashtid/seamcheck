@@ -14,8 +14,8 @@ server actually holds for the prompt.
 
 seamcheck also measures a sanitizer meant to stop this, transformers' `sanitize_control_tokens`, in
 the library and in `transformers serve` (the fourth result below), and through vLLM 0.35.0's render
-server (the fifth result), which refuses every chat request that asks for the sanitizer wherever it
-renders the model's Hugging Face chat template to text.
+server (the fifth result), which, with transformers 5.20.0 or later, refuses every chat request
+that asks for the sanitizer wherever it renders the model's Hugging Face chat template to text.
 
 ## How it works
 
@@ -1182,20 +1182,39 @@ What the table says:
    `rejected` probe is Qwen3's prefill with `</think>`: vLLM answers HTTP 400 with transformers'
    `continue_final_message` error.
 4. Where vLLM renders the model's Hugging Face chat template to text, as it did here, the sanitizer
-   cannot be turned on, and asking for it fails closed: vLLM refuses every chat request that asks
-   for it rather than render the request unsanitized. It renders a chat request to text
-   (`tokenize=False`) and tokenizes the text afterwards (`renderers/online_renderer.py`);
-   transformers refuses `sanitize_control_tokens=True` without `tokenize=True`, and vLLM answers
-   HTTP 400. Two runs with Qwen3 asked for it, one in each request's `chat_template_kwargs` and one
-   as the server's `--default-chat-template-kwargs`. In both, the positive controls were refused on
-   chat completions, Responses and Messages alike, and each run stopped there, so their records are
-   aborted, with `engine.sanitizer.refused` true, and not committed. vLLM's source shows other
-   paths, none of which seamcheck has run. It renders with `tokenize=True` under
-   `--enable-prompt-embeds`, and for a Mistral tokenizer, which its default tokenizer mode picks
-   for a model in Mistral's own format. It renders some models without a Hugging Face chat
-   template: for Kimi K3 and DeepSeek V4.1 that mode picks renderers that call their tokenizers'
-   own encoders with `tokenize=True`, and it renders gpt-oss in the Harmony format without reading
-   `chat_template_kwargs`, so there a request that asks for the sanitizer is rendered without it.
+   cannot be turned on. With transformers 5.20.0 or later, which added it (5.25.1 here), asking for
+   it fails closed: of the chat requests vLLM renders, it refuses every one that asks for it,
+   rather than render it unsanitized. It renders a chat request to text (`tokenize=False`) and
+   tokenizes the text afterwards (`renderers/online_renderer.py`); transformers refuses
+   `sanitize_control_tokens=True` without `tokenize=True`, and vLLM answers HTTP 400. Two runs with
+   Qwen3 asked for it, one in each request's `chat_template_kwargs` and one as the server's
+   `--default-chat-template-kwargs`. In both, the positive controls were refused on chat
+   completions, Responses and Messages alike, and each run stopped there, so their records are
+   aborted, with `engine.sanitizer.refused` true, and not committed.
+
+   vLLM's source shows other paths, none of which seamcheck has run. vLLM 0.35.0 also accepts
+   transformers 5.16.1 to 5.19, which have no such option: there vLLM drops
+   `sanitize_control_tokens` without an error unless the chat template reads a variable of that
+   name (`renderers/hf.py`), so the request renders unsanitized. Under `--enable-prompt-embeds` it
+   renders with `tokenize=True`, though a request that carries prompt embeddings is also rendered
+   to text first, so with transformers 5.20.0 or later it gets HTTP 400 if it asks for the
+   sanitizer. For a Mistral tokenizer, which its default tokenizer mode picks for a model in
+   Mistral's own format, it renders with `tokenize=True` too, but it refuses a request's own
+   `chat_template_kwargs` on chat completions and Messages with HTTP 400, while on Responses, and
+   from `--default-chat-template-kwargs` on all three APIs, mistral-common drops
+   `sanitize_control_tokens` as a field it does not know, without an error. For some models the
+   default tokenizer mode picks vLLM's own renderers instead of a Hugging Face chat template. The
+   renderers for Kimi K3 and DeepSeek V4.1 call their tokenizers' own encoders with
+   `tokenize=True`; DeepSeek V4.1's tokenizer never reads the option, but escapes most
+   special-token spellings in client text itself. The renderers for DeepSeek V3.2, DeepSeek V4 and
+   the Inkling models never read the option, so there a request that asks for the sanitizer is
+   rendered without it, and without an error. gpt-oss is rendered in the Harmony format without
+   reading `chat_template_kwargs`, again without an error, and Harmony does not need the
+   sanitizer: by the source of oss-harmony 0.0.11 and 0.0.12 (vLLM 0.35.0 requires 0.0.11 or
+   later), it writes control tokens only for the message's structure and encodes the strings from
+   a request as ordinary tokens, except that a content type's leading `<|constrain|>` merges into
+   the `<|constrain|>` it writes before every content type, so a spelling sent as text adds no
+   control token.
 5. `check` fails both committed records.
 
 How sure: all 1,388 `control-token` and 68 `text` verdicts have shape `swap` (every `text` verdict
@@ -1208,9 +1227,11 @@ a commit in main's history from before the version moved on from 0.2.0 (so `tool
 
 This result does not cover:
 
-- Other vLLM versions, its GPU builds, and platforms other than a WSL2 distro on Windows.
+- Other vLLM versions and its GPU builds, other transformers releases, and platforms other than a
+  WSL2 distro on Windows.
 - vLLM's API server with a model loaded: the render server converts and renders a request with
   the API server's own code, but it is another process.
+- vLLM's Rust frontend, which 0.35.0 uses only when asked to (`VLLM_USE_RUST_FRONTEND=1`).
 - The sanitizer with a Mistral tokenizer, under `--enable-prompt-embeds`, or for a model vLLM
   renders without a Hugging Face chat template, such as Kimi K3, DeepSeek V4.1 or gpt-oss.
 - A tokenizer whose config turns the sanitizer on by default, which the server would leave off:
