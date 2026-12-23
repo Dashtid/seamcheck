@@ -142,7 +142,10 @@ class FakeServer:
     last request's tokens in the real file format. Each answer reports the
     prompt tokens reused from the slot as llama-server does; with
     `elsewhere_after`, requests after that many are served by a second slot
-    that is never saved, so the saved slot goes stale.
+    that is never saved, so the saved slot goes stale. With `chat_input_special`
+    off, as llama-server's --no-chat-input-special, a chat-like request's message
+    text is tokenized with special parsing off and its template text as before,
+    while /apply-template still returns the whole prompt as one string.
     """
 
     SPECIAL = {"<|im_start|>": 1000, "<|im_end|>": 1001, "<think>": 1002}
@@ -166,9 +169,11 @@ class FakeServer:
         unsupported: str | None = None,
         user_defined: frozenset[str] = frozenset(),
         tool_use_template: str | None = None,
+        chat_input_special: bool = True,
     ) -> None:
         self.slot_dir = slot_dir
         self.parse_special = parse_special
+        self.chat_input_special = chat_input_special
         self.n_saved_offset = n_saved_offset  # a non-zero offset makes the save answer lie
         if special is not None:
             self.SPECIAL = special
@@ -206,7 +211,8 @@ class FakeServer:
             return "".join(part.get("text", "") for part in value if isinstance(part, dict))
         return str(value or "")
 
-    def render(self, path: str, body: dict[str, Any]) -> str:
+    def render_parts(self, path: str, body: dict[str, Any]) -> list[tuple[str, bool]]:
+        """The rendered prompt in order, each part with whether it is message text."""
         if path in (CHAT, MESSAGES):
             parts = []
             if path == MESSAGES and body.get("system"):
@@ -217,14 +223,17 @@ class FakeServer:
             parts = [("user", text)]
         else:
             parts = [("raw", str(body.get("prompt") or body.get("input_prefix") or ""))]
-        out = ""
+        out: list[tuple[str, bool]] = []
         if self.drift_after is not None and self.served > self.drift_after:
-            out = "drift\n"
+            out.append(("drift\n", False))
         for role, text in parts:
             if self.strip:
                 text = text.replace(self.strip, "")
-            out += f"<|im_start|>{role}\n{text}<|im_end|>\n"
-        return out + "<|im_start|>assistant\n"
+            out += [(f"<|im_start|>{role}\n", False), (text, True), ("<|im_end|>\n", False)]
+        return [*out, ("<|im_start|>assistant\n", False)]
+
+    def render(self, path: str, body: dict[str, Any]) -> str:
+        return "".join(text for text, _ in self.render_parts(path, body))
 
     def tokenize(self, text: str, parse_special: bool) -> list[int]:
         out, i = [], 0
@@ -283,7 +292,14 @@ class FakeServer:
             raise ConnectionResetError(10054, "An existing connection was forcibly closed")
         if self.reject and self.reject in json.dumps(body):
             raise ServerError(400, path, json.dumps({"error": {"message": "refused"}}))
-        tokens = self.tokenize(self.render(path, body), self.parse_special)
+        if self.chat_input_special or path not in (CHAT, MESSAGES, RESPONSES):
+            tokens = self.tokenize(self.render(path, body), self.parse_special)
+        else:
+            tokens = [
+                token
+                for text, message in self.render_parts(path, body)
+                for token in self.tokenize(text, self.parse_special and not message)
+            ]
         cached = self.run_prompt(tokens)
         return token_counts(path, len(tokens), cached)
 

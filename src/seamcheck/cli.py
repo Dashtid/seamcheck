@@ -834,12 +834,23 @@ def cmd_lab(args: argparse.Namespace) -> int:
     # Absolute paths: the server runs with the work directory as its cwd.
     exe, model, work = (Path(p).resolve() for p in (args.server, args.model, args.work_dir))
     vocab = read_vocab(model)
+    chat_input_special = not args.no_chat_input_special
     engine: dict[str, Any] = {
         "name": "llama.cpp llama-server",
         "started_by": "seamcheck lab",
         "version": lab.engine_version(exe),
     }
-    server = lab.start(exe, model, work, port=args.port, ctx=args.ctx, threads=args.threads)
+    if not chat_input_special:
+        engine["mode"] = lab.NO_CHAT_INPUT_SPECIAL_MODE
+    server = lab.start(
+        exe,
+        model,
+        work,
+        port=args.port,
+        ctx=args.ctx,
+        threads=args.threads,
+        chat_input_special=chat_input_special,
+    )
     try:
         engine["args"] = server.args_redacted
         prober = Prober(
@@ -847,6 +858,10 @@ def cmd_lab(args: argparse.Namespace) -> int:
             server.slot_dir,
             prompts_dir=server.prompts_dir,
             generation_limit=args.generation_limit,
+            # The server tokenizes a request's string values apart from its template;
+            # /apply-template cannot show that, so the render check would differ by
+            # construction.
+            render_check=chat_input_special,
         )
         result = run_probe(
             prober,
@@ -1356,6 +1371,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=9931)
     p.add_argument("--ctx", type=int, default=4096)
     p.add_argument("--threads", type=int)
+    p.add_argument(
+        "--no-chat-input-special",
+        action="store_true",
+        help="start llama-server with --no-chat-input-special, which tokenizes the string "
+        "values of chat requests with special-token parsing off (experimental upstream; object "
+        "keys are not marked, and user-defined tokens still match; a build without the option "
+        "refuses to start); the record's engine mode says so, and the render cross-check is "
+        "skipped",
+    )
     p.set_defaults(func=cmd_lab)
 
     p = sub.add_parser(

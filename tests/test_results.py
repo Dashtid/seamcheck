@@ -19,6 +19,7 @@ import pytest
 
 from seamcheck import cli, disclosure
 from seamcheck.backend import APPLY_TEMPLATE, COUNT, CROSS_CHECKS, REPLAY, SKIPPED_NO_COUNT, Sent
+from seamcheck.channels import CHANNELS
 from seamcheck.client import Client
 from seamcheck.gate import (
     FINDINGS,
@@ -31,6 +32,7 @@ from seamcheck.gate import (
     load_record,
 )
 from seamcheck.helper import HelperClient
+from seamcheck.lab import NO_CHAT_INPUT_SPECIAL, NO_CHAT_INPUT_SPECIAL_MODE
 from seamcheck.labels import (
     DICT_KEY,
     KEY_OBJECT,
@@ -377,6 +379,112 @@ def check_schema_2(record):
 @pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
 def test_record_is_sane(path):
     check_sane(_load(path))
+
+
+LLAMA_SERVER_NAME = "llama.cpp llama-server"
+TEMPLATED_CHAT = frozenset(channel.id for channel in CHANNELS if channel.templated_chat)
+
+
+def check_chat_input_special(record):
+    """Assert llama-server's --no-chat-input-special is in the record's command line exactly
+    where its engine mode names it, and that a llama-server slot run holds a render check on
+    every templated chat observation exactly where it does not: with the option the server
+    tokenizes a request's string values apart from its template, which /apply-template
+    cannot show."""
+    engine = record["engine"]
+    flagged = engine.get("mode") == NO_CHAT_INPUT_SPECIAL_MODE
+    args = engine.get("args")
+    assert (isinstance(args, list) and NO_CHAT_INPUT_SPECIAL in args) is flagged
+    if not flagged:
+        if engine.get("name") == LLAMA_SERVER_NAME and prompt_source(record) == FROM_SLOT_FILE:
+            for channel in record["channels"]:
+                if channel["id"] not in TEMPLATED_CHAT:
+                    continue
+                if channel["control"].get("ok") is True:
+                    assert "cross_check" in channel["control"], channel["id"]
+                for probe in channel["probes"]:
+                    if "prompt_ids_sha256" in probe:
+                        assert "cross_check" in probe, (channel["id"], probe["literal"])
+        return
+    assert args.count(NO_CHAT_INPUT_SPECIAL) == 1
+    assert engine["name"] == LLAMA_SERVER_NAME
+    assert engine["started_by"] == "seamcheck lab"
+    assert prompt_source(record) == FROM_SLOT_FILE
+    assert engine["prompt_ids"]["cross_check"] == {}
+    for channel in record["channels"]:
+        for entry in (channel["control"], *channel["probes"]):
+            assert "cross_check" not in entry, channel["id"]
+
+
+@pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
+def test_a_record_names_no_chat_input_special_where_its_mode_does(path):
+    check_chat_input_special(_load(path))
+
+
+def _option_dropped(record):
+    record["engine"]["args"].remove(NO_CHAT_INPUT_SPECIAL)
+
+
+def _option_twice(record):
+    record["engine"]["args"].append(NO_CHAT_INPUT_SPECIAL)
+
+
+def _mode_dropped(record):
+    del record["engine"]["mode"]
+
+
+def _another_engine(record):
+    record["engine"]["name"] = OLLAMA
+
+
+def _started_by_its_user(record):
+    record["engine"]["started_by"] = "user"
+
+
+def _a_render_check_kept(record):
+    channel = record["channels"][0]
+    channel["control"]["cross_check"] = "match"
+    record["engine"]["prompt_ids"]["cross_check"] = {channel["endpoint"]: [APPLY_TEMPLATE]}
+
+
+def _a_probes_render_check_kept(record):
+    record["channels"][0]["probes"][0]["cross_check"] = "match"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _option_dropped,
+        _option_twice,
+        _mode_dropped,
+        _another_engine,
+        _started_by_its_user,
+        _a_render_check_kept,
+        _a_probes_render_check_kept,
+    ],
+)
+def test_a_run_without_chat_input_special_the_rule_refuses(tmp_path, change):
+    import test_report_cli as made  # only these tests need the fake runs
+
+    record = made._run_without_chat_input_special(tmp_path, render_check=False)
+    check_chat_input_special(record)
+    change(record)
+    with pytest.raises(AssertionError):
+        check_chat_input_special(record)
+
+
+def test_a_llama_server_run_with_the_option_off_keeps_its_render_checks(tmp_path):
+    import test_report_cli as made
+
+    record = made._llama_server_run(tmp_path, render_check=True)
+    check_sane(record)
+    check_chat_input_special(record)
+    # The same run without its render checks: check_sane allows any it holds, this rule
+    # asks for one on every templated chat observation.
+    unchecked = made._llama_server_run(tmp_path / "unchecked", render_check=False)
+    check_sane(unchecked)
+    with pytest.raises(AssertionError):
+        check_chat_input_special(unchecked)
 
 
 def check_count(source, entry, count, where):

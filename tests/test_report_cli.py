@@ -10,6 +10,7 @@ import _fake_hf_helper as fake
 import pytest
 from _build import STRING, FakeServer, tiny_model
 from test_probe_backend import FakeEngine, FakeServe, MergingTokenizer, RefusingRender
+from test_results import check_chat_input_special, check_sane
 
 from seamcheck import __version__, cli, disclosure, gate, lab
 from seamcheck.channels import CHAT, MESSAGES, RESPONSES
@@ -20,6 +21,9 @@ from seamcheck.hf_vocab import read_hf_vocab
 from seamcheck.labels import DICT_KEY, LEAK, OUTSIDE_CONTROL_SET
 from seamcheck.markers import CONTROL_AT_LOAD, NEGATIVE_CONTROL, SANITIZER_MARKERS
 from seamcheck.probe import (
+    CONTROL_TOKEN,
+    OLLAMA,
+    TEXT,
     TRANSFORMERS,
     TRANSFORMERS_SERVE,
     VLLM_RENDER,
@@ -112,6 +116,91 @@ def test_a_slot_record_is_schema_2_and_names_its_prompt_source(tmp_path):
     assert "labels" not in result["summary"]
     evaluation = gate.evaluate(result, "r.json")
     assert (evaluation.source, evaluation.disclosure) == ("slot-file", "none")
+
+
+def _llama_server_run(tmp_path, render_check, chat_input_special=True):
+    """A lab run's record as cmd_lab makes it, over a server where <think> is user-defined."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    model = tmp_path / "m.gguf"
+    model.write_bytes(tiny_model(TOKENS, TYPES))
+    server = FakeServer(
+        tmp_path,
+        special=SAME_IDS,
+        user_defined=frozenset({"<think>"}),
+        chat_input_special=chat_input_special,
+    )
+    prober = Prober(server, tmp_path, render_check=render_check)
+    work, exe = tmp_path / "work", tmp_path / "llama-server"
+    options = {"port": 9931, "ctx": 4096, "threads": None}
+    redacted = lab.build_args(exe, model, work, chat_input_special=chat_input_special, **options)[1]
+    engine = {"name": "llama.cpp llama-server", "started_by": "seamcheck lab"}
+    if not chat_input_special:
+        engine["mode"] = lab.NO_CHAT_INPUT_SPECIAL_MODE
+    engine["args"] = redacted
+    model_info = {"file": model.name, "chat_template_sha256": None}
+    channels = ["chat.user", "completion.prompt"]
+    return run_probe(prober, read_vocab(model), model_info, engine, channels)
+
+
+def _run_without_chat_input_special(tmp_path, render_check):
+    """A run on a server started with --no-chat-input-special, where <think> is user-defined."""
+    return _llama_server_run(tmp_path, render_check, chat_input_special=False)
+
+
+def test_a_run_without_chat_input_special_skips_the_render_check(tmp_path):
+    result = _run_without_chat_input_special(tmp_path, render_check=False)
+    chat, raw = result["channels"]
+    # Message text is tokenized with special parsing off, where only a user-defined
+    # spelling still matches; the raw prompt API is outside the option.
+    assert {p["literal"]: p["verdict"] for p in chat["probes"]} == {
+        "<|im_start|>": TEXT,
+        "<|im_end|>": TEXT,
+        "<think>": CONTROL_TOKEN,
+        "</s>": TEXT,
+        NEGATIVE_CONTROL: TEXT,
+    }
+    assert {p["literal"]: p["verdict"] for p in raw["probes"]} == {
+        "<|im_start|>": CONTROL_TOKEN,
+        "<|im_end|>": CONTROL_TOKEN,
+        "<think>": CONTROL_TOKEN,
+        "</s>": CONTROL_TOKEN,
+        NEGATIVE_CONTROL: TEXT,
+    }
+    entries = [e for c in result["channels"] for e in (c["control"], *c["probes"])]
+    assert not any("cross_check" in entry for entry in entries)
+    assert result["engine"]["prompt_ids"]["cross_check"] == {}
+    check_sane(result)
+    check_chat_input_special(result)
+
+
+def test_the_render_check_cannot_follow_a_server_without_chat_input_special(tmp_path):
+    # Why the run above skips it: /apply-template gives one flat string, and tokenizing
+    # it again turns a spelling the server kept as text into its ID.
+    result = _run_without_chat_input_special(tmp_path, render_check=True)
+    with pytest.raises(AssertionError):
+        check_sane(result)
+    chat = result["channels"][0]
+    assert chat["control"]["cross_check"] == "match"
+    checks = {p["literal"]: p["cross_check"] for p in chat["probes"]}
+    assert checks == {
+        "<|im_start|>": "differs",
+        "<|im_end|>": "differs",
+        "<think>": "match",
+        "</s>": "differs",
+        NEGATIVE_CONTROL: "match",
+    }
+
+
+def test_only_a_llama_server_prober_skips_the_render_check(tmp_path):
+    with pytest.raises(ValueError, match="only a llama-server prober"):
+        Prober(
+            FakeServer(tmp_path),
+            tmp_path,
+            engine=OLLAMA,
+            model="m",
+            generation_limit=1,
+            render_check=False,
+        )
 
 
 def test_a_model_file_that_is_not_the_servers_stops_the_run(tmp_path):
@@ -526,6 +615,13 @@ def test_a_llama_server_record_is_labelled_by_its_build():
     assert record_label(NATIVE) == "native"
 
 
+def test_a_llama_server_record_with_a_mode_keeps_its_build_in_its_labels():
+    record = _server("b13368-7b923e60a")
+    record["engine"]["mode"] = lab.NO_CHAT_INPUT_SPECIAL_MODE
+    name = "llama.cpp llama-server b13368-7b923e60a no-chat-input-special"
+    assert record_label(record) == gate.label(record) == name
+
+
 def test_summary_labels_fall_back_to_the_file_names_when_two_labels_clash():
     builds = [_server("b12845-b80ec40d0"), _server("b12910-0a1b2c3d4")]
     assert summary_labels(builds, ["a.json", "b.json"]) == [record_label(r) for r in builds]
@@ -636,6 +732,61 @@ def test_lab_args_bind_loopback_and_redact_paths(tmp_path):
     joined = " ".join(redacted)
     assert str(tmp_path) not in joined
     assert "<model.gguf>" in joined and "<work>/slots" in joined
+
+
+def test_the_lab_parser_takes_no_chat_input_special():
+    argv = ["lab", "--server", "s", "--model", "m", "--work-dir", "w"]
+    assert build_parser().parse_args(argv).no_chat_input_special is False
+    assert build_parser().parse_args([*argv, "--no-chat-input-special"]).no_chat_input_special
+
+
+@pytest.fixture
+def llama_lab(tmp_path, monkeypatch):
+    """cmd_lab with the server and the run faked: what it starts the server with and probes."""
+    seen = {}
+
+    def start(exe, model, work, **kwargs):
+        seen["start"] = kwargs
+        options = {key: kwargs[key] for key in ("port", "ctx", "threads", "chat_input_special")}
+        return lab.LabServer(
+            proc=None,
+            base_url="http://127.0.0.1:9931",
+            slot_dir=work / "slots",
+            prompts_dir=work / "prompts",
+            log_path=work / "llama-server.log",
+            args_redacted=lab.build_args(exe, model, work, **options)[1],
+        )
+
+    def run(prober, vocab, model_info, engine, channels, **kwargs):
+        seen["prober"], seen["engine"] = prober, dict(engine)
+        return {}
+
+    (tmp_path / "m.gguf").write_bytes(tiny_model(TOKENS, TYPES))
+    monkeypatch.setattr(lab, "engine_version", lambda exe: "version: 1.2.0-dev (build 13368)")
+    monkeypatch.setattr(lab, "start", start)
+    monkeypatch.setattr(lab, "stop", lambda server: None)
+    monkeypatch.setattr(cli, "run_probe", run)
+    monkeypatch.setattr(cli, "_write", lambda result, out: None)
+    monkeypatch.setattr(cli, "table", lambda result: "the table")
+    return seen
+
+
+def test_lab_starts_the_server_without_chat_input_special_only_when_asked(
+    tmp_path, llama_lab, capsys
+):
+    argv = ["lab", "--server", str(tmp_path / "llama-server"), "--model", str(tmp_path / "m.gguf")]
+    argv += ["--work-dir", str(tmp_path / "work")]
+    assert main(argv) == 0
+    assert llama_lab["start"]["chat_input_special"] is True
+    assert "mode" not in llama_lab["engine"]
+    assert lab.NO_CHAT_INPUT_SPECIAL not in llama_lab["engine"]["args"]
+    assert llama_lab["prober"].render_check is True
+    assert main([*argv, "--no-chat-input-special"]) == 0
+    assert llama_lab["start"]["chat_input_special"] is False
+    assert llama_lab["engine"]["mode"] == lab.NO_CHAT_INPUT_SPECIAL_MODE
+    assert llama_lab["engine"]["args"].count(lab.NO_CHAT_INPUT_SPECIAL) == 1
+    assert llama_lab["prober"].render_check is False
+    assert capsys.readouterr().err == "the table\nthe table\n"
 
 
 # --- backend runs over a Hugging Face snapshot -------------------------------------

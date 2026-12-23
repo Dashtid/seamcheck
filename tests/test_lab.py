@@ -65,7 +65,8 @@ class _ExitedProcess:
         return 1
 
 
-def test_start_hands_the_server_absolute_paths(tmp_path, monkeypatch):
+def _started(tmp_path, monkeypatch, **options):
+    """What lab.start hands Popen: the command line and keyword arguments."""
     seen = {}
 
     def fake_popen(args, **kwargs):
@@ -75,13 +76,39 @@ def test_start_hands_the_server_absolute_paths(tmp_path, monkeypatch):
 
     monkeypatch.setattr(lab, "port_in_use", lambda port: False)
     monkeypatch.setattr(lab.subprocess, "Popen", fake_popen)
-    monkeypatch.setenv("LLAMA_ARG_CONNECT", "1")
     monkeypatch.chdir(tmp_path)
     with pytest.raises(RuntimeError, match="exited with code 1"):
-        lab.start(Path("bin/llama-server"), Path("models/m.gguf"), Path("work"))
+        lab.start(Path("bin/llama-server"), Path("models/m.gguf"), Path("work"), **options)
+    return seen
+
+
+def test_start_hands_the_server_absolute_paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLAMA_ARG_CONNECT", "1")
+    seen = _started(tmp_path, monkeypatch)
     args = seen["args"]
     for flag in ("-m", "--slot-save-path", "--log-prompts-dir"):
         assert Path(args[args.index(flag) + 1]).is_absolute()
     assert Path(args[0]).is_absolute()
     assert "LLAMA_ARG_CONNECT" not in seen["kwargs"]["env"]
     assert Path(seen["kwargs"]["cwd"]).is_absolute()
+    assert lab.NO_CHAT_INPUT_SPECIAL not in args
+
+
+def test_start_passes_no_chat_input_special_on_only_when_asked(tmp_path, monkeypatch):
+    # The variable would set the option too; the server never sees it either way.
+    monkeypatch.setenv("LLAMA_ARG_CHAT_INPUT_SPECIAL", "0")
+    seen = _started(tmp_path, monkeypatch, chat_input_special=False)
+    assert seen["args"].count(lab.NO_CHAT_INPUT_SPECIAL) == 1
+    assert "LLAMA_ARG_CHAT_INPUT_SPECIAL" not in seen["kwargs"]["env"]
+
+
+def test_build_args_carry_no_chat_input_special_in_both_command_lines(tmp_path):
+    exe, model, work = tmp_path / "llama-server", tmp_path / "m.gguf", tmp_path / "work"
+    options = {"port": 9931, "ctx": 4096, "threads": None}
+    args, redacted = lab.build_args(exe, model, work, **options)
+    assert lab.NO_CHAT_INPUT_SPECIAL not in args + redacted
+    args, redacted = lab.build_args(exe, model, work, chat_input_special=False, **options)
+    assert args.count(lab.NO_CHAT_INPUT_SPECIAL) == redacted.count(lab.NO_CHAT_INPUT_SPECIAL) == 1
+    # The redacted line is the real one with its paths replaced, the option in the same place.
+    assert len(args) == len(redacted)
+    assert args.index(lab.NO_CHAT_INPUT_SPECIAL) == redacted.index(lab.NO_CHAT_INPUT_SPECIAL)

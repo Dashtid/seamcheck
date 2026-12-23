@@ -12,6 +12,12 @@ The server is stopped on normal exit, on errors and on Ctrl+C. If the Python
 process itself is killed outright, the server keeps running on 127.0.0.1 until
 it is stopped by hand; the next lab run refuses the busy port rather than
 probing a server it did not start.
+
+Asked to, the server starts with --no-chat-input-special: llama-server then
+marks the string values of a chat request as input and tokenizes what it
+marked with special-token parsing off, and its template's own text as before.
+It never marks an object key, and with parsing off llama.cpp's tokenizer still
+matches user-defined tokens. A build without that option refuses to start.
 """
 
 from __future__ import annotations
@@ -30,6 +36,11 @@ from .probe import SLOT_FILE
 
 HOST = "127.0.0.1"
 _DROPPED_ENV_PREFIXES = ("LLAMA_", "GGML_", "HF_", "HUGGING_FACE_")
+# llama-server's option that tokenizes the string values of chat requests with
+# special-token parsing off (llama.cpp PR 32033, merged 12 December 2026), and a
+# record's engine mode for a run started with it.
+NO_CHAT_INPUT_SPECIAL = "--no-chat-input-special"
+NO_CHAT_INPUT_SPECIAL_MODE = "no-chat-input-special"
 
 
 def server_env(environ: Mapping[str, str]) -> dict[str, str]:
@@ -82,8 +93,12 @@ def build_args(
     port: int,
     ctx: int,
     threads: int | None,
+    chat_input_special: bool = True,
 ) -> tuple[list[str], list[str]]:
-    """The command line, and the same with local paths replaced by placeholders."""
+    """The command line, and the same with local paths replaced by placeholders.
+
+    Without `chat_input_special`, both carry NO_CHAT_INPUT_SPECIAL.
+    """
     slot_dir = work_dir / "slots"
     prompts_dir = work_dir / "prompts"
     tail = [
@@ -98,6 +113,8 @@ def build_args(
     ]  # fmt: skip
     if threads:
         tail += ["-t", str(threads)]
+    if not chat_input_special:
+        tail.append(NO_CHAT_INPUT_SPECIAL)
     args = [str(exe), "-m", str(model), *tail]
     args += ["--slot-save-path", str(slot_dir), "--log-prompts-dir", str(prompts_dir)]
     redacted = ["llama-server", "-m", "<model.gguf>", *tail]
@@ -151,6 +168,7 @@ def start(
     ctx: int = 4096,
     threads: int | None = None,
     ready_timeout: float = 300.0,
+    chat_input_special: bool = True,
 ) -> LabServer:
     if port_in_use(port):
         raise RuntimeError(f"port {port} on {HOST} is already in use; pick another with --port")
@@ -158,7 +176,15 @@ def start(
     # given must be absolute.
     exe, model, work_dir = exe.resolve(), model.resolve(), work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
-    args, redacted = build_args(exe, model, work_dir, port=port, ctx=ctx, threads=threads)
+    args, redacted = build_args(
+        exe,
+        model,
+        work_dir,
+        port=port,
+        ctx=ctx,
+        threads=threads,
+        chat_input_special=chat_input_special,
+    )
     (work_dir / "slots").mkdir(exist_ok=True)
     (work_dir / "prompts").mkdir(exist_ok=True)
     log_path = work_dir / "llama-server.log"

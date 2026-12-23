@@ -525,6 +525,12 @@ class Prober:
     vLLM's render server) have their requests, tokenizing and detokenizing go
     to `backend` (backend.py), and such a prober has neither a client nor a
     slot folder.
+
+    `render_check` off skips cross_check for a llama-server that tokenizes a
+    chat request's string values apart from its template
+    (--no-chat-input-special): /apply-template gives the prompt as one flat
+    string, so tokenizing it again would differ by construction wherever the
+    server kept a special spelling as text.
     """
 
     def __init__(
@@ -541,7 +547,10 @@ class Prober:
         model: str | None = None,
         runner: Callable[[], Client] | None = None,
         backend: Backend | None = None,
+        render_check: bool = True,
     ) -> None:
+        if not render_check and engine != LLAMA_SERVER:
+            raise ValueError("only a llama-server prober can skip the render check")
         if engine in BACKEND_ENGINES:
             if backend is None:
                 raise ValueError(f"a {engine} prober needs a backend")
@@ -573,6 +582,7 @@ class Prober:
         self.special_ids = special_ids
         self.engine = engine
         self.model = model
+        self.render_check = render_check
         self._resolve_runner = runner
         self._runner: Client | None = None
         self._detok_cache: dict[tuple[int, ...], str] = {}
@@ -892,7 +902,7 @@ class Prober:
             "control": _observation_record(control),
             "probes": [],
         }
-        if control.ok and channel.templated_chat:
+        if control.ok and channel.templated_chat and self.render_check:
             record["control"]["cross_check"] = self.cross_check(
                 channel, control_marker(), control.tokens
             )
@@ -973,7 +983,7 @@ class Prober:
                 entry["control_text"] = self.detokenize(control.tokens[prefix:c_end][:_MID_KEEP])
             except (ServerError, OSError, *_TRANSPORT_ERRORS):
                 pass  # the IDs above are the evidence; the text is a reading aid
-        if channel.templated_chat:
+        if channel.templated_chat and self.render_check:
             entry["cross_check"] = self.cross_check(channel, marker, probe.tokens)
         return entry
 

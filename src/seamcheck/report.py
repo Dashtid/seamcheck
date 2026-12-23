@@ -214,16 +214,18 @@ def record_label(result: dict[str, Any]) -> str:
     """A record's column name in compare().
 
     A backend run's record (its engine block holds a sanitizer block) is named
-    by its engine's name, version and mode; any other by its engine's mode,
-    else its engine's name and build.
+    by its engine's name, version and mode; a record with a mode and no build
+    (an Ollama run's) by its mode alone; any other by its engine's name, build
+    and mode.
     """
     engine = result.get("engine") or {}
     if isinstance(engine.get("sanitizer"), dict):
         words = (engine.get(key) for key in ("name", "version", "mode"))
         return " ".join(str(word) for word in words if word) or "?"
-    if engine.get("mode"):
+    if engine.get("mode") and not engine.get("build_info"):
         return str(engine["mode"])
-    return " ".join(str(engine[key]) for key in ("name", "build_info") if engine.get(key)) or "?"
+    words = (engine.get(key) for key in ("name", "build_info", "mode"))
+    return " ".join(str(word) for word in words if word) or "?"
 
 
 def compare(
