@@ -78,23 +78,30 @@ jobs:
       # disagree.
       - run: 'python -m pip install --require-hashes --only-binary :all: -r .github/pre-commit-requirements.txt'
 
-      # A node hook's environment is built with `npm install -g` from the hook's
-      # git checkout, which resolves the hook's dependencies afresh within their
-      # ranges: the tag fixes the hook, not the tree under it. npm's `before`
-      # setting, a full UTC timestamp seven days back, holds that resolution to
-      # versions at least seven days old - the wait the hook pins keep, so a pin
-      # that has waited it still resolves. It acts only when an environment is
-      # built. A build that needs anything younger - an exact pin, or a minimum
-      # that a new hook release raises - fails with ETARGET ("No matching version
-      # found ... with a date before"). A security fix that cannot wait sets this
-      # cutoff, in the standard's source, to a fixed time no earlier than the
-      # fixed release, until that release is seven days old. The date gets a line
-      # of its own so that a failing `date` fails the step: npm ignores an empty
-      # value and would build unheld.
-      - name: Hold npm to releases at least seven days old
+      # A hook's environment is built from the hook's git checkout, and the
+      # dependencies under it resolve afresh within their ranges: the tag fixes
+      # the hook, not the tree under it. A node hook's tree comes from
+      # `npm install -g`, a Python hook's from `pip install .`, each with the
+      # hook's `additional_dependencies`. One cutoff, a full UTC timestamp
+      # seven days back, goes to npm as its `before` setting and to pip as
+      # `uploaded-prior-to`, which pip also applies to the build dependencies
+      # it installs to build a hook. npm then takes only versions published by
+      # the cutoff, and pip only files uploaded before it. That is the wait the
+      # hook pins keep, so a pin that has waited it still resolves. It acts only
+      # when an environment is built. A build that needs anything younger - an
+      # exact pin, or a minimum that a new hook release raises - fails: npm
+      # with ETARGET ("No matching version found ... with a date before"), pip
+      # with "No matching distribution found". A security fix that cannot wait
+      # sets this cutoff, in the standard's source, to a fixed time later than
+      # the fixed release's upload, for as long as that release is under seven
+      # days old. The date gets a line of its own so that a failing `date`
+      # fails the step: npm and pip ignore an empty value and would build
+      # unheld.
+      - name: Hold npm and pip to releases at least seven days old
         run: |
           before=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
           echo "npm_config_before=$before" >> "$GITHUB_ENV"
+          echo "PIP_UPLOADED_PRIOR_TO=$before" >> "$GITHUB_ENV"
 
       - run: pre-commit run --all-files --show-diff-on-failure --color=always
 
