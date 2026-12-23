@@ -1191,12 +1191,16 @@ What the table says:
    HTTP 400. Two runs with Qwen3 asked for it, one in each request's `chat_template_kwargs` and one
    as the server's `--default-chat-template-kwargs`. In both, the positive controls were refused
    on chat completions, Responses and Messages alike, and each run stopped there, so their records
-   are aborted, with `engine.sanitizer.refused` true, and not committed.
+   are aborted, with `engine.sanitizer.refused` true, and not committed. Reported as
+   [vLLM issue 77303](https://github.com/vllm-project/vllm/issues/77303) on 23 December 2026.
 
    vLLM's source shows other paths, none of which seamcheck has run. vLLM 0.35.0 also accepts
    transformers 5.16.1 to 5.19, which have no such option: there vLLM drops
    `sanitize_control_tokens` without an error unless the chat template reads a variable of that
-   name (`renderers/hf.py`), so the request renders unsanitized. Under `--enable-prompt-embeds` it
+   name (`renderers/hf.py`), so the request renders unsanitized. A checkpoint can also turn the
+   sanitizer on by default in its `tokenizer_config.json` (transformers 5.25.1 added that), but
+   transformers applies that default only when it tokenizes, so where vLLM renders to text the
+   model is served without it, and without a warning. Under `--enable-prompt-embeds` vLLM
    renders with `tokenize=True`, though a request that carries prompt embeddings is also rendered
    to text first, so with transformers 5.20.0 or later it gets HTTP 400 if it asks for the
    sanitizer. For a Mistral tokenizer, which its default tokenizer mode picks for a model in
