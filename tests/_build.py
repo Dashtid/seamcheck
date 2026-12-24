@@ -133,6 +133,17 @@ def token_counts(path: str, n: int, cached: int) -> dict[str, Any]:
     return {"tokens_evaluated": n, "timings": {"cache_n": cached}}  # /completion, /infill
 
 
+def _holds_string(value: Any) -> bool:
+    """True if a string sits anywhere in `value`, its keys aside."""
+    if isinstance(value, str):
+        return True
+    if isinstance(value, dict):
+        return any(_holds_string(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_holds_string(item) for item in value)
+    return False
+
+
 class FakeServer:
     """Stands in for llama-server.
 
@@ -146,6 +157,13 @@ class FakeServer:
     off, as llama-server's --no-chat-input-special, a chat-like request's message
     text is tokenized with special parsing off and its template text as before,
     while /apply-template still returns the whole prompt as one string.
+
+    With `tool_arguments`, each assistant tool call in a chat completions request
+    renders its arguments too, parsed and printed as JSON after the message's
+    content. The whole print, its keys included, is message text when the object
+    holds a string at any depth, and template text otherwise: llama-server
+    b13368's tojson marks its output only when it holds a string, and a key does
+    not count.
     """
 
     SPECIAL = {"<|im_start|>": 1000, "<|im_end|>": 1001, "<think>": 1002}
@@ -170,10 +188,12 @@ class FakeServer:
         user_defined: frozenset[str] = frozenset(),
         tool_use_template: str | None = None,
         chat_input_special: bool = True,
+        tool_arguments: bool = False,
     ) -> None:
         self.slot_dir = slot_dir
         self.parse_special = parse_special
         self.chat_input_special = chat_input_special
+        self.tool_arguments = tool_arguments  # chat tool calls print their arguments
         self.n_saved_offset = n_saved_offset  # a non-zero offset makes the save answer lie
         if special is not None:
             self.SPECIAL = special
@@ -211,25 +231,43 @@ class FakeServer:
             return "".join(part.get("text", "") for part in value if isinstance(part, dict))
         return str(value or "")
 
+    def _arguments(self, message: dict[str, Any]) -> list[tuple[str, bool]]:
+        """What an assistant turn's tool calls print after its content, with `tool_arguments`."""
+        if not self.tool_arguments or message.get("role") != "assistant":
+            return []
+        printed: list[tuple[str, bool]] = []
+        for call in message.get("tool_calls") or []:
+            arguments = call["function"]["arguments"]
+            value = json.loads(arguments) if isinstance(arguments, str) else arguments
+            printed.append((json.dumps(value, ensure_ascii=False), _holds_string(value)))
+        return printed
+
     def render_parts(self, path: str, body: dict[str, Any]) -> list[tuple[str, bool]]:
         """The rendered prompt in order, each part with whether it is message text."""
+        # Each turn's role, its content, and the parts it prints after the content.
+        parts: list[tuple[str, str, list[tuple[str, bool]]]]
         if path in (CHAT, MESSAGES):
             parts = []
             if path == MESSAGES and body.get("system"):
-                parts.append(("system", str(body["system"])))
-            parts += [(m["role"], self._content(m.get("content"))) for m in body["messages"]]
+                parts.append(("system", str(body["system"]), []))
+            for m in body["messages"]:
+                # Chat only. A Messages tool_use input never renders here. A Responses input
+                # renders whole as message text, so a key in its arguments would come out as
+                # text where llama-server gives its ID.
+                after = self._arguments(m) if path == CHAT else []
+                parts.append((m["role"], self._content(m.get("content")), after))
         elif path == RESPONSES:
             text = body["input"] if isinstance(body["input"], str) else json.dumps(body["input"])
-            parts = [("user", text)]
+            parts = [("user", text, [])]
         else:
-            parts = [("raw", str(body.get("prompt") or body.get("input_prefix") or ""))]
+            parts = [("raw", str(body.get("prompt") or body.get("input_prefix") or ""), [])]
         out: list[tuple[str, bool]] = []
         if self.drift_after is not None and self.served > self.drift_after:
             out.append(("drift\n", False))
-        for role, text in parts:
+        for role, text, after in parts:
             if self.strip:
                 text = text.replace(self.strip, "")
-            out += [(f"<|im_start|>{role}\n", False), (text, True), ("<|im_end|>\n", False)]
+            out += [(f"<|im_start|>{role}\n", False), (text, True), *after, ("<|im_end|>\n", False)]
         return [*out, ("<|im_start|>assistant\n", False)]
 
     def render(self, path: str, body: dict[str, Any]) -> str:

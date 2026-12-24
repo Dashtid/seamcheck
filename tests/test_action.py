@@ -1,8 +1,12 @@
 """The composite action's files, read as text: inputs reach the script only as environment."""
 
+import json
 import re
+import subprocess
+import sys
+import textwrap
 
-from test_results import ROOT
+from test_results import FIRST, ROOT
 
 ACTION = ROOT / "action.yml"
 SCRIPT = ROOT / "action" / "run.sh"
@@ -224,6 +228,51 @@ def test_the_readme_job_pins_its_actions_and_grants_what_the_upload_needs():
     block = job.split("    permissions:\n", 1)[1].split("    steps:\n", 1)[0]
     granted = [line.split("#", 1)[0].strip() for line in block.splitlines()]
     assert granted == ["actions: read", "contents: read", "security-events: write"]
+
+
+def _ci_job(job):
+    """The lines of a ci.yml job."""
+    lines = CI.read_text(encoding="utf-8").split("\n")
+    return [lines[n] for n in sorted(_under(lines, f"  {job}:"))]
+
+
+def _ci_steps(job):
+    """A ci.yml job's steps in order, each as its lines: its "- " line and those under it."""
+    steps = []
+    for line in _ci_job(job):
+        if line.startswith("      - "):
+            steps.append([line])
+        elif steps and (not line.strip() or _indent(line) > 6):
+            steps[-1].append(line)
+    return steps
+
+
+def test_the_ci_runs_the_action_on_the_first_results_channels_in_their_order():
+    assert f"      FIRST_RESULT: {FIRST.relative_to(ROOT).as_posix()}" in _ci_job("action")
+    steps = _ci_steps("action")
+    [named] = [step for step in steps if "        id: first" in step]
+    [action] = [step for step in steps if step[0] == "      - name: Run the action"]
+    assert steps.index(named) < steps.index(action)
+    # The step has no condition, and no environment of its own that could point it at
+    # another record.
+    keys = [line.split(":", 1)[0].strip() for line in named if _indent(line) in (6, 8)]
+    assert keys == ["- name", "id", "run"]
+    inputs = [action[n] for n in sorted(_under(action, "        with:"))]
+    assert "          channels: ${{ steps.first.outputs.channels }}" in inputs
+    # The step's script, run as the step runs it, prints the output that input reads: the
+    # first record's channels, in its order.
+    start = named.index('          python -I - "$FIRST_RESULT" >> "$GITHUB_OUTPUT" <<\'EOF\'')
+    script = textwrap.dedent("\n".join(named[start + 1 : named.index("          EOF", start)]))
+    done = subprocess.run(  # noqa: S603 - fixed arguments: this interpreter and the step's script
+        [sys.executable, "-I", "-", str(FIRST)],
+        input=script,
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    ids = [channel["id"] for channel in json.loads(FIRST.read_text(encoding="utf-8"))["channels"]]
+    assert done.stdout == "channels=" + ",".join(ids) + "\n"
 
 
 def test_the_readme_job_pins_each_action_where_the_ci_pins_it():

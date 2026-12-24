@@ -20,7 +20,7 @@ import pytest
 
 from seamcheck import __version__, cli, disclosure
 from seamcheck.backend import APPLY_TEMPLATE, COUNT, CROSS_CHECKS, REPLAY, SKIPPED_NO_COUNT, Sent
-from seamcheck.channels import CHANNELS
+from seamcheck.channels import CHANNEL_IDS, CHANNELS, VALUE
 from seamcheck.client import Client
 from seamcheck.gate import (
     CLEAN,
@@ -35,6 +35,7 @@ from seamcheck.gate import (
 )
 from seamcheck.gguf import TOKEN_TYPE_NAMES, USER_DEFINED
 from seamcheck.helper import HelperClient
+from seamcheck.hf_channels import LIBRARY_CHANNELS, SERVE_CHANNELS
 from seamcheck.lab import NO_CHAT_INPUT_SPECIAL, NO_CHAT_INPUT_SPECIAL_MODE
 from seamcheck.labels import (
     DICT_KEY,
@@ -46,7 +47,7 @@ from seamcheck.labels import (
     label_for,
 )
 from seamcheck.markers import NEGATIVE_CONTROL
-from seamcheck.ollama_channels import json_escaped_channels
+from seamcheck.ollama_channels import OLLAMA_CHANNELS, json_escaped_channels
 from seamcheck.ollama_lab import GO_TEMPLATE, NATIVE, PORT_PLACEHOLDER, lab_env
 from seamcheck.probe import (
     ALTERED,
@@ -68,6 +69,7 @@ from seamcheck.probe import (
 )
 from seamcheck.report import compare, overall, table
 from seamcheck.vllm_backend import RenderBackend
+from seamcheck.vllm_channels import RENDER_CHANNELS
 
 ROOT = Path(__file__).resolve().parent.parent
 RECORDS = sorted((ROOT / "results").glob("*.json"))
@@ -861,6 +863,42 @@ def test_readme_table_is_generated_from_the_first_record():
     assert table(_load(FIRST), markdown=True) in readme
 
 
+# The key channels, all added since the first result, each with the channel it sits right after.
+FOLLOWS = {
+    "chat.assistant.tool_call.arguments.key": "chat.assistant.tool_call.arguments",
+    "chat.assistant.tool_call.arguments.key.number": "chat.assistant.tool_call.arguments.key",
+    "chat.tools.parameter.key": "chat.tools.parameter",
+    "chat.template_kwargs.tools.key.number": "chat.template_kwargs.messages",
+    "responses.function_call.arguments.key.number": "responses.function_call.arguments",
+    "messages.tool_use.input.key.number": "messages.tool_use.input",
+}
+
+
+def test_the_table_keeps_the_first_results_channels_in_their_order():
+    # The CI's action run probes the first result's channels alone, and the summary diff
+    # after it compares rows in order: a channel added since must leave the old ones in theirs.
+    first = [channel["id"] for channel in _load(FIRST)["channels"]]
+    assert [i for i in CHANNEL_IDS if i in first] == first
+    assert set(FOLLOWS) == {c.id for c in CHANNELS if c.placement != VALUE}
+    for channel_id, before in FOLLOWS.items():
+        assert CHANNEL_IDS.index(channel_id) == CHANNEL_IDS.index(before) + 1, channel_id
+
+
+def test_readme_counts_each_channel_table_and_the_channels_the_ci_probes():
+    readme = _readme_folded()
+    assert (
+        f"Each engine has a channel table of its own: {len(CHANNELS)} channels for llama-server, "
+        f"{len(OLLAMA_CHANNELS)} for Ollama, {len(LIBRARY_CHANNELS)} for transformers as a "
+        f"library, {len(SERVE_CHANNELS)} for `transformers serve` and {len(RENDER_CHANNELS)} for "
+        "vLLM's render server."
+    ) in readme
+    assert (
+        "of the first result below, with its `channels` input set to that result's "
+        f"{len(_load(FIRST)['channels'])} channels, and checks that every probe's verdict "
+        "matches that result's record."
+    ) in readme
+
+
 def test_the_third_record_is_committed_with_a_family_and_infill_not_served():
     record = _load(THIRD)
     assert record["model"]["general.architecture"] == "llama"
@@ -1409,13 +1447,18 @@ def test_readme_states_the_b13368_records_counts():
         f"IDs all come through `{raw[0]}` and `{raw[1]}`, which `check` lists as notes."
     ) in readme
     # The edge between the marked text and the template's: with the option, exactly the
-    # channels whose requests carry tools tokenize their controls differently.
+    # channels whose requests carry tools tokenize their controls differently. The table has
+    # grown since these runs, so the channels counted are the records' own.
+    sixth_ids = {channel["id"] for channel in records["Qwen3 default"]["channels"]}
+    for label, record in records.items():
+        assert {channel["id"] for channel in record["channels"]} == sixth_ids, label
+    carry_tools = CARRY_TOOLS & sixth_ids
     for model in ("Qwen3", "Llama 3.2"):
         default, flagged = (
             {channel["id"]: channel["control"].get("tokens") for channel in record["channels"]}
             for record in (records[f"{model} default"], records[f"{model} no-chat-input-special"])
         )
-        assert {cid for cid in default if default[cid] != flagged[cid]} == CARRY_TOOLS, model
+        assert {cid for cid in default if default[cid] != flagged[cid]} == carry_tools, model
     assert (
         "That option comes from llama.cpp pull request 32033, merged on 12 December 2026. Without "
         "it, llama-server parses special tokens in chat requests. Its help calls it experimental "
@@ -1426,20 +1469,22 @@ def test_readme_states_the_b13368_records_counts():
         "parsing off, and tokenizes the template's own text with it on, as before, but apart from "
         "the marked text, so no token spans the edge between the two. Pull request 33388 later "
         "kept those marks through `tojson`, `split` and `join`. The edge shows in the records: "
-        f"with the option, the {len(CARRY_TOOLS)} channels whose requests carry tools tokenize "
+        f"with the option, the {len(carry_tools)} channels whose requests carry tools tokenize "
         "their controls differently from the runs with defaults, where the JSON of the tools or "
         "of a tool call's arguments meets the template's text, and every other served channel's "
         "control is the same. A verdict compares a probe with its control in the same run, so "
         "this changes none."
     ) in readme
-    # What the result does not cover, read from llama.cpp's source.
+    # What the result does not cover, read from llama.cpp's source. Every channel of the four
+    # records puts the marker in a string value.
+    assert {channel.placement for channel in CHANNELS if channel.id in sixth_ids} == {VALUE}
     assert (
         "- Object keys. By its source, llama-server marks no object key as input, so a key that a "
         "template prints by itself keeps special-token parsing on. `tojson` output, keys "
         "included, is marked as a whole only when it holds at least one string value and every "
         "string value inside it is input: an object whose values hold no string, such as "
         "tool-call arguments whose values are all numbers, stays unmarked, keys included. "
-        "seamcheck's llama-server channels send the marker in string values only. - Other "
+        "This result's channels sent the marker in string values only. - Other "
         "builds, among them the first builds with the option, from before pull request 33388; "
         "GPU builds; and platforms other than Windows. - Routes seamcheck does not probe, such "
         "as the token-count routes, which the option also covers by its source."

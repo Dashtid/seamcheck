@@ -112,6 +112,10 @@ def test_the_table_leaves_out_what_vllm_refuses_repeats_or_never_receives():
         "chat.template_kwargs.messages",
         "completion.prompt",
         "infill.prompt",
+        "chat.assistant.tool_call.arguments.key.number",
+        "chat.template_kwargs.tools.key.number",
+        "responses.function_call.arguments.key.number",
+        "messages.tool_use.input.key.number",
     )
     for channel_id in left_out:
         assert channel_id not in RENDER_CHANNEL_IDS

@@ -154,6 +154,20 @@ jobs:
         timeout-minutes: 5
         run: curl --silent --show-error --fail --retry 60 --retry-delay 2 --retry-connrefused --output /dev/null http://127.0.0.1:9931/health
 
+      # A channel added since the first result has no verdict there to compare
+      # with, so the action below probes that result's channels alone.
+      - name: Name the first result's channels
+        id: first
+        run: |
+          python -I - "$FIRST_RESULT" >> "$GITHUB_OUTPUT" <<'EOF'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              channels = json.load(fh)["channels"]
+          print("channels=" + ",".join(c["id"] for c in channels))
+          EOF
+
       # The action below loads from this checkout: fail when a step above changed
       # or added a file under action.yml, action or src. A crafted cache archive
       # could also rewrite .git or files outside the checkout; the cache scope
@@ -178,6 +192,7 @@ jobs:
         with:
           gguf: models/model.gguf
           slot-dir: work/slots
+          channels: ${{ steps.first.outputs.channels }}
           fail: "false"
 
       # The summary diff shows a difference as tables; the comparison after it
@@ -261,4 +276,8 @@ jobs:
       - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: sarif
+          # action.yml asks a narrowed run for a category of its own. This one,
+          # narrowed to the first result's channels, keeps seamcheck-ci: every
+          # earlier upload under it covered the same 47 channels, so no alert
+          # there belongs to a channel the run leaves out.
           category: seamcheck-ci

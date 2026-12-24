@@ -1,11 +1,14 @@
 """transformers' request fields that can carry text: the library's and serve's tables.
 
-Both tables reuse the llama-server channels (channels.CHANNELS) by id, the
-same objects with the same bodies, wherever the request shape applies, and add
-channels for places no v0.1 body puts a marker: a dict key and a template
-keyword argument. serve's chat.assistant.prefill keeps the v0.1 id and body
-under a field text of its own, since serve does not continue that turn.
-Source lines are transformers 5.25.1's.
+Both tables reuse llama-server channels (channels.CHANNELS) by id, the same
+objects with the same bodies, among them a tool's parameter name and, for
+serve, a key inside tool-call arguments sent as a JSON string. The library
+adds tool-call arguments as an object, the marker their value or their key,
+and template keyword arguments; serve adds a key inside a Responses
+function_call item's arguments. The library's object-key channel keeps
+llama-server's id with a body of its own, and serve's chat.assistant.prefill
+keeps the v0.1 id and body under a field text of its own, since serve does not
+continue that turn. Source lines are transformers 5.25.1's.
 
 The library, `tokenizer.apply_chat_template`, takes a chat-completions body
 the way a library caller passes one (library_args): its messages as the
@@ -61,15 +64,13 @@ from .channels import (
     MESSAGES,
     OAI_COMPLETIONS,
     RESPONSES,
-    TOOL_RESULT,
     Body,
     Channel,
     _args_json_key,
+    _called,
     _chat,
     _oai_tool,
     _responses_tool_round,
-    _tool_call,
-    _tool_round,
 )
 from .markers import control_marker
 
@@ -87,22 +88,6 @@ NOT_SERVED = (MESSAGES, COMPLETION, INFILL, "/apply-template")
 
 
 # --- builders ---------------------------------------------------------------
-
-
-def _called(arguments: str | Body) -> Body:
-    """A tool round whose call carries `arguments`, with its tool declared."""
-    return _chat(
-        _tool_round(TOOL_RESULT, tool_calls=[_tool_call(arguments=arguments)]),
-        tools=[_oai_tool()],
-    )
-
-
-def _keyed_tool(name: str) -> Body:
-    """The tool with its one parameter called `name`."""
-    tool = _oai_tool()
-    parameters = tool["function"]["parameters"]
-    parameters["properties"] = {name: parameters["properties"]["zone"]}
-    return tool
 
 
 def _template_tools(variable: str, description: str) -> Body:
@@ -123,6 +108,8 @@ _ARGUMENTS_DICT = Channel(
     lambda m: _called({"zone": m}),
     templated_chat=True,
 )
+# llama-server's channel of this id, which serve takes too, sends the same key in
+# a JSON string; a library call passes the arguments as an object.
 _ARGUMENTS_KEY_OBJECT = Channel(
     "chat.assistant.tool_call.arguments.key",
     CHAT,
@@ -130,15 +117,6 @@ _ARGUMENTS_KEY_OBJECT = Channel(
     lambda m: _called({m: "UTC"}),
     templated_chat=True,
     placement=KEY_OBJECT,
-)
-# Over HTTP the same key travels in the JSON string serve parses.
-_ARGUMENTS_KEY_STRING = Channel(
-    "chat.assistant.tool_call.arguments.key",
-    CHAT,
-    "messages[1].tool_calls[0].function.arguments (JSON string, the marker its key)",
-    lambda m: _called(_args_json_key(m)),
-    templated_chat=True,
-    placement=KEY_STRING,
 )
 # A Responses function_call item's arguments are a JSON string as well: serve makes
 # the item a tool call of an assistant turn (cli/serving/response.py:477-485) and
@@ -149,14 +127,6 @@ _RESPONSES_ARGUMENTS_KEY_STRING = Channel(
     "input[1].arguments (function_call item, JSON string, the marker its key)",
     lambda m: _responses_tool_round(arguments=_args_json_key(m)),
     placement=KEY_STRING,
-)
-_PARAMETER_KEY = Channel(
-    "chat.tools.parameter.key",
-    CHAT,
-    "tools[0].function.parameters.properties (the marker a property name)",
-    lambda m: _chat([{"role": "user", "content": ASK}], tools=[_keyed_tool(m)]),
-    templated_chat=True,
-    placement=KEY_OBJECT,
 )
 _XML_TOOLS = Channel(
     "kwargs.xml_tools.description",
@@ -189,13 +159,16 @@ _PREFILL_SERVE = dataclasses.replace(
 
 
 def _table(*entries: str | Channel) -> tuple[Channel, ...]:
-    """A table of v0.1 channels, named by id and reused as they are, and new ones."""
+    """A table of llama-server channels, named by id and reused as they are, and new ones."""
     return tuple(_V01[e] if isinstance(e, str) else e for e in entries)
 
 
 # Neither table has chat.template_kwargs.messages: the renderer sets the
 # template's messages itself, so a keyword argument of that name fails the call.
-# The library takes no response_format, and no body of another API.
+# Nor does either take llama-server's key channels with a number value:
+# transformers' sanitizer leaves every key alone, whatever its value, so they
+# would repeat the key channels here. The library takes no response_format, and
+# no body of another API.
 LIBRARY_CHANNELS: tuple[Channel, ...] = _table(
     "chat.system",
     "chat.system.parts",
@@ -217,7 +190,7 @@ LIBRARY_CHANNELS: tuple[Channel, ...] = _table(
     "chat.tools.name",
     "chat.tools.description",
     "chat.tools.parameter",
-    _PARAMETER_KEY,
+    "chat.tools.parameter.key",
     "chat.template_kwargs.documents",
     _XML_TOOLS,
     _PYTHON_TOOLS,
@@ -236,14 +209,14 @@ SERVE_CHANNELS: tuple[Channel, ...] = _table(
     _PREFILL_SERVE,
     "chat.assistant.reasoning",
     "chat.assistant.tool_call.arguments",
-    _ARGUMENTS_KEY_STRING,
+    "chat.assistant.tool_call.arguments.key",
     "chat.assistant.tool_call.name",
     "chat.tool",
     "chat.tool.parts",
     "chat.tools.name",
     "chat.tools.description",
     "chat.tools.parameter",
-    _PARAMETER_KEY,
+    "chat.tools.parameter.key",
     "chat.template_kwargs.documents",
     "chat.response_format.schema",
     "responses.instructions",

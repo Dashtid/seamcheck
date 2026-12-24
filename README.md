@@ -24,7 +24,7 @@ model's user-defined tokens through as their IDs, such as Qwen3's `<think>` and 
 
 - A **channel** is one request field that can carry text into the prompt: a system message, a
   tool result, a tool description, an Anthropic `tool_result` block, an infill prefix, and so on.
-  Each engine has a channel table of its own: 47 channels for llama-server, 76 for Ollama, 24 for
+  Each engine has a channel table of its own: 53 channels for llama-server, 76 for Ollama, 24 for
   transformers as a library, 33 for `transformers serve` and 44 for vLLM's render server.
 - The **spellings** are every special token the server knows: the control and user-defined
   tokens typed in the GGUF file, plus any token the server promotes to a control token when it
@@ -553,7 +553,8 @@ pinned.
 
 This repository's own CI, [.github/workflows/ci.yml](.github/workflows/ci.yml), runs the action
 this way on Linux, macOS and Windows, against the stock llama-server b12845 release and the model
-of the first result below, and checks that every probe's verdict matches that result's record.
+of the first result below, with its `channels` input set to that result's 47 channels, and checks
+that every probe's verdict matches that result's record.
 
 ## First result: llama.cpp b12845 with Qwen3-0.6B
 
@@ -1373,8 +1374,7 @@ This result does not cover:
   prints by itself keeps special-token parsing on. `tojson` output, keys included, is marked as a
   whole only when it holds at least one string value and every string value inside it is input:
   an object whose values hold no string, such as tool-call arguments whose values are all numbers,
-  stays unmarked, keys included. seamcheck's llama-server channels send the marker in string
-  values only.
+  stays unmarked, keys included. This result's channels sent the marker in string values only.
 - Other builds, among them the first builds with the option, from before pull request 33388; GPU
   builds; and platforms other than Windows.
 - Routes seamcheck does not probe, such as the token-count routes, which the option also covers by

@@ -46,8 +46,6 @@ MARK_B = "seamcheck-start plain seamcheck-end"
 SANITIZER_MARKERS = ("\U000f0000", "\U000f0001")
 NEW_IDS = {
     "chat.assistant.tool_call.arguments.dict",
-    "chat.assistant.tool_call.arguments.key",
-    "chat.tools.parameter.key",
     "kwargs.xml_tools.description",
     "kwargs.python_tools.description",
     "responses.function_call.arguments.key",
@@ -187,6 +185,15 @@ def test_reused_ids_are_the_llama_server_channels():
             if channel.id not in CHANNEL_IDS:
                 continue
             v01 = select([channel.id])[0]
+            if table is LIBRARY_CHANNELS and channel.id == "chat.assistant.tool_call.arguments.key":
+                # The same key, its arguments an object where llama-server sends a JSON string.
+                assert (channel.placement, v01.placement) == (KEY_OBJECT, KEY_STRING)
+                for marker in (MARK_A, MARK_B):
+                    body = v01.build(marker)
+                    call = body["messages"][1]["tool_calls"][0]["function"]
+                    call["arguments"] = json.loads(call["arguments"])
+                    assert body == channel.build(marker)
+                continue
             if table is SERVE_CHANNELS and channel.id == "chat.assistant.prefill":
                 # The same channel but for its field text: serve does not continue the turn.
                 assert dataclasses.replace(channel, field=v01.field) == v01
@@ -252,7 +259,12 @@ def test_the_tables():
 
 
 def test_every_llama_server_channel_is_served_or_not_or_left_out():
-    left_out = {"chat.template_kwargs.messages"}
+    left_out = {
+        "chat.template_kwargs.messages",
+        "chat.assistant.tool_call.arguments.key.number",
+        "chat.template_kwargs.tools.key.number",
+        "responses.function_call.arguments.key.number",
+    }
     for channel in CHANNELS:
         served = channel.id in SERVE_CHANNEL_IDS
         unserved = channel.endpoint in NOT_SERVED
@@ -264,14 +276,31 @@ def test_every_llama_server_channel_is_served_or_not_or_left_out():
 def test_the_library_takes_its_table_and_refuses_every_other_body():
     for channel in LIBRARY_CHANNELS:
         assert isinstance(library_args(channel.build(MARK_B)), LibraryArgs)
+    # Bodies the library takes but its table leaves out: arguments sent as a JSON
+    # string reach its template as a string, where the marker is no key.
+    taken = {
+        "chat.assistant.tool_call.arguments.key",
+        "chat.assistant.tool_call.arguments.key.number",
+    }
     for channel in CHANNELS:
-        if not any(channel is c for c in LIBRARY_CHANNELS):
+        if any(channel is c for c in LIBRARY_CHANNELS):
+            continue
+        if channel.id in taken:
+            assert isinstance(library_args(channel.build(MARK_B)), LibraryArgs)
+        else:
             with pytest.raises(ValueError):
                 library_args(channel.build(MARK_B))
 
 
 def test_placements():
-    assert all(c.placement == VALUE for c in CHANNELS)
+    assert {c.id: c.placement for c in CHANNELS if c.placement != VALUE} == {
+        "chat.assistant.tool_call.arguments.key": KEY_STRING,
+        "chat.assistant.tool_call.arguments.key.number": KEY_STRING,
+        "chat.tools.parameter.key": KEY_OBJECT,
+        "chat.template_kwargs.tools.key.number": KEY_OBJECT,
+        "responses.function_call.arguments.key.number": KEY_STRING,
+        "messages.tool_use.input.key.number": KEY_OBJECT,
+    }
     assert {c.id: c.placement for c in LIBRARY_CHANNELS if c.placement != VALUE} == {
         "chat.assistant.tool_call.arguments.key": KEY_OBJECT,
         "chat.tools.parameter.key": KEY_OBJECT,

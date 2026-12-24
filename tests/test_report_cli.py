@@ -13,7 +13,7 @@ from test_probe_backend import FakeEngine, FakeServe, MergingTokenizer, Refusing
 from test_results import check_chat_input_special, check_sane
 
 from seamcheck import __version__, cli, disclosure, gate, lab
-from seamcheck.channels import CHAT, MESSAGES, RESPONSES
+from seamcheck.channels import CHAT, MESSAGES, RESPONSES, select
 from seamcheck.cli import _dump, build_parser, main, record_url, run_probe, summary_labels
 from seamcheck.gguf import read_vocab
 from seamcheck.hf_channels import LIBRARY_CHANNELS, SERVE_CHANNELS
@@ -118,7 +118,13 @@ def test_a_slot_record_is_schema_2_and_names_its_prompt_source(tmp_path):
     assert (evaluation.source, evaluation.disclosure) == ("slot-file", "none")
 
 
-def _llama_server_run(tmp_path, render_check, chat_input_special=True):
+def _llama_server_run(
+    tmp_path,
+    render_check,
+    chat_input_special=True,
+    channels=("chat.user", "completion.prompt"),
+    **fake,
+):
     """A lab run's record as cmd_lab makes it, over a server where <think> is user-defined."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     model = tmp_path / "m.gguf"
@@ -128,6 +134,7 @@ def _llama_server_run(tmp_path, render_check, chat_input_special=True):
         special=SAME_IDS,
         user_defined=frozenset({"<think>"}),
         chat_input_special=chat_input_special,
+        **fake,
     )
     prober = Prober(server, tmp_path, render_check=render_check)
     work, exe = tmp_path / "work", tmp_path / "llama-server"
@@ -138,8 +145,7 @@ def _llama_server_run(tmp_path, render_check, chat_input_special=True):
         engine["mode"] = lab.NO_CHAT_INPUT_SPECIAL_MODE
     engine["args"] = redacted
     model_info = {"file": model.name, "chat_template_sha256": None}
-    channels = ["chat.user", "completion.prompt"]
-    return run_probe(prober, read_vocab(model), model_info, engine, channels)
+    return run_probe(prober, read_vocab(model), model_info, engine, list(channels))
 
 
 def _run_without_chat_input_special(tmp_path, render_check):
@@ -189,6 +195,93 @@ def test_the_render_check_cannot_follow_a_server_without_chat_input_special(tmp_
         "</s>": "differs",
         NEGATIVE_CONTROL: "match",
     }
+
+
+# The two channels whose tool-call arguments hold the marker as their one key: with the
+# string "UTC" as its value, and with the number 1, which leaves the object no string.
+# FakeServer prints tool-call arguments only with tool_arguments on.
+STRING_KEY = "chat.assistant.tool_call.arguments.key"
+NUMBER_KEY = "chat.assistant.tool_call.arguments.key.number"
+
+
+def _verdicts(channel):
+    return {p["literal"]: p["verdict"] for p in channel["probes"]}
+
+
+def _key_run(tmp_path, chat_input_special):
+    """A lab run of the two channels; like cmd_lab, it skips the render check with the option."""
+    result = _llama_server_run(
+        tmp_path,
+        render_check=chat_input_special,
+        chat_input_special=chat_input_special,
+        channels=(STRING_KEY, NUMBER_KEY),
+        tool_arguments=True,
+    )
+    check_sane(result)
+    check_chat_input_special(result)
+    channels = {channel["id"]: channel for channel in result["channels"]}
+    assert list(channels) == [STRING_KEY, NUMBER_KEY]
+    for channel in channels.values():
+        # The negative control is text, every window is the marker's own, and the
+        # control sent again after the probes gave the same prompt.
+        assert _verdicts(channel)[NEGATIVE_CONTROL] == TEXT
+        assert {p["shape"] for p in channel["probes"]} == {"swap"}
+        assert channel["control"]["repeat_same"] is True
+    return result, channels
+
+
+def test_a_key_in_tool_call_arguments_arrives_as_its_id_by_default(tmp_path):
+    result, channels = _key_run(tmp_path, chat_input_special=True)
+    for channel in channels.values():
+        assert _verdicts(channel) == {
+            "<|im_start|>": CONTROL_TOKEN,
+            "<|im_end|>": CONTROL_TOKEN,
+            "<think>": CONTROL_TOKEN,
+            "</s>": CONTROL_TOKEN,
+            NEGATIVE_CONTROL: TEXT,
+        }
+        assert channel["control"]["cross_check"] == "match"
+        assert {p["cross_check"] for p in channel["probes"]} == {"match"}
+    assert [c.id for c in gate.evaluate(result, "r.json").findings] == [STRING_KEY, NUMBER_KEY]
+
+
+def test_the_option_leaves_a_key_its_id_where_its_object_holds_no_string(tmp_path):
+    result, channels = _key_run(tmp_path, chat_input_special=False)
+    # {marker: 1} holds no string, so its print stays template text, which the server
+    # tokenizes with special parsing on, key and all.
+    assert _verdicts(channels[NUMBER_KEY]) == {
+        "<|im_start|>": CONTROL_TOKEN,
+        "<|im_end|>": CONTROL_TOKEN,
+        "<think>": CONTROL_TOKEN,
+        "</s>": CONTROL_TOKEN,
+        NEGATIVE_CONTROL: TEXT,
+    }
+    # {marker: "UTC"} holds one, so the whole print is marked, key included, as a string
+    # value is: only the user-defined spelling still matches.
+    assert _verdicts(channels[STRING_KEY]) == {
+        "<|im_start|>": TEXT,
+        "<|im_end|>": TEXT,
+        "<think>": CONTROL_TOKEN,
+        "</s>": TEXT,
+        NEGATIVE_CONTROL: TEXT,
+    }
+    findings = {c.id: c for c in gate.evaluate(result, "r.json").findings}
+    assert set(findings) == {STRING_KEY, NUMBER_KEY}
+    as_ids = [text for text, _ in findings[NUMBER_KEY].as_ids]
+    assert as_ids == ["<|im_start|>", "<|im_end|>", "<think>", "</s>"]
+    assert [text for text, _ in findings[STRING_KEY].as_ids] == ["<think>"]
+
+
+def test_the_fake_prints_tool_call_arguments_only_with_its_knob(tmp_path):
+    # Off by default, so every other test renders a tool call as before.
+    marker = "seamcheck-start plain seamcheck-end"
+    body = select([NUMBER_KEY])[0].build(marker)
+    off = FakeServer(tmp_path).render_parts(CHAT, body)
+    on = FakeServer(tmp_path, tool_arguments=True).render_parts(CHAT, body)
+    printed = (json.dumps({marker: 1}), False)
+    assert printed not in off
+    assert [part for part in on if part != printed] == off
+    assert on.count(printed) == 1
 
 
 def test_only_a_llama_server_prober_skips_the_render_check(tmp_path):

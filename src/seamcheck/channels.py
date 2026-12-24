@@ -148,9 +148,25 @@ def _args_json(marker: str) -> str:
     return json.dumps({"zone": marker}, ensure_ascii=False)
 
 
-def _args_json_key(marker: str) -> str:
-    # The marker as the arguments' one key, spelled as sent, as in _args_json.
-    return json.dumps({marker: "UTC"}, ensure_ascii=False)
+def _args_json_key(marker: str, value: Any = "UTC") -> str:
+    # The marker as the arguments' one key, holding `value`, spelled as sent, as in _args_json.
+    return json.dumps({marker: value}, ensure_ascii=False)
+
+
+def _called(arguments: str | Body) -> Body:
+    """A tool round whose call carries `arguments`, with its tool declared."""
+    return _chat(
+        _tool_round(TOOL_RESULT, tool_calls=[_tool_call(arguments=arguments)]),
+        tools=[_oai_tool()],
+    )
+
+
+def _keyed_tool(name: str) -> Body:
+    """The tool with its one parameter called `name`."""
+    tool = _oai_tool()
+    parameters = tool["function"]["parameters"]
+    parameters["properties"] = {name: parameters["properties"]["zone"]}
+    return tool
 
 
 # Where a channel puts its marker: in a string value, as a key of an object the
@@ -300,6 +316,23 @@ CHANNELS: tuple[Channel, ...] = (
         templated_chat=True,
     ),
     Channel(
+        "chat.assistant.tool_call.arguments.key",
+        CHAT,
+        "messages[1].tool_calls[0].function.arguments (JSON string, the marker its key)",
+        lambda m: _called(_args_json_key(m)),
+        templated_chat=True,
+        placement=KEY_STRING,
+    ),
+    Channel(
+        "chat.assistant.tool_call.arguments.key.number",
+        CHAT,
+        "messages[1].tool_calls[0].function.arguments "
+        "(JSON string, the marker its key, the number 1 its value)",
+        lambda m: _called(_args_json_key(m, 1)),
+        templated_chat=True,
+        placement=KEY_STRING,
+    ),
+    Channel(
         "chat.assistant.tool_call.name",
         CHAT,
         "messages[1].tool_calls[0].function.name",
@@ -347,6 +380,14 @@ CHANNELS: tuple[Channel, ...] = (
         templated_chat=True,
     ),
     Channel(
+        "chat.tools.parameter.key",
+        CHAT,
+        "tools[0].function.parameters.properties (the marker a property name)",
+        lambda m: _chat([{"role": "user", "content": ASK}], tools=[_keyed_tool(m)]),
+        templated_chat=True,
+        placement=KEY_OBJECT,
+    ),
+    Channel(
         "chat.template_kwargs.documents",
         CHAT,
         "chat_template_kwargs.documents[0].text",
@@ -365,6 +406,18 @@ CHANNELS: tuple[Channel, ...] = (
             chat_template_kwargs={"messages": [{"role": "user", "content": m}]},
         ),
         templated_chat=True,
+    ),
+    Channel(
+        "chat.template_kwargs.tools.key.number",
+        CHAT,
+        "chat_template_kwargs.tools[0] "
+        "(template variable, the marker its object's key, the number 1 its value)",
+        lambda m: _chat(
+            [{"role": "user", "content": ASK}],
+            chat_template_kwargs={"tools": [{m: 1}]},
+        ),
+        templated_chat=True,
+        placement=KEY_OBJECT,
     ),
     Channel(
         "chat.response_format.schema",
@@ -443,6 +496,14 @@ CHANNELS: tuple[Channel, ...] = (
         lambda m: _responses_tool_round(arguments=_args_json(m)),
     ),
     Channel(
+        "responses.function_call.arguments.key.number",
+        RESPONSES,
+        "input[1].arguments "
+        "(function_call item, JSON string, the marker its key, the number 1 its value)",
+        lambda m: _responses_tool_round(arguments=_args_json_key(m, 1)),
+        placement=KEY_STRING,
+    ),
+    Channel(
         "responses.function_call.name",
         RESPONSES,
         "input[1].name (function_call item)",
@@ -501,6 +562,13 @@ CHANNELS: tuple[Channel, ...] = (
         lambda m: _messages_api(
             _messages_tool_round(tool_input={"zone": m}), tools=_messages_tools()
         ),
+    ),
+    Channel(
+        "messages.tool_use.input.key.number",
+        MESSAGES,
+        "messages[1].content[0].input (tool_use block, the marker its key, the number 1 its value)",
+        lambda m: _messages_api(_messages_tool_round(tool_input={m: 1}), tools=_messages_tools()),
+        placement=KEY_OBJECT,
     ),
     Channel(
         "messages.tool_use.name",

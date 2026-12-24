@@ -18,6 +18,10 @@ final assistant turn, as vLLM does when a request asks (_PREFILL_RENDER). Left o
                                    chat.assistant.reasoning
     the library-only channels      a JSON body carries tool-call arguments as a string, never as
                                    the object only a library call can pass
+    the .key.number channels       llama-server's key channels with a number value:
+                                   transformers' sanitizer leaves every key alone, whatever its
+                                   value, so they would repeat the key channels, as in serve's
+                                   table
 
 A template-variable channel is kept where the template reads its variable, by library_channels'
 rule: vLLM takes chat_template_kwargs over HTTP (chat_completion/protocol.py:406-412) and passes
