@@ -1633,16 +1633,17 @@ def test_readme_states_the_b13368_records_counts():
         "carries tools), and the record names no mode. Measure that option with "
         f"`lab {NO_CHAT_INPUT_SPECIAL}`."
     ) in readme
-    # Status and the install line name this version, a release that holds the option.
-    assert ".dev" not in __version__
-    status = f"## Status {__version__}. Engines: llama.cpp's `llama-server` (b12845 and b13368),"
-    assert status in readme
+
+
+def test_readme_names_the_release_state():
+    # Status and the install line: main is ahead of the latest release.
+    readme = _readme_folded()
+    latest = "0.4.0"
+    assert f"{__version__} on main, unreleased; {latest} is the latest release." in readme
     assert (
-        f"`pip install git+https://github.com/Dashtid/seamcheck@v{__version__}`. "
+        f"`pip install git+https://github.com/Dashtid/seamcheck@v{latest}`. "
         "Each command is one line, for any shell."
     ) in readme
-    assert "unreleased" not in readme
-    assert "no release holds it yet" not in readme
 
 
 # The seventh result: the sixth result's runs again, each record named as its sixth result
