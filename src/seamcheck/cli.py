@@ -893,6 +893,10 @@ def cmd_ollama_lab(args: argparse.Namespace) -> int:
     if (args.mode == ollama_lab.GO_TEMPLATE) != (args.template is not None):
         print("[-] --template goes with --mode go-template, and only there", file=sys.stderr)
         return 2
+    if args.no_chat_input_special and args.mode != ollama_lab.NATIVE:
+        print(f"[-] {ollama_lab.NATIVE_ONLY_REFUSAL}", file=sys.stderr)
+        return 2
+    chat_input_special = not args.no_chat_input_special
     # Absolute paths: the server runs with a folder of the work directory as its cwd.
     exe, model, work = (Path(p).resolve() for p in (args.ollama, args.model, args.work_dir))
     template = Path(args.template).resolve() if args.template else None
@@ -909,6 +913,7 @@ def cmd_ollama_lab(args: argparse.Namespace) -> int:
         port=args.port,
         ctx=args.ctx,
         forbidden=held,
+        chat_input_special=chat_input_special,
     )
     try:
         starts = server.watch.starts  # runner starts before the first probe
@@ -919,6 +924,11 @@ def cmd_ollama_lab(args: argparse.Namespace) -> int:
             engine=OLLAMA,
             model=server.model_name,
             runner=server.watch.client,
+            # The runner tokenizes the text it marks as input apart from its template's
+            # text; _debug_render_only returns the prompt as one flat string, so the
+            # render check would differ by construction wherever the runner keeps a
+            # spelling as text or tokens would merge across that edge.
+            render_check=chat_input_special,
         )
         result = run_probe(
             prober,
@@ -1406,6 +1416,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--template (default: native)",
     )
     p.add_argument("--template", help="the Go template file, for --mode go-template")
+    p.add_argument(
+        "--no-chat-input-special",
+        action="store_true",
+        help="native mode only: add LLAMA_ARG_CHAT_INPUT_SPECIAL=0 to Ollama's environment, "
+        "which Ollama passes on to its runner, a llama-server that reads it as "
+        "--no-chat-input-special: it marks the string values of chat requests as input and "
+        "tokenizes what keeps that mark through the template with special-token parsing off "
+        "(experimental upstream; object keys are not marked, user-defined tokens still match, "
+        "and /api/generate and /v1/completions are not covered: Ollama posts their prompts to "
+        "the runner's /completion); the run stops unless the runner logs the option's warning; "
+        "the record's engine mode is 'native no-chat-input-special', and the render cross-check "
+        "is skipped",
+    )
     p.add_argument("--port", type=int, default=ollama_lab.DEFAULT_PORT)
     p.add_argument("--ctx", type=int, default=4096)
     p.add_argument(

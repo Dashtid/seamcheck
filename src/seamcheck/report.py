@@ -215,8 +215,9 @@ def record_label(result: dict[str, Any]) -> str:
 
     A backend run's record (its engine block holds a sanitizer block) is named
     by its engine's name, version and mode; a record with a mode and no build
-    (an Ollama run's) by its mode alone; any other by its engine's name, build
-    and mode.
+    (an Ollama run's, whose mode may carry " no-chat-input-special", as in
+    "native no-chat-input-special") by its mode alone; any other by its engine's
+    name, build and mode.
     """
     engine = result.get("engine") or {}
     if isinstance(engine.get("sanitizer"), dict):

@@ -316,7 +316,7 @@ def json_escaped(text: str) -> str:
 
     Ollama puts a few fields into the prompt that way, and there a literal
     can only arrive with < > and & escaped: a tool search's output in either
-    mode (openai/responses.go:828); and under a Go template, whatever the
+    mode (openai/responses.go:838-847); and under a Go template, whatever the
     template prints through json.Marshal. Ollama hands a template tool-call
     arguments, the tools and each parameter properties map as types that
     print that way (template/template.go:376-409); a tool's function and its
@@ -325,7 +325,7 @@ def json_escaped(text: str) -> str:
     Ollama marshals tool-call arguments too, but llama.cpp parses them back
     and its Jinja template prints them with tojson, so they arrive unescaped.
     ollama_channels.json_escaped_channels names the channels, per mode and
-    Go template.
+    Go template. Source lines are Ollama v0.40.25's.
     """
     inner = json.dumps(text, ensure_ascii=False)[1:-1]
     for char, escape in _GO_JSON_ESCAPES:
@@ -528,9 +528,10 @@ class Prober:
 
     `render_check` off skips cross_check for a llama-server that tokenizes the
     text it marks as input apart from its template's text
-    (--no-chat-input-special): /apply-template gives the prompt as one flat
-    string, so tokenizing it again would differ by construction wherever the
-    server kept a special spelling as text, and wherever tokens would merge
+    (--no-chat-input-special), and for Ollama when its runner is one:
+    /apply-template, and Ollama's _debug_render_only, give the prompt as one
+    flat string, so tokenizing it again would differ by construction wherever
+    the server kept a special spelling as text, and wherever tokens would merge
     across the edge of the marked text.
     """
 
@@ -550,8 +551,8 @@ class Prober:
         backend: Backend | None = None,
         render_check: bool = True,
     ) -> None:
-        if not render_check and engine != LLAMA_SERVER:
-            raise ValueError("only a llama-server prober can skip the render check")
+        if not render_check and engine not in (LLAMA_SERVER, OLLAMA):
+            raise ValueError("only a llama-server or Ollama prober can skip the render check")
         if engine in BACKEND_ENGINES:
             if backend is None:
                 raise ValueError(f"a {engine} prober needs a backend")

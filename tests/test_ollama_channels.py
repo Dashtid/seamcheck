@@ -3,6 +3,7 @@ from collections import Counter
 
 import pytest
 
+from seamcheck import ollama_channels
 from seamcheck.channels import CHAT, MESSAGES, OAI_COMPLETIONS, RESPONSES, TOOL_NAME, select
 from seamcheck.markers import NEVER_SEND, check_sendable
 from seamcheck.ollama_channels import (
@@ -17,7 +18,14 @@ from seamcheck.ollama_channels import (
     finish,
     json_escaped_channels,
 )
-from seamcheck.ollama_lab import GO_TEMPLATE, MODES, NATIVE
+from seamcheck.ollama_lab import (
+    GO_TEMPLATE,
+    MODES,
+    NATIVE,
+    NATIVE_NO_CHAT_INPUT_SPECIAL,
+    RENDER_MODE,
+    VERIFIED_VERSION,
+)
 
 MARK_A = "seamcheck-start <|im_end|> seamcheck-end"
 MARK_B = "seamcheck-start plain seamcheck-end"
@@ -154,6 +162,16 @@ def test_the_allowlist_knows_only_the_two_modes():
     assert {NATIVE, GO_TEMPLATE} == set(MODES)
     with pytest.raises(ValueError, match="unknown mode"):
         json_escaped_channels("raw")
+    # A record's engine mode reaches it through the mode it renders in.
+    with pytest.raises(ValueError, match="unknown mode"):
+        json_escaped_channels(NATIVE_NO_CHAT_INPUT_SPECIAL)
+    native = json_escaped_channels(NATIVE)
+    assert json_escaped_channels(RENDER_MODE[NATIVE_NO_CHAT_INPUT_SPECIAL]) == native
+
+
+def test_the_table_names_the_ollama_release_it_was_checked_against():
+    assert ollama_channels.__doc__ is not None
+    assert f"Ollama v{VERIFIED_VERSION} serves" in ollama_channels.__doc__
 
 
 def test_raw_prompt_and_cross_check_flags():

@@ -284,16 +284,21 @@ def test_the_fake_prints_tool_call_arguments_only_with_its_knob(tmp_path):
     assert on.count(printed) == 1
 
 
-def test_only_a_llama_server_prober_skips_the_render_check(tmp_path):
-    with pytest.raises(ValueError, match="only a llama-server prober"):
-        Prober(
-            FakeServer(tmp_path),
-            tmp_path,
-            engine=OLLAMA,
-            model="m",
-            generation_limit=1,
-            render_check=False,
-        )
+def test_only_a_llama_server_or_ollama_prober_skips_the_render_check(tmp_path):
+    # Ollama's runner is a llama-server, which may run with the option.
+    prober = Prober(
+        FakeServer(tmp_path),
+        tmp_path,
+        engine=OLLAMA,
+        model="m",
+        generation_limit=1,
+        render_check=False,
+    )
+    assert prober.render_check is False
+    # An engine without a slot has no such option to follow.
+    engine = LibraryEngine()
+    with pytest.raises(ValueError, match="only a llama-server or Ollama prober"):
+        Prober(engine=engine.name, backend=engine, render_check=False)
 
 
 def test_a_model_file_that_is_not_the_servers_stops_the_run(tmp_path):

@@ -787,6 +787,13 @@ def test_a_label_skips_what_the_record_does_not_name():
     assert label({"engine": "?", "model": []}) == ""
 
 
+def test_an_ollama_run_with_the_option_is_labelled_by_its_mode():
+    engine = {"name": "Ollama", "version": "0.40.25", "mode": "native no-chat-input-special"}
+    assert label({"engine": engine, "model": {"file": "m.gguf"}}) == (
+        "Ollama 0.40.25 native no-chat-input-special, model m.gguf"
+    )
+
+
 def test_a_snapshot_record_is_labelled_by_its_repo_and_revision():
     engine = {"name": "transformers", "version": "9.8.7", "mode": "sanitizer:on"}
     model = {"repo": "example/toy-chat", "revision": "0123456789abcdef0123"}

@@ -25,6 +25,16 @@ two models must never share a runner.
 The server is stopped by its PID only. Its runner sits in Ollama's
 kill-on-close job object and exits with it, which is confirmed on the
 runner's port afterwards. Nothing is ever stopped by image name.
+
+Without chat_input_special, lab_env adds LLAMA_ARG_CHAT_INPUT_SPECIAL=0, which
+Ollama passes to every llama-server it starts and llama.cpp reads as its
+--no-chat-input-special option; Ollama has no setting of its own for it. A
+runner build without that option ignores the variable and says nothing, so
+start() hands the lab over only once the runner's own output in the serve log
+shows the option's warning, and refuses that warning in every other run.
+Go-template mode is refused with the option: Ollama starts that runner with
+--no-jinja, which llama-server refuses together with the option, and posts
+every prompt it renders to /completion, which the option does not cover.
 """
 
 from __future__ import annotations
@@ -44,7 +54,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from .client import Client, ServerError
-from .lab import port_in_use, sha256_file
+from .lab import NO_CHAT_INPUT_SPECIAL, NO_CHAT_INPUT_SPECIAL_MODE, port_in_use, sha256_file
 from .markers import NEVER_SEND, check_sendable
 from .ollama_channels import OLLAMA_NEVER_SEND
 from .probe import SLOT_FILE
@@ -54,8 +64,22 @@ DEFAULT_PORT = 11500
 NATIVE = "native"
 GO_TEMPLATE = "go-template"
 MODES = (NATIVE, GO_TEMPLATE)
+# The variable that turns llama-server's --no-chat-input-special on when it is 0
+# (llama.cpp b13494 common/arg.cpp:3959-3967), and the engine mode of a native
+# run's record with it. The option is not a mode of its own: Ollama renders the
+# prompts as in native mode, and only a native runner can take it.
+CHAT_INPUT_SPECIAL_ENV = "LLAMA_ARG_CHAT_INPUT_SPECIAL"
+NATIVE_NO_CHAT_INPUT_SPECIAL = f"{NATIVE} {NO_CHAT_INPUT_SPECIAL_MODE}"
+# Every engine mode a record can name, and the mode each renders its prompts in.
+RECORD_MODES = (NATIVE, GO_TEMPLATE, NATIVE_NO_CHAT_INPUT_SPECIAL)
+RENDER_MODE = {NATIVE: NATIVE, GO_TEMPLATE: GO_TEMPLATE, NATIVE_NO_CHAT_INPUT_SPECIAL: NATIVE}
+NATIVE_ONLY_REFUSAL = (
+    "--no-chat-input-special goes with native mode only: Ollama starts a go-template runner "
+    "with --no-jinja, which llama-server refuses with that option, and posts every rendered "
+    "prompt to /completion, which the option does not cover"
+)
 # The release whose request types the Ollama channel table was checked against.
-VERIFIED_VERSION = "0.40.19"
+VERIFIED_VERSION = "0.40.25"
 
 # The work directory's layout; every path in lab_env lies below it.
 WORK_DIRS = (
@@ -94,6 +118,16 @@ LLAMA_CONFIG_DIRS = (("programdata", "llama.cpp"), ("home", "AppData", "Roaming"
 
 # Ollama logs this message, with the runner's command line, whenever it starts one.
 RUNNER_LINE = 'msg="starting llama-server"'
+# What the runner itself writes into the serve log (llama.cpp b13494
+# tools/server/server.cpp): with --no-chat-input-special, a warning (294) or,
+# with --no-jinja as well, a refusal before it exits (291); and the address it
+# listens on (430), which it writes once the model has loaded, after every
+# start-up line.
+OPTION_WARNING = "--no-chat-input-special is experimental and not a security feature"
+OPTION_REFUSED = "--no-chat-input-special is not compatible with --no-jinja"
+RUNNER_LISTENING = "listening on http://"
+# The runner flags that set the option. On the command line they beat the variable.
+CHAT_INPUT_SPECIAL_FLAGS = frozenset({"--chat-input-special", NO_CHAT_INPUT_SPECIAL})
 
 # The fixed Windows locations the lab's environment needs, built from parts.
 _SYSTEM_DRIVE = "C:"
@@ -110,18 +144,25 @@ class RunnerError(RuntimeError):
     """The runner Ollama started cannot be found, or is not the one this run expects."""
 
 
-def lab_env(work_dir: Path, *, port: int = DEFAULT_PORT, ctx: int = 4096) -> dict[str, str]:
+def lab_env(
+    work_dir: Path, *, port: int = DEFAULT_PORT, ctx: int = 4096, chat_input_special: bool = True
+) -> dict[str, str]:
     """The whole environment of `ollama serve`, built from nothing and never inherited.
 
     Profile, temp, config and model paths lie under the work directory, so
     Ollama and its runner write nothing outside it. Booleans are written as 0
     or 1: Ollama reads any value Go's ParseBool rejects as true.
+
+    Without `chat_input_special` it also holds CHAT_INPUT_SPECIAL_ENV=0, which
+    Ollama passes to every llama-server it starts; nothing else changes. Every
+    llama-server would refuse to start on a value llama.cpp cannot read as a
+    boolean, so the value is always 0.
     """
 
     def under(*parts: str) -> str:
         return str(work_dir.joinpath(*parts))
 
-    return {
+    env = {
         "SystemRoot": _SYSTEM_ROOT,
         "windir": _SYSTEM_ROOT,
         "SystemDrive": _SYSTEM_DRIVE,
@@ -148,6 +189,20 @@ def lab_env(work_dir: Path, *, port: int = DEFAULT_PORT, ctx: int = 4096) -> dic
         "LLAMA_ARG_SLOT_SAVE_PATH": under("slots"),
         "LLAMA_ARG_CACHE_RAM": "0",
     }
+    if not chat_input_special:
+        env[CHAT_INPUT_SPECIAL_ENV] = "0"
+    return env
+
+
+def record_mode(mode: str, chat_input_special: bool) -> str:
+    """The engine mode a run's record names: its mode, or for a native run without
+    `chat_input_special`, NATIVE_NO_CHAT_INPUT_SPECIAL. Go-template mode cannot take
+    the option."""
+    if chat_input_special:
+        return mode
+    if mode != NATIVE:
+        raise ValueError(NATIVE_ONLY_REFUSAL)
+    return NATIVE_NO_CHAT_INPUT_SPECIAL
 
 
 def _gpu_file(name: str) -> bool:
@@ -230,6 +285,48 @@ def check_startup_log(text: str) -> None:
         problems.append("the default context rests on VRAM other than 0 B")
     if problems:
         raise RuntimeError("Ollama start-up checks failed: " + "; ".join(problems))
+
+
+def runner_output(text: str) -> str:
+    """The serve log after its newest 'starting llama-server' line: what the current runner
+    wrote, with whatever Ollama logged meanwhile."""
+    lines = text.splitlines()
+    starts = [n for n, line in enumerate(lines) if RUNNER_LINE in line]
+    if not starts:
+        raise RunnerError("the serve log names no runner")
+    return "\n".join(lines[starts[-1] + 1 :])
+
+
+def check_option_log(text: str, chat_input_special: bool) -> None:
+    """Fail closed unless the current runner's own output shows the option as the run set it.
+
+    Only what follows the newest runner line counts. The runner must not have
+    refused the option, and must have logged the address it listens on, which
+    comes after every start-up line. Then the option's warning must be there
+    exactly when the run asked for the option (`chat_input_special` off): a
+    runner build without it ignores the variable, and nothing else would show it.
+    """
+    output = runner_output(text)
+    if OPTION_REFUSED in output:
+        raise RunnerError(
+            "the runner refused --no-chat-input-special: it is not compatible with --no-jinja"
+        )
+    if RUNNER_LISTENING not in output:
+        raise RunnerError(
+            "the runner has not logged the address it listens on, so its start-up lines may "
+            "not all be in the serve log yet"
+        )
+    warned = OPTION_WARNING in output
+    if not chat_input_special and not warned:
+        raise RunnerError(
+            "the runner logged no --no-chat-input-special warning: a runner build without that "
+            f"option ignores {CHAT_INPUT_SPECIAL_ENV}, and nothing else would show it"
+        )
+    if chat_input_special and warned:
+        raise RunnerError(
+            "the runner logged the --no-chat-input-special warning in a run that did not ask "
+            "for the option"
+        )
 
 
 def listening_addresses(netstat_text: str, pid: int) -> list[str]:
@@ -336,8 +433,9 @@ class ModelSetup:
 
 # Recorded with every run. No request sets think, so Ollama picks it: on for a
 # model with the thinking capability, unless the model's thinking metadata
-# names a default (server/routes.go:523-527 for /api/generate, 3221-3245 for
-# /api/chat, which the compatible APIs reach; model/renderers/thinking.go:31-48).
+# names a default (Ollama v0.40.25: server/routes.go:524-528 for /api/generate,
+# 3274-3304 for /api/chat, which the compatible APIs reach;
+# model/renderers/thinking.go:34-54).
 THINK_NOTE = (
     "seamcheck sends no think field, so Ollama's default applies: thinking on for a model "
     "whose capabilities include thinking, unless the model's own metadata sets a default"
@@ -523,11 +621,19 @@ def runner_port(cmd: str) -> int:
     return port
 
 
+def _long_flag(arg: str) -> str:
+    """A command-line argument as llama.cpp reads it: in a long flag, underscores are dashes
+    (b13494 common/arg.cpp:847-849)."""
+    return arg.replace("_", "-") if arg.startswith("--") else arg
+
+
 def check_runner(client: Client, model_sha256: str, cmd: str, mode: str) -> None:
     """Confirm the runner holds this run's model blob and renders the way the mode says.
 
     The model path is compared in memory only; it is never written to a
-    record. A go-template runner must run without Jinja (Ollama passes the
+    record. No runner may carry a chat-input-special flag, in any mode: on the
+    command line it beats CHAT_INPUT_SPECIAL_ENV, so the record's mode would be
+    wrong. A go-template runner must run without Jinja (Ollama passes the
     rendered prompt); a native runner must render the GGUF's Jinja itself.
     """
     props = client.get("/props")
@@ -535,6 +641,12 @@ def check_runner(client: Client, model_sha256: str, cmd: str, mode: str) -> None
     blob = f"sha256-{model_sha256}".lower()
     if not isinstance(served, str) or PureWindowsPath(served).name.lower() != blob:
         raise RunnerError("the llama-server on the runner port does not hold this run's model")
+    flags = sorted(CHAT_INPUT_SPECIAL_FLAGS & {_long_flag(arg) for arg in cmd.split()})
+    if flags:
+        raise RunnerError(
+            f"the runner's command line carries {', '.join(flags)}, which beats "
+            f"{CHAT_INPUT_SPECIAL_ENV}, so the record would name the wrong mode"
+        )
     no_jinja = "--no-jinja" in cmd.split()
     if mode == GO_TEMPLATE and not no_jinja:
         raise RunnerError("a go-template runner must start with --no-jinja")
@@ -633,6 +745,8 @@ class OllamaLab:
     watch: RunnerWatch
     version: str = ""
     model: ModelSetup | None = None
+    # False: Ollama runs with CHAT_INPUT_SPECIAL_ENV=0, llama-server's --no-chat-input-special.
+    chat_input_special: bool = True
 
     @property
     def slot_dir(self) -> Path:
@@ -657,6 +771,21 @@ def check_startup(lab: OllamaLab, *, settle: float = 10.0) -> None:
     check_loopback_only(listening_addresses(_netstat(), lab.proc.pid), lab.port)
 
 
+def check_option(lab: OllamaLab, *, settle: float = 10.0) -> None:
+    """Enforce check_option_log for the lab's setting, reading the log again until it has
+    settled."""
+    deadline = time.monotonic() + settle
+    while True:
+        try:
+            text = lab.log_path.read_bytes().decode("utf-8", errors="replace")
+            check_option_log(text, lab.chat_input_special)
+            return
+        except RunnerError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
+
+
 def start(
     ollama_exe: Path,
     model_gguf: Path,
@@ -668,16 +797,22 @@ def start(
     *,
     forbidden: tuple[str, ...] = (),
     ready_timeout: float = 420.0,
+    chat_input_special: bool = True,
 ) -> OllamaLab:
     """Start `ollama serve`, check it, import the model and load it on its runner.
 
     `forbidden` names the model's held-back spellings, which the template
-    file may not hold any more than Ollama's own media spellings.
+    file may not hold any more than Ollama's own media spellings. Without
+    `chat_input_special`, a native run only, Ollama runs with
+    CHAT_INPUT_SPECIAL_ENV=0, and the lab is handed over only once the runner
+    has logged the option's warning (check_option).
     """
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}; use one of {', '.join(MODES)}")
     if (mode == GO_TEMPLATE) != (template_file is not None):
         raise ValueError("a template file goes with go-template mode, and only there")
+    if not chat_input_special and mode != NATIVE:
+        raise ValueError(NATIVE_ONLY_REFUSAL)
     if port_in_use(port):
         raise RuntimeError(f"port {port} on {HOST} is already in use; pick another with --port")
     # The server runs with work_dir/run as its cwd, so every path must be absolute.
@@ -690,7 +825,7 @@ def start(
         # The slots folder must exist before start: a runner aborts without it.
         work_dir.joinpath(*parts).mkdir(parents=True, exist_ok=True)
     check_work_dir(work_dir)
-    env = lab_env(work_dir, port=port, ctx=ctx)
+    env = lab_env(work_dir, port=port, ctx=ctx, chat_input_special=chat_input_special)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     log_path = work_dir / "logs" / f"serve-{stamp}.log"
     with open(log_path, "wb") as log:
@@ -712,6 +847,7 @@ def start(
         mode=mode,
         env=env,
         watch=RunnerWatch(log_path, model_sha256="", mode=mode),
+        chat_input_special=chat_input_special,
     )
     try:
         lab.version = wait_ready(Client(lab.base_url, timeout=10), proc, ready_timeout)
@@ -727,6 +863,7 @@ def start(
         lab.watch.model_sha256 = lab.model.model_sha256
         load_model(api, lab.model.name)
         lab.watch.client()
+        check_option(lab)
     except BaseException:
         stop(lab)
         raise
@@ -857,7 +994,7 @@ def engine_record(lab: OllamaLab) -> dict[str, Any]:
         "name": "Ollama",
         "started_by": "seamcheck ollama-lab",
         "version": lab.version,
-        "mode": lab.mode,
+        "mode": record_mode(lab.mode, lab.chat_input_special),
         "model_name": lab.model_name,
         "template_source": lab.model.template_source if lab.model else None,
     }

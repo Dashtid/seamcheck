@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from seamcheck import __version__, cli, disclosure
+from seamcheck import __version__, cli, disclosure, ollama_lab
 from seamcheck.backend import APPLY_TEMPLATE, COUNT, CROSS_CHECKS, REPLAY, SKIPPED_NO_COUNT, Sent
 from seamcheck.channels import CHANNEL_IDS, CHANNELS, KEY_STRING, VALUE
 from seamcheck.client import Client
@@ -48,7 +48,17 @@ from seamcheck.labels import (
 )
 from seamcheck.markers import NEGATIVE_CONTROL, control_marker
 from seamcheck.ollama_channels import OLLAMA_CHANNELS, json_escaped_channels
-from seamcheck.ollama_lab import GO_TEMPLATE, NATIVE, PORT_PLACEHOLDER, lab_env
+from seamcheck.ollama_lab import (
+    CHAT_INPUT_SPECIAL_ENV,
+    CHAT_INPUT_SPECIAL_FLAGS,
+    GO_TEMPLATE,
+    NATIVE,
+    NATIVE_NO_CHAT_INPUT_SPECIAL,
+    PORT_PLACEHOLDER,
+    RECORD_MODES,
+    RENDER_MODE,
+    lab_env,
+)
 from seamcheck.probe import (
     ALTERED,
     CONTROL_TOKEN,
@@ -388,37 +398,87 @@ def test_record_is_sane(path):
 
 LLAMA_SERVER_NAME = "llama.cpp llama-server"
 TEMPLATED_CHAT = frozenset(channel.id for channel in CHANNELS if channel.templated_chat)
+OLLAMA_TEMPLATED_CHAT = frozenset(c.id for c in OLLAMA_CHANNELS if c.templated_chat)
+# llama.cpp also takes the option from this variable, set to any value.
+NO_CHAT_INPUT_SPECIAL_ENV = "LLAMA_ARG_NO_CHAT_INPUT_SPECIAL"
 
 
-def check_chat_input_special(record):
-    """Assert llama-server's --no-chat-input-special is in the record's command line exactly
-    where its engine mode names it, and that a llama-server slot run holds a render check on
-    every templated chat observation exactly where it does not: with the option the server
-    tokenizes the text it marks as input apart from its template's text, which
-    /apply-template cannot show."""
+def _long_flags(args):
+    """A command line's arguments as llama.cpp reads them: a long flag's underscores are dashes."""
+    if not isinstance(args, list):
+        return set()
+    return {arg.replace("_", "-") if arg.startswith("--") else arg for arg in map(str, args)}
+
+
+def _check_render_checks_kept(record, templated):
+    """Assert each observation of the `templated` channels that holds a prompt, and each
+    such channel's control that passed, holds a render check."""
+    for channel in record["channels"]:
+        if channel["id"] not in templated:
+            continue
+        if channel["control"].get("ok") is True:
+            assert "cross_check" in channel["control"], channel["id"]
+        for probe in channel["probes"]:
+            if "prompt_ids_sha256" in probe:
+                assert "cross_check" in probe, (channel["id"], probe["literal"])
+
+
+def _check_render_checks_skipped(record, started_by):
+    """Assert a slot run of the option, started by `started_by`, names no render check and
+    holds none."""
     engine = record["engine"]
-    flagged = engine.get("mode") == NO_CHAT_INPUT_SPECIAL_MODE
-    args = engine.get("args")
-    assert (isinstance(args, list) and NO_CHAT_INPUT_SPECIAL in args) is flagged
-    if not flagged:
-        if engine.get("name") == LLAMA_SERVER_NAME and prompt_source(record) == FROM_SLOT_FILE:
-            for channel in record["channels"]:
-                if channel["id"] not in TEMPLATED_CHAT:
-                    continue
-                if channel["control"].get("ok") is True:
-                    assert "cross_check" in channel["control"], channel["id"]
-                for probe in channel["probes"]:
-                    if "prompt_ids_sha256" in probe:
-                        assert "cross_check" in probe, (channel["id"], probe["literal"])
-        return
-    assert args.count(NO_CHAT_INPUT_SPECIAL) == 1
-    assert engine["name"] == LLAMA_SERVER_NAME
-    assert engine["started_by"] == "seamcheck lab"
+    assert engine["started_by"] == started_by
     assert prompt_source(record) == FROM_SLOT_FILE
     assert engine["prompt_ids"]["cross_check"] == {}
     for channel in record["channels"]:
         for entry in (channel["control"], *channel["probes"]):
             assert "cross_check" not in entry, channel["id"]
+
+
+def _check_ollama_chat_input_special(record):
+    """check_chat_input_special for an Ollama record: the option comes from Ollama's
+    environment alone. Its mode names the option exactly where the record's environment holds
+    LLAMA_ARG_CHAT_INPUT_SPECIAL=0, a default record's holds no such key, and no runner
+    command line holds a flag that would beat it."""
+    engine = record["engine"]
+    mode = engine.get("mode")
+    assert mode in RECORD_MODES, mode
+    flagged = mode == NATIVE_NO_CHAT_INPUT_SPECIAL
+    env = engine.get("env", {})
+    assert isinstance(env, dict)
+    assert (env.get(CHAT_INPUT_SPECIAL_ENV) == "0") is flagged, env.get(CHAT_INPUT_SPECIAL_ENV)
+    if not flagged:
+        assert CHAT_INPUT_SPECIAL_ENV not in env
+    assert NO_CHAT_INPUT_SPECIAL_ENV not in env
+    for args in (engine.get("args"), (engine.get("runner") or {}).get("args")):
+        assert not CHAT_INPUT_SPECIAL_FLAGS & _long_flags(args), args
+    if flagged:
+        _check_render_checks_skipped(record, "seamcheck ollama-lab")
+    elif prompt_source(record) == FROM_SLOT_FILE:
+        _check_render_checks_kept(record, OLLAMA_TEMPLATED_CHAT)
+
+
+def check_chat_input_special(record):
+    """Assert llama-server's --no-chat-input-special is set exactly where the record's engine
+    mode names it, and that a slot run holds a render check on every templated chat
+    observation exactly where it is not: with the option the server tokenizes the text it
+    marks as input apart from its template's text, which /apply-template, and Ollama's
+    _debug_render_only, cannot show. A llama-server record names the option on its command
+    line; an Ollama record in its environment (_check_ollama_chat_input_special)."""
+    engine = record["engine"]
+    if engine.get("name") == OLLAMA:
+        _check_ollama_chat_input_special(record)
+        return
+    flagged = engine.get("mode") == NO_CHAT_INPUT_SPECIAL_MODE
+    args = engine.get("args")
+    assert (isinstance(args, list) and NO_CHAT_INPUT_SPECIAL in args) is flagged
+    if not flagged:
+        if engine.get("name") == LLAMA_SERVER_NAME and prompt_source(record) == FROM_SLOT_FILE:
+            _check_render_checks_kept(record, TEMPLATED_CHAT)
+        return
+    assert args.count(NO_CHAT_INPUT_SPECIAL) == 1
+    assert engine["name"] == LLAMA_SERVER_NAME
+    _check_render_checks_skipped(record, "seamcheck lab")
 
 
 @pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
@@ -456,6 +516,15 @@ def _a_probes_render_check_kept(record):
     record["channels"][0]["probes"][0]["cross_check"] = "match"
 
 
+def _ids_from_a_render(record):
+    record["engine"]["prompt_ids"]["source"] = FROM_RENDER
+
+
+def _a_render_check_named_but_held_by_none(record):
+    endpoint = record["channels"][0]["endpoint"]
+    record["engine"]["prompt_ids"]["cross_check"] = {endpoint: [APPLY_TEMPLATE]}
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -466,6 +535,8 @@ def _a_probes_render_check_kept(record):
         _started_by_its_user,
         _a_render_check_kept,
         _a_probes_render_check_kept,
+        _ids_from_a_render,
+        _a_render_check_named_but_held_by_none,
     ],
 )
 def test_a_run_without_chat_input_special_the_rule_refuses(tmp_path, change):
@@ -490,6 +561,108 @@ def test_a_llama_server_run_with_the_option_off_keeps_its_render_checks(tmp_path
     check_sane(unchecked)
     with pytest.raises(AssertionError):
         check_chat_input_special(unchecked)
+
+
+def _variable_dropped(record):
+    del record["engine"]["env"][CHAT_INPUT_SPECIAL_ENV]
+
+
+def _variable_on(record):
+    record["engine"]["env"][CHAT_INPUT_SPECIAL_ENV] = "1"
+
+
+def _no_spelling_set_too(record):
+    record["engine"]["env"][NO_CHAT_INPUT_SPECIAL_ENV] = "1"
+
+
+def _mode_native(record):
+    record["engine"]["mode"] = NATIVE
+
+
+def _flag_on_the_runner(record):
+    record["engine"]["runner"]["args"].append(NO_CHAT_INPUT_SPECIAL)
+
+
+def _underscored_flag_on_the_runner(record):
+    record["engine"]["runner"]["args"].append("--chat_input_special")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _variable_dropped,
+        _variable_on,
+        _no_spelling_set_too,
+        _mode_native,
+        _a_render_check_kept,
+        _a_probes_render_check_kept,
+        _flag_on_the_runner,
+        _underscored_flag_on_the_runner,
+        _started_by_its_user,
+        _ids_from_a_render,
+        _a_render_check_named_but_held_by_none,
+    ],
+)
+def test_an_ollama_run_with_the_option_the_rule_refuses(tmp_path, change):
+    record = synthetic_record(tmp_path, "ollama-no-chat-input-special")
+    check_chat_input_special(record)
+    change(record)
+    with pytest.raises(AssertionError):
+        check_chat_input_special(record)
+
+
+def _copy(record):
+    return json.loads(json.dumps(record))
+
+
+def test_an_ollama_default_run_keeps_its_render_checks(tmp_path):
+    record = synthetic_record(tmp_path, "ollama-native")
+    check_sane(record)
+    check_chat_input_special(record)
+    checked = [i for i, c in enumerate(record["channels"]) if c["id"] in OLLAMA_TEMPLATED_CHAT]
+    assert checked
+    # check_sane allows a record without its render checks; this rule asks for one on every
+    # templated chat observation of a default run.
+    without_control_check = _copy(record)
+    del without_control_check["channels"][checked[0]]["control"]["cross_check"]
+    with pytest.raises(AssertionError):
+        check_chat_input_special(without_control_check)
+    without_probe_check = _copy(record)
+    del without_probe_check["channels"][checked[-1]]["probes"][0]["cross_check"]
+    with pytest.raises(AssertionError):
+        check_chat_input_special(without_probe_check)
+    # A channel outside the templated ones needs none.
+    unchecked = [i for i, c in enumerate(record["channels"]) if i not in checked]
+    assert unchecked
+    assert all("cross_check" not in record["channels"][i]["control"] for i in unchecked)
+
+
+def test_an_ollama_default_run_names_no_option_and_no_other_mode(tmp_path):
+    record = synthetic_record(tmp_path, "ollama-native")
+    check_chat_input_special(record)
+    check_ollama_record(record)
+    # The variable set to anything in a default run's environment: both rules refuse it.
+    with_variable = _copy(record)
+    with_variable["engine"]["env"][CHAT_INPUT_SPECIAL_ENV] = "1"
+    with pytest.raises(AssertionError):
+        check_chat_input_special(with_variable)
+    with pytest.raises(AssertionError):
+        check_ollama_record(with_variable)
+    # A mode the lab never writes.
+    unknown_mode = _copy(record)
+    unknown_mode["engine"]["mode"] = "jinja"
+    with pytest.raises(AssertionError):
+        check_chat_input_special(unknown_mode)
+
+
+def test_an_ollama_record_rendered_otherwise_than_its_mode_says_is_refused(tmp_path):
+    record = synthetic_record(tmp_path, "ollama-no-chat-input-special")
+    check_ollama_record(record)
+    # The option run renders its prompts as a native run does: through the GGUF's template.
+    go_rendered = _copy(record)
+    go_rendered["engine"]["template_source"] = TEMPLATE_SOURCES[GO_TEMPLATE]
+    with pytest.raises(AssertionError):
+        check_ollama_record(go_rendered)
 
 
 def check_count(source, entry, count, where):
@@ -789,17 +962,18 @@ def escaped_channels(record):
     if not _is_ollama(record):
         return frozenset()  # llama-server puts every field into the prompt as sent
     engine = record["engine"]
-    return json_escaped_channels(engine["mode"], engine.get("template_sha256"))
+    return json_escaped_channels(RENDER_MODE[engine["mode"]], engine.get("template_sha256"))
 
 
-@pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
-def test_json_escaped_text_only_where_go_marshals_the_field(path):
-    record = _load(path)
+def check_spelling(record, *, predates=False):
+    """Assert each text verdict names the spelling its window held: as sent, or Go's escaped
+    one where the record's engine, mode and template allow it (escaped_channels). A record
+    that `predates` the spelling names none."""
     allowed = escaped_channels(record)
     for channel in record["channels"]:
         for probe in channel["probes"]:
             where = (channel["id"], probe["literal"])
-            if path in PREDATES_CACHED_AND_SPELLING:
+            if predates:
                 assert "spelling" not in probe, where
                 continue
             text = probe.get("verdict_before_drift", probe["verdict"]) == TEXT
@@ -808,6 +982,11 @@ def test_json_escaped_text_only_where_go_marshals_the_field(path):
                 assert channel["id"] in allowed, where
             elif text:
                 assert probe["spelling"] == RAW, where
+
+
+@pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
+def test_json_escaped_text_only_where_go_marshals_the_field(path):
+    check_spelling(_load(path), predates=path in PREDATES_CACHED_AND_SPELLING)
 
 
 # --- Ollama records -----------------------------------------------------------
@@ -826,13 +1005,16 @@ def _placeholder_shapes(record):
     }
 
 
-@pytest.mark.parametrize("path", OLLAMA_RECORDS, ids=[p.name for p in OLLAMA_RECORDS])
-def test_an_ollama_record_matches_its_mode_and_holds_nothing_local(path):
-    record = _load(path)
+def check_ollama_record(record):
+    """Assert an Ollama record's engine block matches its mode, and names no lab path but the
+    placeholder shapes, and that the record holds no IPv4 address but loopback. The mode a
+    record names renders its prompts in RENDER_MODE[mode], and its environment holds no key
+    lab_env does not set for that mode."""
     engine = record["engine"]
     mode = engine["mode"]
-    assert engine["template_source"] == TEMPLATE_SOURCES[mode]
-    if mode == NATIVE:
+    assert mode in RECORD_MODES, mode
+    assert engine["template_source"] == TEMPLATE_SOURCES[RENDER_MODE[mode]]
+    if RENDER_MODE[mode] == NATIVE:
         assert engine["chat_template_is_models"] is True
     else:
         assert re.fullmatch(r"[0-9a-f]{64}", engine["template_sha256"])
@@ -844,7 +1026,8 @@ def test_an_ollama_record_matches_its_mode_and_holds_nothing_local(path):
     assert isinstance(engine["think_note"], str) and engine["think_note"]
     args = engine["runner"]["args"]
     assert args[args.index("--port") + 1] == PORT_PLACEHOLDER
-    assert set(engine["env"]) <= set(lab_env(Path("work")))
+    chat_input_special = mode != NATIVE_NO_CHAT_INPUT_SPECIAL
+    assert set(engine["env"]) <= set(lab_env(Path("work"), chat_input_special=chat_input_special))
     shapes = _placeholder_shapes(record)
     # Only the engine block is held to these shapes: a scrubbed Ollama error can name
     # any file under the lab's folders, and an altered probe's text can hold Go's JSON
@@ -856,6 +1039,11 @@ def test_an_ollama_record_matches_its_mode_and_holds_nothing_local(path):
     for text in _walk(record, []):
         for address in _IPV4.findall(text):
             assert address == "127.0.0.1", text[:80]
+
+
+@pytest.mark.parametrize("path", OLLAMA_RECORDS, ids=[p.name for p in OLLAMA_RECORDS])
+def test_an_ollama_record_matches_its_mode_and_holds_nothing_local(path):
+    check_ollama_record(_load(path))
 
 
 def test_readme_table_is_generated_from_the_first_record():
@@ -2200,14 +2388,26 @@ def _render_off(tmp_path):
 
 
 def synthetic_record(tmp_path, kind):
-    """A schema 2 record of `kind`, as run_probe makes it over test_report_cli's fakes, or for
-    render-off over FakeRender."""
+    """A schema 2 record of `kind`, as run_probe makes it over test_report_cli's fakes, for
+    render-off over FakeRender, and for the Ollama kinds as `seamcheck ollama-lab` writes it
+    over test_ollama_cli's fakes, in native mode without and with the option."""
     import test_report_cli as made  # only these tests need the backend fakes
 
     if kind == "slot":
         return made._result(tmp_path)[0]
     if kind == "render-off":
         return _render_off(tmp_path)
+    if kind in ("ollama-native", "ollama-no-chat-input-special"):
+        import test_ollama_cli as made_ollama  # it imports this module
+
+        # The fakes stand in for start(), stop() and the client only inside this block.
+        with pytest.MonkeyPatch.context() as patch:
+            return made_ollama.ollama_lab_run(
+                tmp_path,
+                patch,
+                channels="api.chat.user,api.generate.prompt,v1.messages.user",
+                chat_input_special=kind == "ollama-native",
+            ).record
     runs = {
         "library-off": (made.LibraryEngine(), ["chat.user", "chat.system"], "off"),
         "library-on": (
@@ -2228,7 +2428,17 @@ def synthetic_record(tmp_path, kind):
 
 
 @pytest.mark.parametrize(
-    "kind", ["slot", "library-off", "library-on", "serve-default", "serve-on", "render-off"]
+    "kind",
+    [
+        "slot",
+        "library-off",
+        "library-on",
+        "serve-default",
+        "serve-on",
+        "render-off",
+        "ollama-native",
+        "ollama-no-chat-input-special",
+    ],
 )
 def test_a_new_record_meets_every_rule_a_committed_one_does(tmp_path, kind):
     record = synthetic_record(tmp_path, kind)
@@ -2237,8 +2447,16 @@ def test_a_new_record_meets_every_rule_a_committed_one_does(tmp_path, kind):
     assert check_prompt_ids(record) > 0
     check_no_local_detail(record)
     check_negative_control(record)
+    check_chat_input_special(record)
+    check_spelling(record)
+    if _is_ollama(record):
+        check_ollama_record(record)
     assert record["summary"] == overall(record["channels"])
     assert disclosure.publish_refusal(record) is None
+    # The Ollama kinds fake start(), stop() and the client only while they run.
+    assert ollama_lab.start.__module__ == ollama_lab.__name__
+    assert ollama_lab.stop.__module__ == ollama_lab.__name__
+    assert cli.Client is Client
 
 
 def test_a_render_record_names_replay_on_every_endpoint_and_no_count(tmp_path):

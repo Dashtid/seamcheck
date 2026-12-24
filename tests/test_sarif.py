@@ -32,6 +32,7 @@ from seamcheck.gate import (
 )
 from seamcheck.hf_channels import SERVE_CHANNELS
 from seamcheck.labels import DICT_KEY, LEAK
+from seamcheck.ollama_lab import NATIVE, NATIVE_NO_CHAT_INPUT_SPECIAL, VERIFIED_VERSION
 from seamcheck.probe import ALTERED, CONTROL_TOKEN, TEXT
 from seamcheck.sarif import (
     FINGERPRINT,
@@ -486,6 +487,21 @@ def test_fingerprints_tell_engines_apart_for_the_same_model_and_mode(tmp_path):
         evaluations.append(evaluate(record, f"{n}.json"))
         texts.append(_dump(record))
     results = build_sarif(evaluations, texts, tmp_path)["runs"][0]["results"]
+    assert len({r["partialFingerprints"][FINGERPRINT] for r in results}) == 2
+
+
+def test_fingerprints_tell_an_ollama_run_with_the_option_from_one_without(tmp_path):
+    # Two runs of one Ollama on one model: the option's finding is an alert of its own.
+    evaluations, texts = [], []
+    for n, mode in enumerate((NATIVE, NATIVE_NO_CHAT_INPUT_SPECIAL)):
+        found = make_channel("api.chat.user", [("<a>", CONTROL_TOKEN)], endpoint="/api/chat")
+        engine = {"name": "Ollama", "version": VERIFIED_VERSION, "mode": mode}
+        record = make_record(found, engine=engine)
+        evaluations.append(evaluate(record, f"{n}.json"))
+        texts.append(_dump(record))
+    assert [e.mode for e in evaluations] == ["native", "native no-chat-input-special"]
+    results = build_sarif(evaluations, texts, tmp_path)["runs"][0]["results"]
+    assert len(results) == 2
     assert len({r["partialFingerprints"][FINGERPRINT] for r in results}) == 2
 
 

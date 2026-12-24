@@ -1,6 +1,6 @@
 """Ollama's request fields that can carry text: one Channel per field, as for llama-server.
 
-Ollama v0.40.19 serves every GGUF model on a llama.cpp llama-server it starts
+Ollama v0.40.25 serves every GGUF model on a llama.cpp llama-server it starts
 as a child process, the runner. Its own API (/api/chat, /api/generate) and its
 OpenAI and Anthropic compatible APIs (/v1/chat/completions, /v1/completions,
 /v1/responses, /v1/messages) all end there, along one of three paths:
@@ -874,13 +874,13 @@ QWEN3_LIBRARY_TEMPLATE_SHA256 = "ae370d884f108d16e7cc8fd5259ebc5773a0afa6e078b11
 
 # The channels where Go's json.Marshal lies on the field's path to the prompt:
 # only there may a text verdict record the json-escaped spelling. Source lines
-# are Ollama v0.40.19's and, for the runner, llama.cpp b12734's.
+# are Ollama v0.40.25's and, for the runner, llama.cpp b13494's.
 #
 # Native mode, whatever the GGUF's template: the tool search's output is
-# marshalled into a tool message's content (openai/responses.go:828-837), which
+# marshalled into a tool message's content (openai/responses.go:838-847), which
 # the Jinja template prints as it is. Tool-call arguments are marshalled for
-# the runner too (llm/llama_server.go:2516), but llama.cpp parses them back
-# (common/chat.cpp:1308-1326, 1644-1646) and the template prints them with
+# the runner too (llm/llama_server.go:2612), but llama.cpp parses them back
+# (common/chat.cpp:1401-1419, 1751-1752) and the template prints them with
 # tojson; tools travel as JSON in the request body and print with tojson.
 NATIVE_JSON_ESCAPED: frozenset[str] = frozenset({"v1.responses.tool_search_output"})
 
@@ -896,8 +896,8 @@ NATIVE_JSON_ESCAPED: frozenset[str] = frozenset({"v1.responses.tool_search_outpu
 GO_TEMPLATE_JSON_ESCAPED: dict[str, frozenset[str]] = {
     # qwen3:0.6b prints a call's arguments as {{ .Function.Arguments }}, and
     # each tool as {{ .Function }}. Every argument path ends in a tool call's
-    # arguments (openai/openai.go:871, openai/responses.go:461 and 770-774,
-    # anthropic/anthropic.go:528). The tool search's output as in native mode.
+    # arguments (openai/openai.go:882, openai/responses.go:462 and 780-784,
+    # anthropic/anthropic.go:535). The tool search's output as in native mode.
     QWEN3_LIBRARY_TEMPLATE_SHA256: frozenset(
         {
             "api.chat.assistant.tool_call.arguments",
@@ -918,7 +918,8 @@ GO_TEMPLATE_JSON_ESCAPED: dict[str, frozenset[str]] = {
 def json_escaped_channels(mode: str, template_sha256: str | None = None) -> frozenset[str]:
     """The channels where a run's text verdicts may hold the json-escaped spelling.
 
-    `mode` is one of ollama_lab.MODES. In go-template mode the answer depends
+    `mode` is a render mode, one of ollama_lab.MODES; ollama_lab.RENDER_MODE maps
+    a record's engine mode to one. In go-template mode the answer depends
     on the template, so only a template listed in GO_TEMPLATE_JSON_ESCAPED,
     whose fields were read from source, has one.
     """

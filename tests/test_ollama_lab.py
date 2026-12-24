@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import socket
 import subprocess
@@ -10,11 +11,19 @@ from test_results import LOCAL
 
 from seamcheck import ollama_lab
 from seamcheck.ollama_lab import (
+    CHAT_INPUT_SPECIAL_ENV,
     GO_TEMPLATE,
     LLAMA_CONFIG_DIRS,
+    MODES,
     NATIVE,
+    NATIVE_NO_CHAT_INPUT_SPECIAL,
+    OPTION_REFUSED,
+    OPTION_WARNING,
     PORT_PLACEHOLDER,
+    RECORD_MODES,
+    RENDER_MODE,
     THINK_NOTE,
+    VERIFIED_VERSION,
     WORK_DIRS,
     ModelSetup,
     OllamaLab,
@@ -22,6 +31,7 @@ from seamcheck.ollama_lab import (
     RunnerWatch,
     check_cpu_only,
     check_loopback_only,
+    check_option_log,
     check_runner,
     check_startup_log,
     check_template_source,
@@ -35,6 +45,7 @@ from seamcheck.ollama_lab import (
     read_template,
     record_args,
     record_env,
+    record_mode,
     runner_command,
     runner_port,
     show_capabilities,
@@ -126,6 +137,18 @@ def test_lab_env_is_built_from_nothing(tmp_path, monkeypatch):
     assert env["PATH"] == str(_win("Windows", "System32")) + ";" + str(_win("Windows"))
 
 
+def test_lab_env_with_the_option_adds_only_its_variable(tmp_path):
+    default = lab_env(tmp_path, port=11600, ctx=2048)
+    option = lab_env(tmp_path, port=11600, ctx=2048, chat_input_special=False)
+    assert option == {**default, CHAT_INPUT_SPECIAL_ENV: "0"}
+    assert CHAT_INPUT_SPECIAL_ENV == "LLAMA_ARG_CHAT_INPUT_SPECIAL"
+    # llama.cpp would also read the option from its NO_ spelling, set to any value.
+    for env in (default, option):
+        assert "LLAMA_ARG_NO_CHAT_INPUT_SPECIAL" not in env
+    # Any value llama.cpp cannot read as a boolean would stop every llama-server.
+    assert option[CHAT_INPUT_SPECIAL_ENV] == "0"
+
+
 class _ExitedProcess:
     returncode = 1
     pid = 4242
@@ -144,7 +167,8 @@ def _ollama_folder(tmp_path, names=("ggml-base.dll", "ggml-cpu-x64.dll", "llama-
     return exe, lib
 
 
-def test_start_hands_ollama_exactly_the_lab_environment(tmp_path, monkeypatch):
+@pytest.mark.parametrize("chat_input_special", [True, False])
+def test_start_hands_ollama_exactly_the_lab_environment(tmp_path, monkeypatch, chat_input_special):
     exe, _ = _ollama_folder(tmp_path)
     seen = {}
 
@@ -157,12 +181,18 @@ def test_start_hands_ollama_exactly_the_lab_environment(tmp_path, monkeypatch):
     monkeypatch.setattr(ollama_lab.subprocess, "Popen", fake_popen)
     monkeypatch.setenv("LLAMA_ARG_RPC", "host:50052")
     monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    # The caller's own settings of the option, in either spelling, reach no runner.
+    monkeypatch.setenv(CHAT_INPUT_SPECIAL_ENV, "1")
+    monkeypatch.setenv("LLAMA_ARG_NO_CHAT_INPUT_SPECIAL", "1")
     work = tmp_path / "work"
     with pytest.raises(RuntimeError, match="exited with code 1"):
-        ollama_lab.start(exe, tmp_path / "m.gguf", work)
-    assert seen["env"] == lab_env(work.resolve(), port=11500, ctx=4096)
+        ollama_lab.start(exe, tmp_path / "m.gguf", work, chat_input_special=chat_input_special)
+    expected = lab_env(work.resolve(), port=11500, ctx=4096, chat_input_special=chat_input_special)
+    assert seen["env"] == expected
     assert "LLAMA_ARG_RPC" not in seen["env"]
     assert "HTTP_PROXY" not in seen["env"]
+    assert "LLAMA_ARG_NO_CHAT_INPUT_SPECIAL" not in seen["env"]
+    assert seen["env"].get(CHAT_INPUT_SPECIAL_ENV) == (None if chat_input_special else "0")
     assert seen["args"] == [str(exe.resolve()), "serve"]
     assert seen["cwd"] == work.resolve() / "run"
     assert seen["stderr"] == subprocess.STDOUT
@@ -225,6 +255,24 @@ def test_start_refuses_a_template_with_a_held_back_spelling(tmp_path, monkeypatc
         mode=GO_TEMPLATE,
         template_file=template,
         forbidden=("<|image_pad|>",),
+    )
+    assert not work.exists()
+
+
+def test_start_refuses_the_option_in_go_template_mode(tmp_path, monkeypatch):
+    # Ollama starts a go-template runner with --no-jinja, which llama-server refuses
+    # together with the option.
+    template = tmp_path / "template.txt"
+    template.write_text("{{ .Prompt }}", encoding="utf-8")
+    work = tmp_path / "work"
+    _refused_before_popen(
+        tmp_path,
+        monkeypatch,
+        work,
+        "goes with native mode only",
+        mode=GO_TEMPLATE,
+        template_file=template,
+        chat_input_special=False,
     )
     assert not work.exists()
 
@@ -414,6 +462,169 @@ def test_listening_addresses_and_loopback_only():
         check_loopback_only(listening_addresses(NETSTAT, 4242), 11600)
 
 
+# --- the option ---------------------------------------------------------------------
+
+# What the runner writes, as llama.cpp b13494's server logs it with Ollama's log options
+# (tools/server/server.cpp:294, 291 and 430). Spelled out, not built from the strings the
+# lab matches, so that an edit to one of those cannot pass unseen.
+WARNING_LINE = (
+    "srv  server_setup: --no-chat-input-special is experimental and not a security feature, "
+    "do not rely on it to prevent prompt injection"
+)
+REFUSED_LINE = "srv  server_setup: --no-chat-input-special is not compatible with --no-jinja"
+LISTENING_LINE = "srv  server_on_li: listening on http://127.0.0.1:60254"
+
+
+def test_the_option_strings_are_the_runners_own():
+    # A shorter string would still match the runner's line, and other lines besides it.
+    assert OPTION_WARNING == "--no-chat-input-special is experimental and not a security feature"
+    assert OPTION_REFUSED == "--no-chat-input-special is not compatible with --no-jinja"
+    assert OPTION_WARNING in WARNING_LINE and OPTION_REFUSED in REFUSED_LINE
+    assert ollama_lab.RUNNER_LISTENING in LISTENING_LINE
+
+
+def _option_log(*lines):
+    """A serve log: Ollama's start-up lines, a runner start, then `lines`."""
+    return "\n".join([STARTUP_LOG, runner_line(CMD), *lines])
+
+
+def test_option_log_checks_pass():
+    check_option_log(_option_log(WARNING_LINE, LISTENING_LINE), chat_input_special=False)
+    check_option_log(_option_log(LISTENING_LINE), chat_input_special=True)
+    # Only the current runner's output counts, in a default run too.
+    restarted = _option_log(WARNING_LINE, LISTENING_LINE, runner_line(CMD), LISTENING_LINE)
+    check_option_log(restarted, chat_input_special=True)
+
+
+@pytest.mark.parametrize(
+    "text, chat_input_special, message",
+    [
+        # A runner build without the option ignores the variable and says nothing.
+        (_option_log(LISTENING_LINE), False, "logged no --no-chat-input-special warning"),
+        # An earlier runner's warning says nothing about the current one.
+        (
+            _option_log(WARNING_LINE, LISTENING_LINE, runner_line(CMD), LISTENING_LINE),
+            False,
+            "logged no --no-chat-input-special warning",
+        ),
+        (_option_log(WARNING_LINE, LISTENING_LINE), True, "did not ask for the option"),
+        (_option_log(REFUSED_LINE), False, "refused --no-chat-input-special"),
+        (_option_log(REFUSED_LINE), True, "refused --no-chat-input-special"),
+        (_option_log(REFUSED_LINE, LISTENING_LINE), True, "refused --no-chat-input-special"),
+        # Its start-up lines may not all be in the log yet.
+        (_option_log(WARNING_LINE), False, "has not logged the address"),
+        (_option_log(), True, "has not logged the address"),
+        (STARTUP_LOG + "\n" + WARNING_LINE + "\n" + LISTENING_LINE, False, "names no runner"),
+        (STARTUP_LOG, True, "names no runner"),
+    ],
+)
+def test_option_log_checks_fail_closed(text, chat_input_special, message):
+    with pytest.raises(RunnerError, match=message):
+        check_option_log(text, chat_input_special)
+
+
+@pytest.mark.parametrize("chat_input_special", [True, False])
+def test_check_option_waits_for_the_runner_to_finish_starting(
+    tmp_path, monkeypatch, chat_input_special
+):
+    log = tmp_path / "serve.log"
+    log.write_text(_option_log() + "\n", encoding="utf-8")
+    lab = SimpleNamespace(log_path=log, chat_input_special=chat_input_special)
+    late = [LISTENING_LINE] if chat_input_special else [WARNING_LINE, LISTENING_LINE]
+    naps = []
+
+    def nap(seconds):
+        # The runner writes its start-up lines while check_option waits.
+        naps.append(seconds)
+        _append(log, "\n".join(late) + "\n")
+
+    monkeypatch.setattr(ollama_lab.time, "sleep", nap)
+    ollama_lab.check_option(lab)
+    assert naps == [0.5]
+    # A runner that never gets there stops the run once `settle` has passed.
+    log.write_text(_option_log() + "\n", encoding="utf-8")
+    with pytest.raises(RunnerError, match="has not logged the address"):
+        ollama_lab.check_option(lab, settle=0)
+    assert naps == [0.5]
+
+
+class _RunningProcess:
+    returncode = None
+    pid = 4242
+
+    def poll(self):
+        return None
+
+
+def _start_stubbed(tmp_path, monkeypatch, *, version=VERIFIED_VERSION, check=None):
+    """Stub out start()'s server, model and runner. Returns the Ollama executable and
+    what check_option and stop were handed, with the order of the model load, the runner
+    check and the option check."""
+    exe, _ = _ollama_folder(tmp_path)
+    calls = SimpleNamespace(checked=[], stopped=[], order=[])
+
+    def step(name):
+        return lambda *args: calls.order.append(name)
+
+    def check_option(lab):
+        calls.order.append("check")
+        calls.checked.append(lab.chat_input_special)
+        if check is not None:
+            check(lab)
+
+    model = ModelSetup("seamcheck-m-native", SHA, "gguf_chat_template")
+    monkeypatch.setattr(ollama_lab, "port_in_use", lambda port: False)
+    monkeypatch.setattr(ollama_lab.subprocess, "Popen", lambda *a, **k: _RunningProcess())
+    monkeypatch.setattr(ollama_lab, "wait_ready", lambda client, proc, timeout: version)
+    monkeypatch.setattr(ollama_lab, "check_startup", lambda lab: None)
+    monkeypatch.setattr(ollama_lab, "import_model", lambda *args: model)
+    monkeypatch.setattr(ollama_lab, "load_model", step("load"))
+    monkeypatch.setattr(ollama_lab.RunnerWatch, "client", step("client"))
+    monkeypatch.setattr(ollama_lab, "check_option", check_option)
+    monkeypatch.setattr(ollama_lab, "stop", calls.stopped.append)
+    return exe, calls
+
+
+@pytest.mark.parametrize("chat_input_special", [True, False])
+def test_start_checks_the_option_before_it_hands_the_lab_over(
+    tmp_path, monkeypatch, capsys, chat_input_special
+):
+    exe, calls = _start_stubbed(tmp_path, monkeypatch)
+    lab = ollama_lab.start(
+        exe, tmp_path / "m.gguf", tmp_path / "work", chat_input_special=chat_input_special
+    )
+    assert calls.checked == [chat_input_special]
+    assert calls.stopped == []
+    # Only a loaded model has a runner whose output the option check can read.
+    assert calls.order == ["load", "client", "check"]
+    assert lab.chat_input_special is chat_input_special
+    assert lab.env == lab_env((tmp_path / "work").resolve(), chat_input_special=chat_input_special)
+    assert lab.version == VERIFIED_VERSION
+    assert "[!]" not in capsys.readouterr().err
+
+
+def test_start_stops_ollama_when_the_option_check_fails(tmp_path, monkeypatch):
+    def fails(lab):
+        raise RunnerError("the runner logged no --no-chat-input-special warning")
+
+    exe, calls = _start_stubbed(tmp_path, monkeypatch, check=fails)
+    with pytest.raises(RunnerError, match="no --no-chat-input-special warning"):
+        ollama_lab.start(exe, tmp_path / "m.gguf", tmp_path / "work", chat_input_special=False)
+    assert calls.checked == [False]
+    assert [lab.chat_input_special for lab in calls.stopped] == [False]
+
+
+def test_start_warns_on_an_ollama_release_the_table_was_not_checked_against(
+    tmp_path, monkeypatch, capsys
+):
+    exe, calls = _start_stubbed(tmp_path, monkeypatch, version="0.40.19")
+    lab = ollama_lab.start(exe, tmp_path / "m.gguf", tmp_path / "work")
+    assert lab.version == "0.40.19"
+    err = capsys.readouterr().err
+    assert f"[!] Ollama 0.40.19: the channel table was checked against {VERIFIED_VERSION}" in err
+    assert calls.checked == [True] and calls.stopped == []
+
+
 # --- the model ----------------------------------------------------------------------
 
 
@@ -559,6 +770,14 @@ def test_check_runner_identity_and_template_mode():
     check_runner(_Props(str(BLOB)), SHA, go, GO_TEMPLATE)
     with pytest.raises(RunnerError, match="--no-jinja"):
         check_runner(_Props(str(BLOB)), SHA, go, NATIVE)
+    # On the command line either flag beats the variable, so the record's mode would be
+    # wrong; llama.cpp reads a long flag's underscores as dashes.
+    for flag in ("--no-chat-input-special", "--chat-input-special", "--no_chat_input_special"):
+        for cmd, mode in ((CMD, NATIVE), (go, GO_TEMPLATE)):
+            with pytest.raises(RunnerError, match="beats LLAMA_ARG_CHAT_INPUT_SPECIAL"):
+                check_runner(_Props(str(BLOB)), SHA, f"{cmd} {flag}", mode)
+    # A value that merely holds the spelling is not the flag.
+    check_runner(_Props(str(BLOB)), SHA, CMD + " --alias x--chat-input-special", NATIVE)
 
 
 def _watch(tmp_path, mode=NATIVE, blob=BLOB):
@@ -712,7 +931,7 @@ class _Proc:
         return self.returncode
 
 
-def _lab(tmp_path, proc, mode=NATIVE):
+def _lab(tmp_path, proc, mode=NATIVE, *, chat_input_special=True):
     work = tmp_path / "work"
     exe = tmp_path / "ollama" / "ollama.exe"
     (work / "slots").mkdir(parents=True)
@@ -731,7 +950,7 @@ def _lab(tmp_path, proc, mode=NATIVE):
         work_dir=work,
         log_path=log,
         mode=mode,
-        env=lab_env(work),
+        env=lab_env(work, chat_input_special=chat_input_special),
         watch=watch,
         version="0.40.19",
         model=ModelSetup(
@@ -742,29 +961,42 @@ def _lab(tmp_path, proc, mode=NATIVE):
             1723 if mode == GO_TEMPLATE else None,
             capabilities=("completion", "tools", "thinking"),
         ),
+        chat_input_special=chat_input_special,
     )
     watch.client()
     return lab
 
 
-@pytest.mark.parametrize("mode", [NATIVE, GO_TEMPLATE])
-def test_engine_record(tmp_path, mode):
-    lab = _lab(tmp_path, _Proc(), mode)
+@pytest.mark.parametrize(
+    "mode, chat_input_special", [(NATIVE, True), (GO_TEMPLATE, True), (NATIVE, False)]
+)
+def test_engine_record(tmp_path, mode, chat_input_special):
+    lab = _lab(tmp_path, _Proc(), mode, chat_input_special=chat_input_special)
     engine = engine_record(lab)
     assert engine["name"] == "Ollama"
     assert engine["started_by"] == "seamcheck ollama-lab"
     assert engine["version"] == "0.40.19"
-    assert engine["mode"] == mode
+    assert engine["mode"] == (mode if chat_input_special else "native no-chat-input-special")
     assert engine["runner_starts"] == 1
     assert engine["runner"]["args"][0] == "<ollama>/lib/ollama/llama-server.exe"
     assert engine["env"]["OLLAMA_MODELS"] == "<work>/models"
+    if chat_input_special:
+        assert CHAT_INPUT_SPECIAL_ENV not in engine["env"]
+    else:
+        assert engine["env"][CHAT_INPUT_SPECIAL_ENV] == "0"
+        # The option reaches the runner through its environment; its arguments stay
+        # those of a default native run.
+        default = engine_record(_lab(tmp_path / "default", _Proc()))
+        assert engine["runner"]["args"] == default["runner"]["args"]
+        assert engine["env"] == {**default["env"], CHAT_INPUT_SPECIAL_ENV: "0"}
     if mode == GO_TEMPLATE:
         assert engine["template_source"] == "go_template"
         assert engine["template_bytes"] == 1723
         assert "--no-jinja" in engine["runner"]["args"]
     else:
         assert engine["template_source"] == "gguf_chat_template"
-        assert "template_sha256" not in engine
+        assert "template_sha256" not in engine and "template_bytes" not in engine
+        assert "--no-jinja" not in engine["runner"]["args"]
     assert engine["capabilities"] == ["completion", "tools", "thinking"]
     assert engine["think_note"] == THINK_NOTE
     args = engine["runner"]["args"]
@@ -784,6 +1016,29 @@ def test_an_engine_block_without_capabilities_says_so(tmp_path):
     lab = _lab(tmp_path, _Proc())
     lab.model = ModelSetup("seamcheck-m-native", SHA, "gguf_chat_template")
     assert engine_record(lab)["capabilities"] is None
+
+
+def test_a_lab_built_without_the_setting_is_a_default_run():
+    # As in start() and lab_env: the option only where a caller asks for it.
+    defaults = {field.name: field.default for field in dataclasses.fields(OllamaLab)}
+    assert defaults["chat_input_special"] is True
+
+
+def test_record_mode_names_the_option_beside_the_mode():
+    assert record_mode(NATIVE, True) == NATIVE
+    assert record_mode(GO_TEMPLATE, True) == GO_TEMPLATE
+    assert record_mode(NATIVE, False) == NATIVE_NO_CHAT_INPUT_SPECIAL
+    assert NATIVE_NO_CHAT_INPUT_SPECIAL == "native no-chat-input-special"
+    with pytest.raises(ValueError, match="goes with native mode only"):
+        record_mode(GO_TEMPLATE, False)
+
+
+def test_every_record_mode_renders_in_a_mode_of_the_lab():
+    assert RENDER_MODE.keys() == set(RECORD_MODES)
+    assert set(RENDER_MODE.values()) == set(MODES)
+    # The option changes how the runner tokenizes, not who renders the prompt.
+    assert RENDER_MODE[NATIVE_NO_CHAT_INPUT_SPECIAL] == NATIVE
+    assert {mode: RENDER_MODE[mode] for mode in MODES} == {mode: mode for mode in MODES}
 
 
 def _strings(value):

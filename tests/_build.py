@@ -350,6 +350,14 @@ class FakeOllama:
     with _debug_render_only gets the rendered text back instead, with
     `render_extra` appended (a render that differs from what ran); with
     `debug_fails` it is refused.
+
+    With the runner's `chat_input_special` off, as for a runner started with
+    LLAMA_ARG_CHAT_INPUT_SPECIAL=0, a chat-style body (one with messages, or a
+    Responses one) is tokenized part by part as FakeServer tokenizes a chat
+    request: its message text with special parsing off, its template text as
+    before. A prompt body stays one flat string tokenized with special parsing
+    on, as Ollama renders it through /apply-template and posts it to /completion,
+    and _debug_render_only still returns the whole prompt as one string.
     """
 
     def __init__(
@@ -366,6 +374,12 @@ class FakeOllama:
             return self.runner.render(MESSAGES if path == MESSAGES else CHAT, body)
         return self.runner.render(path, body)
 
+    def _render_parts(self, path: str, body: dict[str, Any]) -> list[tuple[str, bool]]:
+        """A chat-style body's render in order, each part with whether it is message text."""
+        if "messages" in body:
+            return self.runner.render_parts(MESSAGES if path == MESSAGES else CHAT, body)
+        return self.runner.render_parts(RESPONSES, body)
+
     def get(self, path: str) -> Any:
         raise AssertionError(f"GET {path} belongs to the runner, not to Ollama's API")
 
@@ -376,8 +390,17 @@ class FakeOllama:
             if self.debug_fails:
                 raise ServerError(400, path, json.dumps({"error": "no render"}))
             return {"_debug_info": {"rendered_template": text + self.render_extra}}
-        tokens = self.runner.tokenize(text, self.runner.parse_special)
-        cached = self.runner.run_prompt(tokens)
+        runner = self.runner
+        chat_style = "messages" in body or path == RESPONSES
+        if runner.chat_input_special or not chat_style:
+            tokens = runner.tokenize(text, runner.parse_special)
+        else:
+            tokens = [
+                token
+                for part, message in self._render_parts(path, body)
+                for token in runner.tokenize(part, runner.parse_special and not message)
+            ]
+        cached = runner.run_prompt(tokens)
         return token_counts(path, len(tokens), cached)
 
 
