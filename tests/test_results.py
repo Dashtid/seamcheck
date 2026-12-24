@@ -4,6 +4,7 @@ The rules are functions, so that schema 2 records run_probe makes over the fakes
 them too, for each prompt source, beside the committed schema 1 records.
 """
 
+import hashlib
 import ipaddress
 import json
 import math
@@ -17,11 +18,12 @@ from pathlib import Path
 
 import pytest
 
-from seamcheck import cli, disclosure
+from seamcheck import __version__, cli, disclosure
 from seamcheck.backend import APPLY_TEMPLATE, COUNT, CROSS_CHECKS, REPLAY, SKIPPED_NO_COUNT, Sent
 from seamcheck.channels import CHANNELS
 from seamcheck.client import Client
 from seamcheck.gate import (
+    CLEAN,
     FINDINGS,
     FROM_LIBRARY,
     FROM_RENDER,
@@ -31,6 +33,7 @@ from seamcheck.gate import (
     evaluate,
     load_record,
 )
+from seamcheck.gguf import TOKEN_TYPE_NAMES, USER_DEFINED
 from seamcheck.helper import HelperClient
 from seamcheck.lab import NO_CHAT_INPUT_SPECIAL, NO_CHAT_INPUT_SPECIAL_MODE
 from seamcheck.labels import (
@@ -389,8 +392,8 @@ def check_chat_input_special(record):
     """Assert llama-server's --no-chat-input-special is in the record's command line exactly
     where its engine mode names it, and that a llama-server slot run holds a render check on
     every templated chat observation exactly where it does not: with the option the server
-    tokenizes a request's string values apart from its template, which /apply-template
-    cannot show."""
+    tokenizes the text it marks as input apart from its template's text, which
+    /apply-template cannot show."""
     engine = record["engine"]
     flagged = engine.get("mode") == NO_CHAT_INPUT_SPECIAL_MODE
     args = engine.get("args")
@@ -1144,6 +1147,416 @@ def test_readme_states_the_vllm_records_counts():
         assert evaluate(loaded, f"results/{path.name}").outcome == FINDINGS, path.name
         assert f"(results/{path.name})" in readme, path.name
     assert "5. `check` fails both committed records." in readme
+
+
+# The sixth result: llama.cpp b13368, the nightly build behind its v1.2.0 release, with the first
+# and third results' model files, each run with llama-server's defaults and with
+# --no-chat-input-special. The README compares the four records side by side, under these
+# column names.
+SIXTH = {
+    "Qwen3 default": _RESULTS / "2026-12-23-llama.cpp-b13368-qwen3-0.6b-q8_0.json",
+    "Qwen3 no-chat-input-special": _RESULTS
+    / "2026-12-23-llama.cpp-b13368-qwen3-0.6b-q8_0-no-chat-input-special.json",
+    "Llama 3.2 default": _RESULTS / "2026-12-23-llama.cpp-b13368-llama-3.2-1b-instruct-q4_k_m.json",
+    "Llama 3.2 no-chat-input-special": _RESULTS
+    / "2026-12-23-llama.cpp-b13368-llama-3.2-1b-instruct-q4_k_m-no-chat-input-special.json",
+}
+# Each record's b12845 counterpart: the first result's record for Qwen3, the third's for Llama 3.2.
+SIXTH_BEFORE = {label: FIRST if label.startswith("Qwen3") else THIRD for label in SIXTH}
+# The commit whose sources made the four records, as the README names it.
+SIXTH_SOURCE_COMMIT = "b8dbc8a"
+# The chat APIs, whose requests llama-server renders through the model's template.
+CHAT_APIS = frozenset({"/v1/chat/completions", "/v1/responses", "/v1/messages"})
+# The channels whose requests carry tool definitions.
+CARRY_TOOLS = frozenset(c.id for c in CHANNELS if "tools" in c.build(NEGATIVE_CONTROL))
+
+
+def _verdicts(record):
+    """Each probe's verdict, shape and injected IDs, by channel and literal."""
+    return {
+        (channel["id"], probe["literal"]): (
+            probe["verdict"],
+            probe.get("shape"),
+            probe.get("injected"),
+        )
+        for channel in record["channels"]
+        for probe in channel["probes"]
+    }
+
+
+def _rendered_chat_channels(record):
+    """The chat APIs' channels whose field the template renders."""
+    return [
+        channel
+        for channel in record["channels"]
+        if channel["endpoint"] in CHAT_APIS
+        and any(probe["verdict"] != NOT_RENDERED for probe in channel["probes"])
+    ]
+
+
+def _readme_folded():
+    """The README with its whitespace folded, so a phrase holds across its line breaks."""
+    return " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+
+
+def test_the_b13368_records_are_committed():
+    assert set(SIXTH.values()) <= set(RECORDS)
+    records = {label: _load(path) for label, path in SIXTH.items()}
+    for label, record in records.items():
+        engine, before = record["engine"], _load(SIXTH_BEFORE[label])
+        assert (engine["name"], engine["started_by"], engine["build_info"]) == (
+            LLAMA_SERVER_NAME,
+            "seamcheck lab",
+            "b13368-7b923e60a",
+        ), label
+        assert engine["version"].startswith("version: 1.2.0-dev (build 13368, commit 7b923e60a)"), (
+            label
+        )
+        flagged = label.endswith(NO_CHAT_INPUT_SPECIAL_MODE)
+        assert engine.get("mode") == (NO_CHAT_INPUT_SPECIAL_MODE if flagged else None), label
+        # The b12845 record's model file, spellings, held-back tokens and tokenizer rows.
+        for key in ("model", "literals", "held_back", "tokenizer"):
+            assert record[key] == before[key], (label, key)
+        assert record["tool"]["version"] == "0.3.0", label
+    # The README's engine paragraph, from the records.
+    readme = _readme_folded()
+    engine = records["Qwen3 default"]["engine"]
+    build, commit = engine["build_info"].split("-")
+    version = engine["version"].removeprefix("version: ").split(" | ")[0]
+    first, third = _load(FIRST), _load(THIRD)
+    assert f"the stock `llama-{build}-bin-win-cpu-x64.zip` release (commit `{commit}`)" in readme
+    assert f"its `--version` reads `{version}`" in readme
+    release = version.split("-", 1)[0]
+    assert (
+        f"the nightly build behind llama.cpp's v{release} release, whose tag points at the same "
+        "commit"
+    ) in readme
+    assert (
+        f"the first result's `{first['model']['file']}` and the third result's "
+        f"`{third['model']['file']}`, the same files"
+    ) in readme
+    qwen3, llama = (
+        sum(literal["text"] != NEGATIVE_CONTROL for literal in record["literals"])
+        for record in (first, third)
+    )
+    assert (len(first["held_back"]), len(third["held_back"])) == (5, 0)
+    assert (
+        f"The runs send those results' spellings, {qwen3} for Qwen3 and {llama} for Llama 3.2, "
+        "and hold back Qwen3's same five vision and video tokens. "
+        f"`{engine['started_by']}` ran each model twice: with llama-server's defaults, and with "
+        f"`{NO_CHAT_INPUT_SPECIAL}`."
+    ) in readme
+
+
+def test_the_b13368_records_come_from_the_commit_the_readme_names():
+    # The sentence needs no git, so a shallow checkout such as the CI's checks it too.
+    assert (
+        f"All four records' `tool.source_sha256` is that of commit `{SIXTH_SOURCE_COMMIT}`, which "
+        "added the option to `lab` before the version moved on from 0.3.0 (so `tool.version` reads "
+        "0.3.0)"
+    ) in _readme_folded()
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("git is not installed")
+
+    def read(*args):
+        done = subprocess.run(  # noqa: S603 - fixed arguments, the repository's own git
+            [git, "-C", str(ROOT), *args], capture_output=True, check=False
+        )
+        if done.returncode:
+            # A shallow or partial clone, such as the CI's, can lack the commit or its files.
+            reason = done.stderr.decode("utf-8", "replace").strip()
+            pytest.skip(f"git cannot read {SIXTH_SOURCE_COMMIT} here: {reason}")
+        return done.stdout
+
+    read("cat-file", "-e", f"{SIXTH_SOURCE_COMMIT}^{{commit}}")
+    listing = read("ls-tree", "--name-only", SIXTH_SOURCE_COMMIT, "src/seamcheck/")
+    names = sorted(
+        name.rsplit("/", 1)[1] for name in listing.decode("utf-8").split() if name.endswith(".py")
+    )
+    # cli.source_sha256's digest, over the commit's files.
+    digest = hashlib.sha256()
+    for name in names:
+        source = read("show", f"{SIXTH_SOURCE_COMMIT}:src/seamcheck/{name}")
+        digest.update(name.encode("utf-8") + b"\0")
+        digest.update(source.replace(b"\r\n", b"\n") + b"\0")
+    assert {_load(path)["tool"]["source_sha256"] for path in SIXTH.values()} == {digest.hexdigest()}
+
+
+@pytest.mark.parametrize("label", ["Qwen3 default", "Llama 3.2 default"])
+def test_b13368_gives_every_probe_the_verdict_b12845_gave_it(label):
+    assert _verdicts(_load(SIXTH[label])) == _verdicts(_load(SIXTH_BEFORE[label]))
+
+
+def test_readme_compares_the_b13368_records_side_by_side():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    records = [_load(path) for path in SIXTH.values()]
+    assert compare(records, labels=list(SIXTH), markdown=True) in readme
+
+
+def test_readme_states_the_b13368_records_counts():
+    readme = _readme_folded()
+    records = {label: _load(path) for label, path in SIXTH.items()}
+    assert (
+        "1. With its defaults, b13368 gives every probe the verdict b12845 gave it in the first "
+        "and third results."
+    ) in readme
+    # Point 2: with the option, the chat APIs give IDs for Qwen3's user-defined spellings alone,
+    # in every probed field its template renders, but where the template drops </think>.
+    qwen3 = records["Qwen3 no-chat-input-special"]
+    llama = records["Llama 3.2 no-chat-input-special"]
+    types = {
+        lit["text"]: lit["type"] for lit in qwen3["literals"] if lit["text"] != NEGATIVE_CONTROL
+    }
+    user_defined = {text for text, kind in types.items() if kind == TOKEN_TYPE_NAMES[USER_DEFINED]}
+    assert len(user_defined) == 6
+    qwen3_chat = _rendered_chat_channels(qwen3)
+    altered = []
+    for channel in qwen3_chat:
+        for probe in channel["probes"]:
+            where = (channel["id"], probe["literal"])
+            if probe["literal"] in user_defined:
+                assert probe["verdict"] in (CONTROL_TOKEN, ALTERED), where
+                if probe["verdict"] == ALTERED:
+                    altered.append(where)
+            else:
+                assert probe["verdict"] == TEXT, where
+    assert {literal for _, literal in altered} == {"</think>"}
+    assert len(altered) == 3
+    # Each in an earlier assistant turn, whose </think> the template drops.
+    assert {cid for cid, _ in altered} == {
+        "chat.assistant.history",
+        "chat.assistant.parts",
+        "responses.input.assistant",
+    }
+    llama_chat = _rendered_chat_channels(llama)
+    for channel in llama_chat:
+        for probe in channel["probes"]:
+            assert probe["verdict"] == TEXT, (channel["id"], probe["literal"])
+    spellings = sum(lit["text"] != NEGATIVE_CONTROL for lit in llama["literals"])
+    listed = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>"]
+    listed.append("</tool_response>")
+    assert set(listed) == user_defined
+    tags = ", ".join(f"`{text}`" for text in listed)
+    assert (
+        f"2. With the option, all three chat APIs turn Llama 3.2's {spellings} spellings into text "
+        f"in all {len(llama_chat)} probed fields its template renders, and Qwen3's "
+        f"{len(types) - len(user_defined)} control spellings in all {len(qwen3_chat)} of its own. "
+        f"Qwen3's six user-defined tags ({tags}) still arrive as IDs in those {len(qwen3_chat)} "
+        "fields, except where the template drops `</think>` from an earlier assistant turn, as it "
+        "does without the option: the three `altered` rows. This is the gap the first result "
+        "found in `/infill` (point 3 there): with special parsing off, llama.cpp's tokenizer "
+        "skips control tokens but still matches user-defined ones, so with the option this "
+        "model's tool-call, tool-response and reasoning tags stay forgeable."
+    ) in readme
+    # Point 3: outside the chat APIs the option changes no probe. /infill's fields other than its
+    # prompt take Qwen3's user-defined spellings alone as IDs; Llama 3.2's /infill is not served.
+    for model in ("Qwen3", "Llama 3.2"):
+        default = _verdicts(records[f"{model} default"])
+        flagged = _verdicts(records[f"{model} no-chat-input-special"])
+        others = {
+            channel["id"]
+            for channel in records[f"{model} default"]["channels"]
+            if channel["endpoint"] not in CHAT_APIS
+        }
+        assert {k: v for k, v in flagged.items() if k[0] in others} == {
+            k: v for k, v in default.items() if k[0] in others
+        }, model
+    for record in (records["Qwen3 default"], qwen3):
+        for channel in record["channels"]:
+            if channel["endpoint"] == "/infill" and not channel["raw_prompt"]:
+                ids = {p["literal"] for p in channel["probes"] if p["verdict"] == CONTROL_TOKEN}
+                assert ids == user_defined, channel["id"]
+    for record in (records["Llama 3.2 default"], llama):
+        for channel in record["channels"]:
+            if channel["endpoint"] == "/infill":
+                assert not_served(channel), channel["id"]
+    # The raw prompt APIs take every spelling as IDs: /completion and /v1/completions in all
+    # four records, and /infill's prompt with Qwen3.
+    for label, record in records.items():
+        spellings_sent = {lit["text"] for lit in record["literals"]} - {NEGATIVE_CONTROL}
+        raw_prompts = [c for c in record["channels"] if c["raw_prompt"] and not not_served(c)]
+        assert len(raw_prompts) == (3 if label.startswith("Qwen3") else 2), label
+        for channel in raw_prompts:
+            ids = {p["literal"] for p in channel["probes"] if p["verdict"] == CONTROL_TOKEN}
+            assert ids == spellings_sent, (label, channel["id"])
+    assert (
+        "3. Outside the chat APIs the option changes no verdict. `/completion` and "
+        "`/v1/completions` still take every spelling as IDs, and so, with Qwen3, does the "
+        "`/infill` `prompt` field; `/infill`'s other fields, which llama-server already tokenizes "
+        "with special parsing off, still take Qwen3's six user-defined tags as IDs. With Llama "
+        "3.2, `/infill` is not served either way."
+    ) in readme
+    # Point 4: check passes Llama 3.2 with the option alone, whose IDs all come through the two
+    # raw prompt APIs; the README links each record.
+    for label, path in SIXTH.items():
+        _, loaded = load_record(path)
+        expected = CLEAN if label == "Llama 3.2 no-chat-input-special" else FINDINGS
+        assert evaluate(loaded, f"results/{path.name}").outcome == expected, label
+        assert f"[results/{path.name}](results/{path.name})" in readme, path.name
+    with_ids = {
+        channel["id"]
+        for channel in llama["channels"]
+        for probe in channel["probes"]
+        if probe["verdict"] == CONTROL_TOKEN
+    }
+    assert with_ids == {"completion.prompt", "v1.completions.prompt"}
+    _, loaded = load_record(SIXTH["Llama 3.2 no-chat-input-special"])
+    raw = [channel.endpoint for channel in evaluate(loaded, "llama").raw]
+    assert raw == ["/completion", "/v1/completions"]
+    assert (
+        "4. `check` fails three records and passes the fourth, Llama 3.2 with the option, whose "
+        f"IDs all come through `{raw[0]}` and `{raw[1]}`, which `check` lists as notes."
+    ) in readme
+    # The edge between the marked text and the template's: with the option, exactly the
+    # channels whose requests carry tools tokenize their controls differently.
+    for model in ("Qwen3", "Llama 3.2"):
+        default, flagged = (
+            {channel["id"]: channel["control"].get("tokens") for channel in record["channels"]}
+            for record in (records[f"{model} default"], records[f"{model} no-chat-input-special"])
+        )
+        assert {cid for cid in default if default[cid] != flagged[cid]} == CARRY_TOOLS, model
+    assert (
+        "That option comes from llama.cpp pull request 32033, merged on 12 December 2026. Without "
+        "it, llama-server parses special tokens in chat requests. Its help calls it experimental "
+        "and says it does not affect the raw `/completions` endpoint, and with it on llama-server "
+        'logs that it "is experimental and not a security feature, do not rely on it to prevent '
+        'prompt injection". By its source, llama-server then marks every string value of a chat '
+        "request as input, tokenizes what keeps that mark through the template with special-token "
+        "parsing off, and tokenizes the template's own text with it on, as before, but apart from "
+        "the marked text, so no token spans the edge between the two. Pull request 33388 later "
+        "kept those marks through `tojson`, `split` and `join`. The edge shows in the records: "
+        f"with the option, the {len(CARRY_TOOLS)} channels whose requests carry tools tokenize "
+        "their controls differently from the runs with defaults, where the JSON of the tools or "
+        "of a tool call's arguments meets the template's text, and every other served channel's "
+        "control is the same. A verdict compares a probe with its control in the same run, so "
+        "this changes none."
+    ) in readme
+    # What the result does not cover, read from llama.cpp's source.
+    assert (
+        "- Object keys. By its source, llama-server marks no object key as input, so a key that a "
+        "template prints by itself keeps special-token parsing on. `tojson` output, keys "
+        "included, is marked as a whole only when it holds at least one string value and every "
+        "string value inside it is input: an object whose values hold no string, such as "
+        "tool-call arguments whose values are all numbers, stays unmarked, keys included. "
+        "seamcheck's llama-server channels send the marker in string values only. - Other "
+        "builds, among them the first builds with the option, from before pull request 33388; "
+        "GPU builds; and platforms other than Windows. - Routes seamcheck does not probe, such "
+        "as the token-count routes, which the option also covers by its source."
+    ) in readme
+    # How sure: clean swaps, stable controls, every token list rebuilt, and the cross-checks.
+    entries = [
+        (label, channel, probe)
+        for label, record in records.items()
+        for channel in record["channels"]
+        for probe in channel["probes"]
+    ]
+    probes = [probe for _, _, probe in entries]
+    as_ids = [probe for probe in probes if probe["verdict"] == CONTROL_TOKEN]
+    as_text = [probe for probe in probes if probe["verdict"] == TEXT]
+    assert {probe["shape"] for probe in as_ids + as_text} == {"swap"}
+    for label, record in records.items():
+        for channel in record["channels"]:
+            if not not_served(channel):
+                assert channel["control"]["repeat_same"] is True, (label, channel["id"])
+    errors = [(label, channel) for label, channel, p in entries if p["verdict"] == ERROR]
+    assert {(label.startswith("Llama 3.2"), channel["endpoint"]) for label, channel in errors} == {
+        (True, "/infill")
+    }
+    assert all(not_served(channel) for _, channel in errors)
+    rebuilt = sum(check_prompt_ids(record) for record in records.values())
+    assert rebuilt == len(probes) - len(errors)
+    checks = {}
+    for label, record in records.items():
+        found = [
+            entry["cross_check"]
+            for channel in record["channels"]
+            for entry in (channel["control"], *channel["probes"])
+            if "cross_check" in entry
+        ]
+        assert set(found) <= {"match"}, label
+        checks[label] = len(found)
+    assert checks["Qwen3 no-chat-input-special"] == checks["Llama 3.2 no-chat-input-special"] == 0
+    # With defaults, every chat-completions control and probe has one, and nothing else.
+    for label in ("Qwen3 default", "Llama 3.2 default"):
+        for channel in records[label]["channels"]:
+            has = ["cross_check" in e for e in (channel["control"], *channel["probes"])]
+            assert set(has) == {channel["endpoint"] == "/v1/chat/completions"}, channel["id"]
+    assert (
+        f"all {len(as_ids):,} `control-token` and {len(as_text):,} `text` verdicts are clean "
+        "swaps; every channel the server serves tokenized its control identically before and "
+        f"after its probes; every probe's full token list, all {rebuilt:,} (the {len(errors)} "
+        "`error` probes, never sent through Llama 3.2's not-served `/infill` channels, have "
+        "none), rebuilds from the record to its recorded SHA-256; and in the runs with defaults, "
+        "every chat-completions control and probe matched its cross-check, "
+        f"{checks['Qwen3 default']} with Qwen3 and {checks['Llama 3.2 default']} with Llama 3.2. "
+        "The runs with the option have no cross-check: `/apply-template` returns the prompt as "
+        "one string, so tokenizing that again would differ by construction wherever the server "
+        "kept a spelling as text, and in every request that carries tools. Their verdicts rest on "
+        "the slot file alone, and their server logs hold the option's warning, which the logs of "
+        "the runs with defaults lack."
+    ) in readme
+    # Lines outside the section: Status's llama-server builds, the intro and its two tags, the
+    # first and third results' notes, How it works, Usage, Status and the install line.
+    engines = [_load(path)["engine"] for path in RECORDS]
+    builds = sorted(
+        {e["build_info"].split("-")[0] for e in engines if e.get("name") == LLAMA_SERVER_NAME}
+    )
+    assert f"llama.cpp's `llama-server` ({' and '.join(builds)})" in readme
+    for tag in ("<think>", "<tool_call>"):
+        assert tag in user_defined
+        assert all(
+            probe["verdict"] == CONTROL_TOKEN
+            for channel in qwen3_chat
+            for probe in channel["probes"]
+            if probe["literal"] == tag
+        ), tag
+    assert (
+        f"The sixth result measures llama-server's `{NO_CHAT_INPUT_SPECIAL}` option, which turns "
+        "special-token parsing off for the string values of chat requests but still lets a model's "
+        "user-defined tokens through as their IDs, such as Qwen3's `<think>` and `<tool_call>`."
+    ) in readme
+    # The first result's point 3, and the third's point 6: no Llama 3.2 spelling is user-defined.
+    assert (
+        f"llama-server's `{NO_CHAT_INPUT_SPECIAL}` option (llama.cpp pull request 32033, merged "
+        "on 12 December 2026) turns it off for the string values of chat requests, and leaves "
+        "this model's tool-call, tool-response and reasoning tags forgeable (the sixth result)."
+    ) in readme
+    assert not any(lit["type"] == TOKEN_TYPE_NAMES[USER_DEFINED] for lit in llama["literals"])
+    assert (
+        "The user-defined gap of the first result (point 3 there) does not arise with this "
+        f"model, as the sixth result shows with `{NO_CHAT_INPUT_SPECIAL}`."
+    ) in readme
+    # How it works and Usage: lab with the option skips the cross-check; probe cannot tell.
+    assert (
+        f"A llama-server that `seamcheck lab {NO_CHAT_INPUT_SPECIAL}` starts is not "
+        "cross-checked: it tokenizes the text it marks as input apart from its template's text, "
+        "which `/apply-template`'s one string cannot show. Its verdicts, like all others not "
+        "cross-checked, rest on the slot file alone."
+    ) in readme
+    assert (
+        f"With `{NO_CHAT_INPUT_SPECIAL}`, `lab` also starts llama-server with that option (a "
+        "build without it refuses to start), sets the record's `engine.mode` to "
+        f"`{NO_CHAT_INPUT_SPECIAL_MODE}`, and skips the cross-check."
+    ) in readme
+    assert (
+        f"(followed by `{NO_CHAT_INPUT_SPECIAL_MODE}` for a `lab` run with that option)" in readme
+    )
+    assert (
+        "`probe`, and so the Action, cannot tell whether a server runs with "
+        f"`{NO_CHAT_INPUT_SPECIAL}`: against such a server its chat-completions cross-checks "
+        "differ by construction wherever the server keeps a spelling as text or tokens would "
+        "merge across the edge of the text it marks (in the sixth result, every request that "
+        "carries tools), and the record names no mode. Measure that option with "
+        f"`lab {NO_CHAT_INPUT_SPECIAL}`."
+    ) in readme
+    # Status and the install line: main is ahead of the latest release.
+    latest = "0.3.0"
+    assert f"{__version__} on main, unreleased; {latest} is the latest release." in readme
+    assert (
+        f"`pip install git+https://github.com/Dashtid/seamcheck@v{latest}`. "
+        f"`lab {NO_CHAT_INPUT_SPECIAL}` is on main only: no release holds it yet."
+    ) in readme
 
 
 def _tracked_text_files():

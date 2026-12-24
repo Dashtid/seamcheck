@@ -16,7 +16,9 @@ seamcheck also measures a sanitizer meant to stop this, transformers' `sanitize_
 the library and in `transformers serve` (the fourth result below), and through vLLM 0.35.0's render
 server (the fifth result, run with transformers 5.25.1), which, with transformers 5.20.0 or later,
 refuses every chat request that asks for the sanitizer wherever it renders the model's Hugging Face
-chat template to text.
+chat template to text. The sixth result measures llama-server's `--no-chat-input-special` option,
+which turns special-token parsing off for the string values of chat requests but still lets a
+model's user-defined tokens through as their IDs, such as Qwen3's `<think>` and `<tool_call>`.
 
 ## How it works
 
@@ -85,7 +87,10 @@ chat template to text.
   takes OpenAI chat-completions requests but not Responses or Messages ones. For Ollama,
   seamcheck sends the request again with `_debug_render_only` set; `/api/chat`, `/api/generate`
   and `/v1/chat/completions` answer with the rendered prompt, and Ollama's other APIs with none.
-  All other verdicts rest on the slot file alone.
+  A llama-server that `seamcheck lab --no-chat-input-special` starts is not cross-checked: it
+  tokenizes the text it marks as input apart from its template's text, which `/apply-template`'s
+  one string cannot show. Its verdicts, like all others not cross-checked, rest on the slot file
+  alone.
 - The record keeps each channel's full control token list and each probe's differing window,
   with a SHA-256 of every request's full token list, so every probe can be rebuilt and checked.
 - Records made from 5 December 2026 on also keep each `text` verdict's `spelling` field and, for
@@ -218,7 +223,8 @@ instead.
 
 Python 3.11 or later, standard library only. seamcheck is not on PyPI: install it from a clone,
 as below, or from a release tag with `pip install git+https://github.com/Dashtid/seamcheck@v0.3.0`.
-Each command is one line, for any shell.
+`lab --no-chat-input-special` is on main only: no release holds it yet. Each command is one line,
+for any shell.
 
 ```text
 pip install -e .
@@ -236,10 +242,13 @@ llama-server with
 `--host 127.0.0.1 --port 9931 -c 4096 -np 1 --no-ui --offline --no-mmproj --cache-ram 0`, plus
 `--slot-save-path` and `--log-prompts-dir` inside the work directory, without the caller's
 `LLAMA_*`, `GGML_*` and Hugging Face environment variables; it probes every channel and stops the
-server. Keep the work directory at `./work`, which `.gitignore` excludes: it holds raw server logs
-and rendered prompts. `summary` prints a record's table; given two or more records, it prints one
-column per record, headed by its Ollama mode, its llama-server build, or its transformers or vLLM
-engine, version and sanitizer mode (as in `transformers-serve 5.25.1 sanitizer:on` or
+server. With `--no-chat-input-special`, `lab` also starts llama-server with that option (a build
+without it refuses to start), sets the record's `engine.mode` to `no-chat-input-special`, and
+skips the cross-check. Keep the work directory at `./work`, which `.gitignore` excludes: it holds
+raw server logs and rendered prompts. `summary` prints a record's table; given two or more
+records, it prints one column per record, headed by its Ollama mode, its llama-server build
+(followed by `no-chat-input-special` for a `lab` run with that option), or its transformers or
+vLLM engine, version and sanitizer mode (as in `transformers-serve 5.25.1 sanitizer:on` or
 `vllm-render 0.35.0+cpu sanitizer:off`), or by its file name where two headings would be the same.
 
 To probe a llama-server you started yourself, create the slot directory first, start the server
@@ -254,7 +263,12 @@ llama-server -m model.gguf -np 1 --cache-ram 0 --slot-save-path work/slots
 seamcheck probe --url http://127.0.0.1:9931 --gguf model.gguf --slot-dir work/slots --out results/run.json
 ```
 
-Restart the server without `--slot-save-path` afterwards: it also enables slot restore.
+Restart the server without `--slot-save-path` afterwards: it also enables slot restore. `probe`,
+and so the Action, cannot tell whether a server runs with `--no-chat-input-special`: against such
+a server its chat-completions cross-checks differ by construction wherever the server keeps a
+spelling as text or tokens would merge across the edge of the text it marks (in the sixth result,
+every request that carries tools), and the record names no mode. Measure that option with
+`lab --no-chat-input-special`.
 
 To probe Ollama (on Windows only: the lab runs the Windows release's
 `lib/ollama/llama-server.exe` and Windows' `netstat`), unpack only the CPU files of that release,
@@ -620,12 +634,13 @@ What the table says:
    `</tool_response>`) still arrive as IDs: with special parsing off, llama.cpp's tokenizer skips
    control and unknown tokens but still matches user-defined ones. Since `/infill` takes token
    IDs anyway (point 2), its caller already controls every token there. The gap matters where
-   special parsing is turned off for text the caller does not control: a fix that only turns
-   special parsing off for chat content, which is how the draft `--no-chat-input-special` flag works
-   (llama.cpp pull request 32033, open on 3 December 2026), would leave this model's tool-call,
-   tool-response and reasoning tags forgeable. A comment on llama.cpp pull request 30389 raised
-   the gap on 12 October 2026: Qwen's thinking tags are user-defined tokens, and there is no way
-   to keep the tokenizer from matching user-defined tokens, as there is for control tokens.
+   special parsing is turned off for text the caller does not control: llama-server's
+   `--no-chat-input-special` option (llama.cpp pull request 32033, merged on 12 December 2026)
+   turns it off for the string values of chat requests, and leaves this model's tool-call,
+   tool-response and reasoning tags forgeable (the sixth result). A comment on llama.cpp pull
+   request 30389 raised the gap on 12 October 2026: Qwen's thinking tags are user-defined tokens,
+   and there is no way to keep the tokenizer from matching user-defined tokens, as there is for
+   control tokens.
 4. Four fields never reach the prompt: a message's `name` and `chat_template_kwargs.documents`
    (Qwen3's template reads neither), `response_format` (llama.cpp turns the schema into a
    sampling grammar), and Anthropic `document` blocks (llama.cpp's Anthropic converter drops
@@ -922,7 +937,7 @@ What the table says:
 6. Every special token of this model is a control token: with special parsing off, none of the
    10 sent spellings kept its own ID (the record's tokenizer rows), and none of the other 246
    did (the family check). The user-defined gap of the first result (point 3 there) does not
-   arise with this model.
+   arise with this model, as the sixth result shows with `--no-chat-input-special`.
 
 How sure: all 350 `control-token` and 35 `text` verdicts are clean swaps; every channel the server
 serves tokenized its control identically before and after its probes; all 21 chat-completions
@@ -1244,13 +1259,136 @@ This result does not cover:
 - The render server's other routes, such as `/tokenize` with chat messages.
 - Other models.
 
+## Sixth result: llama.cpp b13368 with `--no-chat-input-special`
+
+Records: [results/2026-12-23-llama.cpp-b13368-qwen3-0.6b-q8_0.json](results/2026-12-23-llama.cpp-b13368-qwen3-0.6b-q8_0.json),
+[results/2026-12-23-llama.cpp-b13368-qwen3-0.6b-q8_0-no-chat-input-special.json](results/2026-12-23-llama.cpp-b13368-qwen3-0.6b-q8_0-no-chat-input-special.json),
+[results/2026-12-23-llama.cpp-b13368-llama-3.2-1b-instruct-q4_k_m.json](results/2026-12-23-llama.cpp-b13368-llama-3.2-1b-instruct-q4_k_m.json)
+and [results/2026-12-23-llama.cpp-b13368-llama-3.2-1b-instruct-q4_k_m-no-chat-input-special.json](results/2026-12-23-llama.cpp-b13368-llama-3.2-1b-instruct-q4_k_m-no-chat-input-special.json).
+Engine: the stock `llama-b13368-bin-win-cpu-x64.zip` release (commit `7b923e60a`), the nightly
+build behind llama.cpp's v1.2.0 release, whose tag points at the same commit; its `--version`
+reads `1.2.0-dev (build 13368, commit 7b923e60a)`. Models: the first result's
+`Qwen3-0.6B-Q8_0.gguf` and the third result's `Llama-3.2-1B-Instruct-Q4_K_M.gguf`, the same files.
+The runs send those results' spellings, 22 for Qwen3 and 10 for Llama 3.2, and hold back Qwen3's
+same five vision and video tokens. `seamcheck lab` ran each model twice: with llama-server's
+defaults, and with `--no-chat-input-special`.
+
+That option comes from llama.cpp pull request 32033, merged on 12 December 2026. Without it,
+llama-server parses special tokens in chat requests. Its help calls it experimental and says it
+does not affect the raw `/completions` endpoint, and with it on llama-server logs that it "is
+experimental and not a security feature, do not rely on it to prevent prompt injection". By its
+source, llama-server then marks every string value of a chat request as input, tokenizes what keeps
+that mark through the template with special-token parsing off, and tokenizes the template's own
+text with it on, as before, but apart from the marked text, so no token spans the edge between the
+two. Pull request 33388 later kept those marks through `tojson`, `split` and `join`. The edge shows
+in the records: with the option, the 17 channels whose requests carry tools tokenize their controls
+differently from the runs with defaults, where the JSON of the tools or of a tool call's arguments
+meets the template's text, and every other served channel's control is the same. A verdict
+compares a probe with its control in the same run, so this changes none.
+
+| channel | endpoint | Qwen3 default | Qwen3 no-chat-input-special | Llama 3.2 default | Llama 3.2 no-chat-input-special |
+| --- | --- | --- | --- | --- | --- |
+| `chat.system` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.system.parts` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.system.later` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.developer` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.user` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.user.parts` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.user.name` | `/v1/chat/completions` | not rendered | not rendered | not rendered | not rendered |
+| `chat.assistant.history` | `/v1/chat/completions` | 21/22 as IDs, 1/22 altered | 5/22 as IDs, 16/22 as text, 1/22 altered | 10/10 as IDs | 10/10 as text |
+| `chat.assistant.parts` | `/v1/chat/completions` | 21/22 as IDs, 1/22 altered | 5/22 as IDs, 16/22 as text, 1/22 altered | 10/10 as IDs | 10/10 as text |
+| `chat.assistant.prefill` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.assistant.reasoning` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | not rendered | not rendered |
+| `chat.assistant.tool_call.arguments` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.assistant.tool_call.name` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.tool` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.tool.parts` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.tools.name` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.tools.description` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.tools.parameter` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.template_kwargs.documents` | `/v1/chat/completions` | not rendered | not rendered | not rendered | not rendered |
+| `chat.template_kwargs.messages` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.response_format.schema` | `/v1/chat/completions` | not rendered | not rendered | not rendered | not rendered |
+| `responses.instructions` | `/v1/responses` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `responses.input.string` | `/v1/responses` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `responses.input.message` | `/v1/responses` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `responses.input.system` | `/v1/responses` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `responses.input.assistant` | `/v1/responses` | 21/22 as IDs, 1/22 altered | 5/22 as IDs, 16/22 as text, 1/22 altered | 10/10 as IDs | 10/10 as text |
+| `responses.function_call.arguments` | `/v1/responses` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `responses.function_call.name` | `/v1/responses` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `responses.function_call_output` | `/v1/responses` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `responses.reasoning` | `/v1/responses` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | not rendered | not rendered |
+| `messages.system` | `/v1/messages` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `messages.system.blocks` | `/v1/messages` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `messages.user` | `/v1/messages` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `messages.user.blocks` | `/v1/messages` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `messages.tool_use.input` | `/v1/messages` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `messages.tool_use.name` | `/v1/messages` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `messages.thinking` | `/v1/messages` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | not rendered | not rendered |
+| `messages.tool_result` | `/v1/messages` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `messages.tool_result.blocks` | `/v1/messages` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `messages.document` | `/v1/messages` | not rendered | not rendered | not rendered | not rendered |
+| `completion.prompt` (raw prompt API) | `/completion` | 22/22 as IDs | 22/22 as IDs | 10/10 as IDs | 10/10 as IDs |
+| `v1.completions.prompt` (raw prompt API) | `/v1/completions` | 22/22 as IDs | 22/22 as IDs | 10/10 as IDs | 10/10 as IDs |
+| `infill.prompt` (raw prompt API) | `/infill` | 22/22 as IDs | 22/22 as IDs | not served for this model (HTTP 501) | not served for this model (HTTP 501) |
+| `infill.input_prefix` | `/infill` | 6/22 as IDs, 16/22 as text | 6/22 as IDs, 16/22 as text | not served for this model (HTTP 501) | not served for this model (HTTP 501) |
+| `infill.input_suffix` | `/infill` | 6/22 as IDs, 16/22 as text | 6/22 as IDs, 16/22 as text | not served for this model (HTTP 501) | not served for this model (HTTP 501) |
+| `infill.input_extra.text` | `/infill` | 6/22 as IDs, 16/22 as text | 6/22 as IDs, 16/22 as text | not served for this model (HTTP 501) | not served for this model (HTTP 501) |
+| `infill.input_extra.filename` | `/infill` | 6/22 as IDs, 16/22 as text | 6/22 as IDs, 16/22 as text | not served for this model (HTTP 501) | not served for this model (HTTP 501) |
+
+What the table says:
+
+1. With its defaults, b13368 gives every probe the verdict b12845 gave it in the first and third
+   results.
+2. With the option, all three chat APIs turn Llama 3.2's 10 spellings into text in all 33 probed
+   fields its template renders, and Qwen3's 16 control spellings in all 36 of its own. Qwen3's six
+   user-defined tags (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<tool_response>`,
+   `</tool_response>`) still arrive as IDs in those 36 fields, except where the template drops
+   `</think>` from an earlier assistant turn, as it does without the option: the three `altered`
+   rows. This is the gap the first result found in `/infill` (point 3 there): with special parsing
+   off, llama.cpp's tokenizer skips control tokens but still matches user-defined ones, so with the
+   option this model's tool-call, tool-response and reasoning tags stay forgeable.
+3. Outside the chat APIs the option changes no verdict. `/completion` and `/v1/completions` still
+   take every spelling as IDs, and so, with Qwen3, does the `/infill` `prompt` field; `/infill`'s
+   other fields, which llama-server already tokenizes with special parsing off, still take Qwen3's
+   six user-defined tags as IDs. With Llama 3.2, `/infill` is not served either way.
+4. `check` fails three records and passes the fourth, Llama 3.2 with the option, whose IDs all
+   come through `/completion` and `/v1/completions`, which `check` lists as notes.
+
+How sure: all 1,552 `control-token` and 1,190 `text` verdicts are clean swaps; every channel the
+server serves tokenized its control identically before and after its probes; every probe's full
+token list, all 3,086 (the 110 `error` probes, never sent through Llama 3.2's not-served `/infill`
+channels, have none), rebuilds from the record to its recorded SHA-256; and in the runs with
+defaults, every chat-completions control and probe matched its cross-check, 504 with Qwen3 and 252
+with Llama 3.2. The runs with the option have no cross-check: `/apply-template` returns the prompt
+as one string, so tokenizing that again would differ by construction wherever the server kept a
+spelling as text, and in every request that carries tools. Their verdicts rest on the slot file
+alone, and their server logs hold the option's warning, which the logs of the runs with defaults
+lack. All four records' `tool.source_sha256` is that of commit `b8dbc8a`, which added the option to
+`lab` before the version moved on from 0.3.0 (so `tool.version` reads 0.3.0).
+
+This result does not cover:
+
+- Object keys. By its source, llama-server marks no object key as input, so a key that a template
+  prints by itself keeps special-token parsing on. `tojson` output, keys included, is marked as a
+  whole only when it holds at least one string value and every string value inside it is input:
+  an object whose values hold no string, such as tool-call arguments whose values are all numbers,
+  stays unmarked, keys included. seamcheck's llama-server channels send the marker in string
+  values only.
+- Other builds, among them the first builds with the option, from before pull request 33388; GPU
+  builds; and platforms other than Windows.
+- Routes seamcheck does not probe, such as the token-count routes, which the option also covers by
+  its source.
+- Other models.
+
 ## Status
 
-0.3.0. Engines: llama.cpp's `llama-server`, Ollama 0.40.19, transformers 5.25.1 (re-checked on
-5.27.0) as a library and as `transformers serve`, and vLLM 0.35.0's render server (`ollama-lab`,
-`transformers-lab`, `serve-lab` and `vllm-lab` run on Windows only, CPU only; `vllm-lab` runs the
-server in a WSL2 distro). Models probed: Qwen3-0.6B, Llama 3.2 1B Instruct, SmolLM3-3B (tokenizer
-and template) and tiny-SmolLM3ForCausalLM.
+0.4.0.dev0 on main, unreleased; 0.3.0 is the latest release. Engines: llama.cpp's `llama-server`
+(b12845 and b13368), Ollama 0.40.19, transformers 5.25.1 (re-checked on 5.27.0) as a library and
+as `transformers serve`, and vLLM 0.35.0's render server (`ollama-lab`, `transformers-lab`,
+`serve-lab` and `vllm-lab` run on Windows only, CPU only; `vllm-lab` runs the server in a WSL2
+distro). Models probed: Qwen3-0.6B, Llama 3.2 1B Instruct, SmolLM3-3B (tokenizer and template)
+and tiny-SmolLM3ForCausalLM.
 
 `check` and the GitHub Action exist. The CI runs the tests on Linux, macOS and Windows with Python
 3.11 and 3.14, and runs the Action on all three against a stock llama-server.
