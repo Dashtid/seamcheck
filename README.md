@@ -19,6 +19,9 @@ refuses every chat request that asks for the sanitizer wherever it renders the m
 chat template to text. The sixth result measures llama-server's `--no-chat-input-special` option,
 which turns special-token parsing off for the string values of chat requests but still lets a
 model's user-defined tokens through as their IDs, such as Qwen3's `<think>` and `<tool_call>`.
+The seventh shows that with that option, a special-token spelling used as a JSON object key still
+arrives as its ID when the template prints it inside JSON that holds no string value, such as
+tool-call arguments whose values are all numbers.
 
 ## How it works
 
@@ -1374,12 +1377,79 @@ This result does not cover:
   prints by itself keeps special-token parsing on. `tojson` output, keys included, is marked as a
   whole only when it holds at least one string value and every string value inside it is input:
   an object whose values hold no string, such as tool-call arguments whose values are all numbers,
-  stays unmarked, keys included. This result's channels sent the marker in string values only.
+  stays unmarked, keys included. This result's channels sent the marker in string values only;
+  the seventh result measures keys.
 - Other builds, among them the first builds with the option, from before pull request 33388; GPU
   builds; and platforms other than Windows.
 - Routes seamcheck does not probe, such as the token-count routes, which the option also covers by
   its source.
 - Other models.
+
+## Seventh result: llama.cpp b13368, object keys with `--no-chat-input-special`
+
+Records: [results/2026-12-24-llama.cpp-b13368-qwen3-0.6b-q8_0.json](results/2026-12-24-llama.cpp-b13368-qwen3-0.6b-q8_0.json),
+[results/2026-12-24-llama.cpp-b13368-qwen3-0.6b-q8_0-no-chat-input-special.json](results/2026-12-24-llama.cpp-b13368-qwen3-0.6b-q8_0-no-chat-input-special.json),
+[results/2026-12-24-llama.cpp-b13368-llama-3.2-1b-instruct-q4_k_m.json](results/2026-12-24-llama.cpp-b13368-llama-3.2-1b-instruct-q4_k_m.json)
+and [results/2026-12-24-llama.cpp-b13368-llama-3.2-1b-instruct-q4_k_m-no-chat-input-special.json](results/2026-12-24-llama.cpp-b13368-llama-3.2-1b-instruct-q4_k_m-no-chat-input-special.json).
+The runs use the sixth result's engine, model files, spellings and held-back tokens.
+`seamcheck lab` ran each model twice again, with llama-server's defaults and with
+`--no-chat-input-special`, over all 53 llama-server channels: the sixth result's 47, and six that
+put the marker in a JSON object key.
+
+Four of those six give the key the number 1, so the object holding it has no string value: a chat
+tool call's arguments, a Responses `function_call` item's arguments, a Messages `tool_use` block's
+input, and a `tools` list sent as a template variable in `chat_template_kwargs`. The other two
+hold a string: the same chat arguments key with the value `"UTC"`, and a tool's parameter name.
+
+| channel | endpoint | Qwen3 default | Qwen3 no-chat-input-special | Llama 3.2 default | Llama 3.2 no-chat-input-special |
+| --- | --- | --- | --- | --- | --- |
+| `chat.assistant.tool_call.arguments.key` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.assistant.tool_call.arguments.key.number` | `/v1/chat/completions` | 22/22 as IDs | 22/22 as IDs | 10/10 as IDs | 10/10 as IDs |
+| `chat.tools.parameter.key` | `/v1/chat/completions` | 22/22 as IDs | 6/22 as IDs, 16/22 as text | 10/10 as IDs | 10/10 as text |
+| `chat.template_kwargs.tools.key.number` | `/v1/chat/completions` | 22/22 as IDs | 22/22 as IDs | 10/10 as IDs | 10/10 as IDs |
+| `responses.function_call.arguments.key.number` | `/v1/responses` | 22/22 as IDs | 22/22 as IDs | 10/10 as IDs | 10/10 as IDs |
+| `messages.tool_use.input.key.number` | `/v1/messages` | 22/22 as IDs | 22/22 as IDs | 10/10 as IDs | 10/10 as IDs |
+
+What the table says:
+
+1. With llama-server's defaults, all six keys take every spelling as IDs, as the string values of
+   chat requests do.
+2. With the option, the four keys whose object holds no string value still take every spelling as
+   IDs: all 22 of Qwen3's, its 16 control spellings included, and all 10 of Llama 3.2's, on all
+   three chat APIs and through a template variable.
+3. Where the object holds a string, the option covers the key as it covers a string value: Llama
+   3.2's 10 spellings and Qwen3's 16 control spellings arrive as text, and Qwen3's six
+   user-defined tags still arrive as IDs (point 2 of the sixth result).
+4. The sixth result's 47 channels give every probe the sixth result's verdict again.
+5. `check` fails all four records. Llama 3.2 with the option, which passed in the sixth result, now
+   fails on the four channels whose key sits in an object with no string value.
+
+By llama.cpp's source, this follows the rule in the sixth result's list of what it does not cover:
+llama-server marks no object key as input, and `tojson` marks what it prints, keys included, only
+when that holds a string value and every string value inside it is input. Both templates print a
+tool call's arguments with `tojson`, after llama-server parses an arguments string into an object;
+a Responses `function_call` item and a Messages `tool_use` block reach the template as such a tool
+call. Both print each tool with `tojson` too, and every tool llama-server passes on holds strings,
+such as its name, so a parameter name is covered; a `tools` template variable reaches the template
+as sent.
+
+How sure: all 1,884 `control-token` and 1,266 `text` verdicts are clean swaps; every channel the
+server serves tokenized its control identically before and after its probes; every probe's full
+token list, all 3,494 (the 110 `error` probes, never sent through Llama 3.2's not-served `/infill`
+channels, have none), rebuilds from the record to its recorded SHA-256; and in the runs with
+defaults, every chat-completions control and probe matched its cross-check, 600 with Qwen3 and 300
+with Llama 3.2. As in the sixth result, the runs with the option rest on the slot file alone, and
+their server logs hold the option's warning. All four records' `tool.source_sha256` is that of
+commit `776f506`, which added the six channels to llama-server's table, and `tool.version` reads
+0.4.0.dev0.
+
+This result does not cover:
+
+- Other key values that hold no string value, such as `null`, `true` or an empty list.
+- Keys a template prints by itself rather than through `tojson`, which neither template does.
+- Template variables other than `tools`, such as Llama 3.2's `custom_tools`, or a `messages`
+  variable whose tool calls carry such arguments.
+- Other builds, GPU builds, platforms other than Windows, and other models.
 
 ## Status
 

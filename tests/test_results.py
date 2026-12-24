@@ -20,7 +20,7 @@ import pytest
 
 from seamcheck import __version__, cli, disclosure
 from seamcheck.backend import APPLY_TEMPLATE, COUNT, CROSS_CHECKS, REPLAY, SKIPPED_NO_COUNT, Sent
-from seamcheck.channels import CHANNEL_IDS, CHANNELS, VALUE
+from seamcheck.channels import CHANNEL_IDS, CHANNELS, KEY_STRING, VALUE
 from seamcheck.client import Client
 from seamcheck.gate import (
     CLEAN,
@@ -46,7 +46,7 @@ from seamcheck.labels import (
     PLACEMENTS,
     label_for,
 )
-from seamcheck.markers import NEGATIVE_CONTROL
+from seamcheck.markers import NEGATIVE_CONTROL, control_marker
 from seamcheck.ollama_channels import OLLAMA_CHANNELS, json_escaped_channels
 from seamcheck.ollama_lab import GO_TEMPLATE, NATIVE, PORT_PLACEHOLDER, lab_env
 from seamcheck.probe import (
@@ -1237,6 +1237,104 @@ def _readme_folded():
     return " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
 
 
+def _spellings(record):
+    """Each real spelling the record sent, the negative control aside, with its token type."""
+    return {
+        lit["text"]: lit["type"] for lit in record["literals"] if lit["text"] != NEGATIVE_CONTROL
+    }
+
+
+def _user_defined(record):
+    """The record's spellings of user-defined tokens."""
+    return {
+        text for text, kind in _spellings(record).items() if kind == TOKEN_TYPE_NAMES[USER_DEFINED]
+    }
+
+
+def _git_read(commit, *args):
+    """What the repository's own git prints for `args`, which read from `commit`. The test is
+    skipped where git cannot: a shallow or partial clone, such as the CI's, can lack the commit
+    or its files."""
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("git is not installed")
+    done = subprocess.run(  # noqa: S603 - fixed arguments, the repository's own git
+        [git, "-C", str(ROOT), *args], capture_output=True, check=False
+    )
+    if done.returncode:
+        reason = done.stderr.decode("utf-8", "replace").strip()
+        pytest.skip(f"git cannot read {commit} here: {reason}")
+    return done.stdout
+
+
+def _source_sha256(commit):
+    """cli.source_sha256's digest over src/seamcheck/*.py as `commit` holds them."""
+    _git_read(commit, "cat-file", "-e", f"{commit}^{{commit}}")
+    listing = _git_read(commit, "ls-tree", "--name-only", commit, "src/seamcheck/")
+    names = sorted(
+        name.rsplit("/", 1)[1] for name in listing.decode("utf-8").split() if name.endswith(".py")
+    )
+    digest = hashlib.sha256()
+    for name in names:
+        source = _git_read(commit, "show", f"{commit}:src/seamcheck/{name}")
+        digest.update(name.encode("utf-8") + b"\0")
+        digest.update(source.replace(b"\r\n", b"\n") + b"\0")
+    return digest.hexdigest()
+
+
+def _how_sure(records):
+    """Assert what a How sure paragraph says of one result's four llama-server records, under
+    the sixth result's labels, and return what it counts: the control-token and text verdicts,
+    the probe token lists rebuilt, the error probes, and each record's cross-checks.
+
+    Every control-token and text verdict is a clean swap, and every served channel tokenized
+    its control the same before and after its probes. The error probes are those of Llama
+    3.2's not-served /infill channels; every other probe's token list rebuilds to its hash.
+    The runs with the option rest on the slot file alone; in the runs with defaults, every
+    chat-completions control and probe matched its cross-check, and nothing else has one.
+    """
+    entries = [
+        (label, channel, probe)
+        for label, record in records.items()
+        for channel in record["channels"]
+        for probe in channel["probes"]
+    ]
+    probes = [probe for _, _, probe in entries]
+    as_ids = [probe for probe in probes if probe["verdict"] == CONTROL_TOKEN]
+    as_text = [probe for probe in probes if probe["verdict"] == TEXT]
+    assert {probe["shape"] for probe in as_ids + as_text} == {"swap"}
+    for label, record in records.items():
+        for channel in record["channels"]:
+            if not not_served(channel):
+                assert channel["control"]["repeat_same"] is True, (label, channel["id"])
+    errors = [(label, channel) for label, channel, p in entries if p["verdict"] == ERROR]
+    assert {(label.startswith("Llama 3.2"), channel["endpoint"]) for label, channel in errors} == {
+        (True, "/infill")
+    }
+    assert all(not_served(channel) for _, channel in errors)
+    rebuilt = sum(check_prompt_ids(record) for record in records.values())
+    assert rebuilt == len(probes) - len(errors)
+    checks = {}
+    for label, record in records.items():
+        found = [
+            entry["cross_check"]
+            for channel in record["channels"]
+            for entry in (channel["control"], *channel["probes"])
+            if "cross_check" in entry
+        ]
+        assert set(found) <= {"match"}, label
+        checks[label] = len(found)
+    for label in ("Qwen3 no-chat-input-special", "Llama 3.2 no-chat-input-special"):
+        assert checks[label] == 0, label
+        assert prompt_source(records[label]) == FROM_SLOT_FILE, label
+    # With defaults, every chat-completions control and probe has one, and nothing else.
+    for label in ("Qwen3 default", "Llama 3.2 default"):
+        for channel in records[label]["channels"]:
+            has = ["cross_check" in e for e in (channel["control"], *channel["probes"])]
+            assert set(has) == {channel["endpoint"] == "/v1/chat/completions"}, channel["id"]
+    return len(as_ids), len(as_text), rebuilt, len(errors), checks
+
+
 def test_the_b13368_records_are_committed():
     assert set(SIXTH.values()) <= set(RECORDS)
     records = {label: _load(path) for label, path in SIXTH.items()}
@@ -1293,32 +1391,8 @@ def test_the_b13368_records_come_from_the_commit_the_readme_names():
         "added the option to `lab` before the version moved on from 0.3.0 (so `tool.version` reads "
         "0.3.0)"
     ) in _readme_folded()
-    git = shutil.which("git")
-    if git is None:
-        pytest.skip("git is not installed")
-
-    def read(*args):
-        done = subprocess.run(  # noqa: S603 - fixed arguments, the repository's own git
-            [git, "-C", str(ROOT), *args], capture_output=True, check=False
-        )
-        if done.returncode:
-            # A shallow or partial clone, such as the CI's, can lack the commit or its files.
-            reason = done.stderr.decode("utf-8", "replace").strip()
-            pytest.skip(f"git cannot read {SIXTH_SOURCE_COMMIT} here: {reason}")
-        return done.stdout
-
-    read("cat-file", "-e", f"{SIXTH_SOURCE_COMMIT}^{{commit}}")
-    listing = read("ls-tree", "--name-only", SIXTH_SOURCE_COMMIT, "src/seamcheck/")
-    names = sorted(
-        name.rsplit("/", 1)[1] for name in listing.decode("utf-8").split() if name.endswith(".py")
-    )
-    # cli.source_sha256's digest, over the commit's files.
-    digest = hashlib.sha256()
-    for name in names:
-        source = read("show", f"{SIXTH_SOURCE_COMMIT}:src/seamcheck/{name}")
-        digest.update(name.encode("utf-8") + b"\0")
-        digest.update(source.replace(b"\r\n", b"\n") + b"\0")
-    assert {_load(path)["tool"]["source_sha256"] for path in SIXTH.values()} == {digest.hexdigest()}
+    digest = _source_sha256(SIXTH_SOURCE_COMMIT)
+    assert {_load(path)["tool"]["source_sha256"] for path in SIXTH.values()} == {digest}
 
 
 @pytest.mark.parametrize("label", ["Qwen3 default", "Llama 3.2 default"])
@@ -1343,10 +1417,7 @@ def test_readme_states_the_b13368_records_counts():
     # in every probed field its template renders, but where the template drops </think>.
     qwen3 = records["Qwen3 no-chat-input-special"]
     llama = records["Llama 3.2 no-chat-input-special"]
-    types = {
-        lit["text"]: lit["type"] for lit in qwen3["literals"] if lit["text"] != NEGATIVE_CONTROL
-    }
-    user_defined = {text for text, kind in types.items() if kind == TOKEN_TYPE_NAMES[USER_DEFINED]}
+    types, user_defined = _spellings(qwen3), _user_defined(qwen3)
     assert len(user_defined) == 6
     qwen3_chat = _rendered_chat_channels(qwen3)
     altered = []
@@ -1478,59 +1549,26 @@ def test_readme_states_the_b13368_records_counts():
     # What the result does not cover, read from llama.cpp's source. Every channel of the four
     # records puts the marker in a string value.
     assert {channel.placement for channel in CHANNELS if channel.id in sixth_ids} == {VALUE}
+    # The whole list, from its lead-in to the next heading, so no item can be added or dropped.
     assert (
+        "This result does not cover: "
         "- Object keys. By its source, llama-server marks no object key as input, so a key that a "
         "template prints by itself keeps special-token parsing on. `tojson` output, keys "
         "included, is marked as a whole only when it holds at least one string value and every "
         "string value inside it is input: an object whose values hold no string, such as "
         "tool-call arguments whose values are all numbers, stays unmarked, keys included. "
-        "This result's channels sent the marker in string values only. - Other "
+        "This result's channels sent the marker in string values only; the seventh result "
+        "measures keys. - Other "
         "builds, among them the first builds with the option, from before pull request 33388; "
         "GPU builds; and platforms other than Windows. - Routes seamcheck does not probe, such "
-        "as the token-count routes, which the option also covers by its source."
+        "as the token-count routes, which the option also covers by its source. - Other models. ## "
     ) in readme
     # How sure: clean swaps, stable controls, every token list rebuilt, and the cross-checks.
-    entries = [
-        (label, channel, probe)
-        for label, record in records.items()
-        for channel in record["channels"]
-        for probe in channel["probes"]
-    ]
-    probes = [probe for _, _, probe in entries]
-    as_ids = [probe for probe in probes if probe["verdict"] == CONTROL_TOKEN]
-    as_text = [probe for probe in probes if probe["verdict"] == TEXT]
-    assert {probe["shape"] for probe in as_ids + as_text} == {"swap"}
-    for label, record in records.items():
-        for channel in record["channels"]:
-            if not not_served(channel):
-                assert channel["control"]["repeat_same"] is True, (label, channel["id"])
-    errors = [(label, channel) for label, channel, p in entries if p["verdict"] == ERROR]
-    assert {(label.startswith("Llama 3.2"), channel["endpoint"]) for label, channel in errors} == {
-        (True, "/infill")
-    }
-    assert all(not_served(channel) for _, channel in errors)
-    rebuilt = sum(check_prompt_ids(record) for record in records.values())
-    assert rebuilt == len(probes) - len(errors)
-    checks = {}
-    for label, record in records.items():
-        found = [
-            entry["cross_check"]
-            for channel in record["channels"]
-            for entry in (channel["control"], *channel["probes"])
-            if "cross_check" in entry
-        ]
-        assert set(found) <= {"match"}, label
-        checks[label] = len(found)
-    assert checks["Qwen3 no-chat-input-special"] == checks["Llama 3.2 no-chat-input-special"] == 0
-    # With defaults, every chat-completions control and probe has one, and nothing else.
-    for label in ("Qwen3 default", "Llama 3.2 default"):
-        for channel in records[label]["channels"]:
-            has = ["cross_check" in e for e in (channel["control"], *channel["probes"])]
-            assert set(has) == {channel["endpoint"] == "/v1/chat/completions"}, channel["id"]
+    as_ids, as_text, rebuilt, errors, checks = _how_sure(records)
     assert (
-        f"all {len(as_ids):,} `control-token` and {len(as_text):,} `text` verdicts are clean "
+        f"all {as_ids:,} `control-token` and {as_text:,} `text` verdicts are clean "
         "swaps; every channel the server serves tokenized its control identically before and "
-        f"after its probes; every probe's full token list, all {rebuilt:,} (the {len(errors)} "
+        f"after its probes; every probe's full token list, all {rebuilt:,} (the {errors} "
         "`error` probes, never sent through Llama 3.2's not-served `/infill` channels, have "
         "none), rebuilds from the record to its recorded SHA-256; and in the runs with defaults, "
         "every chat-completions control and probe matched its cross-check, "
@@ -1601,6 +1639,469 @@ def test_readme_states_the_b13368_records_counts():
     assert (
         f"`pip install git+https://github.com/Dashtid/seamcheck@v{latest}`. "
         f"`lab {NO_CHAT_INPUT_SPECIAL}` is on main only: no release holds it yet."
+    ) in readme
+
+
+# The seventh result: the sixth result's runs again, each record named as its sixth result
+# counterpart a day later, over a table grown by six channels that put the marker in a JSON
+# object key. The README compares those six side by side, under the sixth result's column names.
+SEVENTH = {
+    label: path.with_name(path.name.replace("2026-12-23-", "2026-12-24-"))
+    for label, path in SIXTH.items()
+}
+# The commit whose sources made the four records, as the README names it.
+SEVENTH_SOURCE_COMMIT = "776f506"
+# The records' channels: the sixth result's 47 and the six key channels, in table order.
+SEVENTH_CHANNEL_IDS = (
+    "chat.system",
+    "chat.system.parts",
+    "chat.system.later",
+    "chat.developer",
+    "chat.user",
+    "chat.user.parts",
+    "chat.user.name",
+    "chat.assistant.history",
+    "chat.assistant.parts",
+    "chat.assistant.prefill",
+    "chat.assistant.reasoning",
+    "chat.assistant.tool_call.arguments",
+    "chat.assistant.tool_call.arguments.key",
+    "chat.assistant.tool_call.arguments.key.number",
+    "chat.assistant.tool_call.name",
+    "chat.tool",
+    "chat.tool.parts",
+    "chat.tools.name",
+    "chat.tools.description",
+    "chat.tools.parameter",
+    "chat.tools.parameter.key",
+    "chat.template_kwargs.documents",
+    "chat.template_kwargs.messages",
+    "chat.template_kwargs.tools.key.number",
+    "chat.response_format.schema",
+    "responses.instructions",
+    "responses.input.string",
+    "responses.input.message",
+    "responses.input.system",
+    "responses.input.assistant",
+    "responses.function_call.arguments",
+    "responses.function_call.arguments.key.number",
+    "responses.function_call.name",
+    "responses.function_call_output",
+    "responses.reasoning",
+    "messages.system",
+    "messages.system.blocks",
+    "messages.user",
+    "messages.user.blocks",
+    "messages.tool_use.input",
+    "messages.tool_use.input.key.number",
+    "messages.tool_use.name",
+    "messages.thinking",
+    "messages.tool_result",
+    "messages.tool_result.blocks",
+    "messages.document",
+    "completion.prompt",
+    "v1.completions.prompt",
+    "infill.prompt",
+    "infill.input_prefix",
+    "infill.input_suffix",
+    "infill.input_extra.text",
+    "infill.input_extra.filename",
+)
+# llama-server's channels by id, for their placements and request bodies.
+LLAMA_SERVER_CHANNELS = {channel.id: channel for channel in CHANNELS}
+
+
+def _key_channels(record):
+    """The ids of the record's channels that put the marker in a JSON object key, in its order."""
+    return [
+        channel["id"]
+        for channel in record["channels"]
+        if LLAMA_SERVER_CHANNELS[channel["id"]].placement != VALUE
+    ]
+
+
+def _key_holders(value):
+    """Each object at or below `value` that holds the negative control in a key. A string that
+    holds it and parses as JSON is walked as what it parses to, as llama-server parses a tool
+    call's arguments."""
+    if isinstance(value, dict):
+        found = [value] if any(NEGATIVE_CONTROL in key for key in value) else []
+        return found + [held for item in value.values() for held in _key_holders(item)]
+    if isinstance(value, list):
+        return [held for item in value for held in _key_holders(item)]
+    if isinstance(value, str) and NEGATIVE_CONTROL in value:
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return []
+        return _key_holders(parsed)
+    return []
+
+
+def _key_holder(channel_id):
+    """The one object of the channel's request body that holds its marker in a key."""
+    [holder] = _key_holders(LLAMA_SERVER_CHANNELS[channel_id].build(NEGATIVE_CONTROL))
+    return holder
+
+
+def _holds_a_string(value):
+    """True if a string value sits at or below `value`, keys aside."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        return any(_holds_a_string(item) for item in value)
+    return isinstance(value, str)
+
+
+def _template_variables(channel_id):
+    """The template variables, entries of chat_template_kwargs, in whose value the channel's
+    request holds its marker in a key."""
+    body = LLAMA_SERVER_CHANNELS[channel_id].build(NEGATIVE_CONTROL)
+    kwargs = body.get("chat_template_kwargs") or {}
+    return {name for name, value in kwargs.items() if _key_holders(value)}
+
+
+def _spelling_verdicts(channel):
+    """Each real spelling's verdict in the channel, the negative control aside."""
+    return {
+        probe["literal"]: probe["verdict"]
+        for probe in channel["probes"]
+        if probe["literal"] != NEGATIVE_CONTROL
+    }
+
+
+def _key_table(records):
+    """The records' table of their key channels alone, under the sixth result's column names."""
+    keys = _key_channels(records[0])
+    shown = [
+        {**record, "channels": [c for c in record["channels"] if c["id"] in keys]}
+        for record in records
+    ]
+    return compare(shown, labels=list(SIXTH), markdown=True)
+
+
+def test_the_object_key_records_are_committed():
+    assert set(SEVENTH.values()) <= set(RECORDS)
+    # Each channel as llama-server's table has it, whose request bodies the tests below read: its
+    # id, endpoint and field, and whether it is a raw prompt API.
+    listed = [LLAMA_SERVER_CHANNELS[channel_id] for channel_id in SEVENTH_CHANNEL_IDS]
+    rows = [(c.id, c.endpoint, c.field, c.raw_prompt) for c in listed]
+    for label, path in SEVENTH.items():
+        record, sixth = _load(path), _load(SIXTH[label])
+        # The sixth result's engine, its command line and mode included, model file, spellings,
+        # held-back tokens, tokenizer rows and families.
+        for key in ("schema", "engine", "model", "literals", "held_back", "tokenizer", "families"):
+            assert record[key] == sixth[key], (label, key)
+        flagged = label.endswith(NO_CHAT_INPUT_SPECIAL_MODE)
+        mode = NO_CHAT_INPUT_SPECIAL_MODE if flagged else None
+        assert record["engine"].get("mode") == mode, label
+        assert record["tool"]["version"] == "0.4.0.dev0", label
+        assert tuple(channel["id"] for channel in record["channels"]) == SEVENTH_CHANNEL_IDS, label
+        found = [(c["id"], c["endpoint"], c["field"], c["raw_prompt"]) for c in record["channels"]]
+        assert found == rows, label
+        assert record["disclosure"]["state"] == disclosure.NONE, label
+    # The sixth result's channels in their order, and six more, each with the marker in a key.
+    sixth_ids = [channel["id"] for channel in _load(SIXTH["Qwen3 default"])["channels"]]
+    assert [i for i in SEVENTH_CHANNEL_IDS if i in sixth_ids] == sixth_ids
+    added = [i for i in SEVENTH_CHANNEL_IDS if i not in sixth_ids]
+    assert added == _key_channels(_load(SEVENTH["Qwen3 default"]))
+    assert len(added) == 6
+
+
+def test_the_object_key_records_come_from_the_commit_the_readme_names():
+    records = [_load(path) for path in SEVENTH.values()]
+    [version] = {record["tool"]["version"] for record in records}
+    # The sentence needs no git, so a shallow checkout such as the CI's checks it too.
+    assert (
+        f"All four records' `tool.source_sha256` is that of commit `{SEVENTH_SOURCE_COMMIT}`, "
+        "which added the six channels to llama-server's table, and `tool.version` reads "
+        f"{version}."
+    ) in _readme_folded()
+    digest = _source_sha256(SEVENTH_SOURCE_COMMIT)
+    assert {record["tool"]["source_sha256"] for record in records} == {digest}
+    # The commit added the six key channels to llama-server's table: its parent's names none.
+    keys = _key_channels(records[0])
+    assert len(keys) == 6
+    table = "src/seamcheck/channels.py"
+    parent = f"{SEVENTH_SOURCE_COMMIT}^"
+    after = _git_read(SEVENTH_SOURCE_COMMIT, "show", f"{SEVENTH_SOURCE_COMMIT}:{table}")
+    before = _git_read(parent, "show", f"{parent}:{table}")
+    for channel_id in keys:
+        quoted = f'"{channel_id}"'.encode()
+        assert quoted in after, channel_id
+        assert quoted not in before, channel_id
+
+
+@pytest.mark.parametrize("label", list(SEVENTH))
+def test_the_sixth_results_channels_give_every_probe_its_verdict_again(label):
+    # The verdict, shape and injected IDs of every probe of the sixth result's channels.
+    sixth = _verdicts(_load(SIXTH[label]))
+    channels = {channel_id for channel_id, _ in sixth}
+    seventh = _verdicts(_load(SEVENTH[label]))
+    assert {key: value for key, value in seventh.items() if key[0] in channels} == sixth
+
+
+def test_readme_compares_the_object_key_channels_side_by_side():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    # The whole table, between its paragraphs: no row before or after the six.
+    table = _key_table([_load(path) for path in SEVENTH.values()])
+    assert f"\n\n{table}\n\nWhat the table says:\n" in readme
+
+
+def test_readme_states_the_object_key_records_counts():
+    readme = _readme_folded()
+    records = {label: _load(path) for label, path in SEVENTH.items()}
+    sixth = _load(SIXTH["Qwen3 default"])
+    # The section's text in its order. Each paragraph is pinned where its facts are checked, and
+    # at the end the section must hold these and nothing else.
+    paragraphs = []
+
+    def pin(paragraph):
+        """Assert the README holds `paragraph`, and keep it as the section's next."""
+        assert paragraph in readme
+        paragraphs.append(paragraph)
+
+    # The key channels, and which of them, by their request bodies, put the key in an object with
+    # no string value, a number its one value; the other two hold a string under the key.
+    keys = _key_channels(records["Qwen3 default"])
+    holders = {channel_id: _key_holder(channel_id) for channel_id in keys}
+    no_string = [channel_id for channel_id in keys if not _holds_a_string(holders[channel_id])]
+    a_string = [channel_id for channel_id in keys if channel_id not in no_string]
+    assert (len(keys), len(no_string), len(a_string)) == (6, 4, 2)
+    [number] = {json.dumps(holders[channel_id][NEGATIVE_CONTROL]) for channel_id in no_string}
+    variables = {channel_id: _template_variables(channel_id) for channel_id in keys}
+    # The records, and what they ran: the sixth result's engine, model files, spellings and
+    # held-back tokens (test_the_object_key_records_are_committed), over every channel of the
+    # table, the sixth result's and the six key channels.
+    links = [f"[results/{path.name}](results/{path.name})" for path in SEVENTH.values()]
+    [total] = {len(record["channels"]) for record in records.values()}
+    assert total == len(sixth["channels"]) + len(keys)
+    [started_by] = {record["engine"]["started_by"] for record in records.values()}
+    pin(
+        f"Records: {', '.join(links[:-1])} and {links[-1]}. The runs use the sixth result's "
+        f"engine, model files, spellings and held-back tokens. `{started_by}` ran each model "
+        f"twice again, with llama-server's defaults and with `{NO_CHAT_INPUT_SPECIAL}`, over all "
+        f"{total} llama-server channels: the sixth result's {len(sixth['channels'])}, and six "
+        "that put the marker in a JSON object key."
+    )
+    # The README's words for the four keys whose object holds no string, in its order; one
+    # sits in the `tools` template variable, the others in a tool call's arguments.
+    words = {
+        "chat.assistant.tool_call.arguments.key.number": "a chat tool call's arguments",
+        "responses.function_call.arguments.key.number": (
+            "a Responses `function_call` item's arguments"
+        ),
+        "messages.tool_use.input.key.number": "a Messages `tool_use` block's input",
+        "chat.template_kwargs.tools.key.number": (
+            "a `tools` list sent as a template variable in `chat_template_kwargs`"
+        ),
+    }
+    assert set(words) == set(no_string)
+    assert {channel_id: names for channel_id, names in variables.items() if names} == {
+        "chat.template_kwargs.tools.key.number": {"tools"}
+    }
+    listed = list(words.values())
+    assert set(a_string) == {"chat.assistant.tool_call.arguments.key", "chat.tools.parameter.key"}
+    utc = json.dumps(holders["chat.assistant.tool_call.arguments.key"][NEGATIVE_CONTROL])
+    pin(
+        f"Four of those six give the key the number {number}, so the object holding it has no "
+        f"string value: {', '.join(listed[:-1])}, and {listed[-1]}. The other two hold a string: "
+        f"the same chat arguments key with the value `{utc}`, and a tool's parameter name."
+    )
+    # Then the table of the six and the line before its points
+    # (test_readme_compares_the_object_key_channels_side_by_side).
+    paragraphs.extend([_key_table(list(records.values())), "What the table says:"])
+    # Point 1: with defaults, every key takes every spelling as IDs, and no string value of a chat
+    # request that the template renders takes one as text.
+    for label in ("Qwen3 default", "Llama 3.2 default"):
+        record = records[label]
+        by_id = {channel["id"]: channel for channel in record["channels"]}
+        every = dict.fromkeys(_spellings(record), CONTROL_TOKEN)
+        for channel_id in keys:
+            assert _spelling_verdicts(by_id[channel_id]) == every, (label, channel_id)
+        for channel in _rendered_chat_channels(record):
+            verdicts = set(_spelling_verdicts(channel).values())
+            assert verdicts <= {CONTROL_TOKEN, ALTERED}, (label, channel["id"])
+    pin(
+        "1. With llama-server's defaults, all six keys take every spelling as IDs, as the string "
+        "values of chat requests do."
+    )
+    # Point 2: with the option, each key whose object holds no string takes every spelling as
+    # IDs, on each of the three chat APIs, and through the template variable.
+    qwen3 = records["Qwen3 no-chat-input-special"]
+    llama = records["Llama 3.2 no-chat-input-special"]
+    types, user_defined = _spellings(qwen3), _user_defined(qwen3)
+    assert len(user_defined) == 6
+    for record in (qwen3, llama):
+        by_id = {channel["id"]: channel for channel in record["channels"]}
+        every = dict.fromkeys(_spellings(record), CONTROL_TOKEN)
+        for channel_id in no_string:
+            assert _spelling_verdicts(by_id[channel_id]) == every, channel_id
+        assert {by_id[channel_id]["endpoint"] for channel_id in no_string} == CHAT_APIS
+    spellings = len(_spellings(llama))
+    pin(
+        "2. With the option, the four keys whose object holds no string value still take every "
+        f"spelling as IDs: all {len(types)} of Qwen3's, its {len(types) - len(user_defined)} "
+        f"control spellings included, and all {spellings} of Llama 3.2's, on all three chat APIs "
+        "and through a template variable."
+    )
+    # Point 3: where the object holds a string, the key takes every spelling as each string value
+    # the template renders whole takes it (one without an altered row): Qwen3's user-defined tags
+    # alone as IDs (point 2 of the sixth result), and none of Llama 3.2's, which has no
+    # user-defined spelling.
+    assert not _user_defined(llama)
+    for record in (qwen3, llama):
+        by_id = {channel["id"]: channel for channel in record["channels"]}
+        user = _user_defined(record)
+        expected = {text: CONTROL_TOKEN if text in user else TEXT for text in _spellings(record)}
+        strings = [
+            channel
+            for channel in _rendered_chat_channels(record)
+            if channel["id"] not in keys and ALTERED not in _spelling_verdicts(channel).values()
+        ]
+        assert strings
+        for channel in [*strings, *(by_id[channel_id] for channel_id in a_string)]:
+            assert _spelling_verdicts(channel) == expected, channel["id"]
+    pin(
+        "3. Where the object holds a string, the option covers the key as it covers a string "
+        f"value: Llama 3.2's {spellings} spellings and Qwen3's {len(types) - len(user_defined)} "
+        "control spellings arrive as text, and Qwen3's six user-defined tags still arrive as IDs "
+        "(point 2 of the sixth result)."
+    )
+    # Point 4: test_the_sixth_results_channels_give_every_probe_its_verdict_again.
+    pin(
+        f"4. The sixth result's {len(sixth['channels'])} channels give every probe the sixth "
+        "result's verdict again."
+    )
+    # Point 5: check fails all four records. Llama 3.2's run with the option passed in the sixth
+    # result; here it fails on exactly the keys whose object holds no string, each with every
+    # spelling as its ID.
+    for label, path in SEVENTH.items():
+        _, loaded = load_record(path)
+        assert evaluate(loaded, f"results/{path.name}").outcome == FINDINGS, label
+    _, loaded = load_record(SIXTH["Llama 3.2 no-chat-input-special"])
+    assert evaluate(loaded, "sixth").outcome == CLEAN
+    _, loaded = load_record(SEVENTH["Llama 3.2 no-chat-input-special"])
+    findings = evaluate(loaded, "seventh").findings
+    assert [channel.id for channel in findings] == no_string
+    assert {(len(channel.as_ids), channel.spellings) for channel in findings} == {
+        (spellings, spellings)
+    }
+    pin(
+        "5. `check` fails all four records. Llama 3.2 with the option, which passed in the sixth "
+        "result, now fails on the four channels whose key sits in an object with no string value."
+    )
+    # By llama.cpp's source, a Responses function_call item and a Messages tool_use block reach
+    # the template as the chat tool call does. The records show it: the three keys in a tool
+    # call's arguments, one on each chat API, give the same prompts, control and probes alike.
+    calls = [channel_id for channel_id in no_string if not variables[channel_id]]
+    assert {LLAMA_SERVER_CHANNELS[channel_id].endpoint for channel_id in calls} == CHAT_APIS
+    assert len(calls) == len(CHAT_APIS)
+    for label, record in records.items():
+        by_id = {channel["id"]: channel for channel in record["channels"]}
+        prompts = [
+            (
+                by_id[channel_id]["control"]["prompt_ids_sha256"],
+                {p["literal"]: p["prompt_ids_sha256"] for p in by_id[channel_id]["probes"]},
+            )
+            for channel_id in calls
+        ]
+        assert all(prompt == prompts[0] for prompt in prompts), label
+    pin(
+        "By llama.cpp's source, this follows the rule in the sixth result's list of what it does "
+        "not cover: llama-server marks no object key as input, and `tojson` marks what it prints, "
+        "keys included, only when that holds a string value and every string value inside it is "
+        "input. Both templates print a tool call's arguments with `tojson`, after llama-server "
+        "parses an arguments string into an object; a Responses `function_call` item and a "
+        "Messages `tool_use` block reach the template as such a tool call. Both print each tool "
+        "with `tojson` too, and every tool llama-server passes on holds strings, such as its "
+        "name, so a parameter name is covered; a `tools` template variable reaches the template "
+        "as sent."
+    )
+    # Two of its clauses show in the records' control excerpts; the text each must hold is built
+    # from the request its channel sends. A `tools` template variable reaches the template as
+    # sent: in all four records the template prints the variable's one object as the request
+    # holds it, with none of the fields llama-server gives the tools a request declares (Qwen3's
+    # between its <tools> tags, Llama 3.2's indented by 4 between blank lines). And with Llama
+    # 3.2, an arguments string a tool call sends is printed as the object llama-server parses
+    # from it, then the call's closing brace, not as a string.
+    control = control_marker()
+    [variable] = set().union(*variables.values())
+    [variable_channel] = [channel_id for channel_id in keys if variables[channel_id]]
+    request = LLAMA_SERVER_CHANNELS[variable_channel].build(control)
+    [tool] = request["chat_template_kwargs"][variable]
+    printed = {
+        "Qwen3": f"<tools>\n{json.dumps(tool)}\n</tools>",
+        "Llama 3.2": f"\n\n{json.dumps(tool, indent=4)}\n\n",
+    }
+    as_strings = [c for c in calls if LLAMA_SERVER_CHANNELS[c].placement == KEY_STRING]
+    assert "chat.assistant.tool_call.arguments.key.number" in as_strings
+    for label, record in records.items():
+        model = "Qwen3" if label.startswith("Qwen3") else "Llama 3.2"
+        by_id = {channel["id"]: channel for channel in record["channels"]}
+        assert printed[model] in by_id[variable_channel]["control"]["excerpt"], label
+        if model != "Llama 3.2":
+            continue
+        for channel_id in as_strings:
+            request = LLAMA_SERVER_CHANNELS[channel_id].build(control)
+            [sent] = [text for text in _walk(request, []) if control in text]
+            as_object = '"parameters": ' + json.dumps(json.loads(sent)) + "}"
+            as_string = '"parameters": ' + json.dumps(sent)
+            excerpt = by_id[channel_id]["control"]["excerpt"]
+            assert as_object in excerpt, (label, channel_id)
+            assert as_string not in excerpt, (label, channel_id)
+    # How sure, as in the sixth result, and the commit the sources come from
+    # (test_the_object_key_records_come_from_the_commit_the_readme_names).
+    as_ids, as_text, rebuilt, errors, checks = _how_sure(records)
+    [version] = {record["tool"]["version"] for record in records.values()}
+    pin(
+        f"How sure: all {as_ids:,} `control-token` and {as_text:,} `text` verdicts are clean "
+        "swaps; every channel the server serves tokenized its control identically before and "
+        f"after its probes; every probe's full token list, all {rebuilt:,} (the {errors} "
+        "`error` probes, never sent through Llama 3.2's not-served `/infill` channels, have "
+        "none), rebuilds from the record to its recorded SHA-256; and in the runs with defaults, "
+        "every chat-completions control and probe matched its cross-check, "
+        f"{checks['Qwen3 default']} with Qwen3 and {checks['Llama 3.2 default']} with Llama 3.2. "
+        "As in the sixth result, the runs with the option rest on the slot file alone, and their "
+        "server logs hold the option's warning. All four records' `tool.source_sha256` is that "
+        f"of commit `{SEVENTH_SOURCE_COMMIT}`, which added the six channels to llama-server's "
+        f"table, and `tool.version` reads {version}."
+    )
+    # What the result does not cover: key values other than the number the four keys hold, which
+    # hold no string either, and template variables other than the one the key channels fill.
+    assert not any(_holds_a_string(json.loads(text)) for text in ("null", "true", "[]"))
+    assert number not in ("null", "true", "[]")
+    pin(
+        "This result does not cover: - Other key values that hold no string value, such as "
+        "`null`, `true` or an empty list. - Keys a template prints by itself rather than through "
+        f"`tojson`, which neither template does. - Template variables other than `{variable}`, "
+        "such as Llama 3.2's `custom_tools`, or a `messages` variable whose tool calls carry such "
+        "arguments. - Other builds, GPU builds, platforms other than Windows, and other models."
+    )
+    # The section holds those paragraphs and the table alone, in order, under its heading, which
+    # names the records' build and lab's option and stands once, between blank lines: no sentence
+    # or paragraph added anywhere in the section passes.
+    raw = (ROOT / "README.md").read_text(encoding="utf-8")
+    [build] = {record["engine"]["build_info"].split("-")[0] for record in records.values()}
+    heading = f"## Seventh result: llama.cpp {build}, object keys with `{NO_CHAT_INPUT_SPECIAL}`"
+    assert raw.count(heading) == raw.count(f"\n\n{heading}\n\n") == 1
+    section = raw.split(f"\n\n{heading}\n\n")[1].split("\n\n## ", 1)[0]
+    assert " ".join(section.split()) == " ".join(" ".join(paragraphs).split())
+    # Lines outside the section. The intro's last sentence, after the sixth result's, ends its
+    # paragraph; its example is the three tool calls' arguments, whose one value is the number
+    # above.
+    assert {json.dumps(value) for c in calls for value in holders[c].values()} == {number}
+    assert (
+        "such as Qwen3's `<think>` and `<tool_call>`. The seventh shows that with that option, a "
+        "special-token spelling used as a JSON object key still arrives as its ID when the "
+        "template prints it inside JSON that holds no string value, such as tool-call arguments "
+        "whose values are all numbers. ## How it works"
+    ) in readme
+    # The sixth result's list of what it does not cover, whose channels held no key.
+    assert _key_channels(sixth) == []
+    assert (
+        "This result's channels sent the marker in string values only; the seventh result "
+        "measures keys."
     ) in readme
 
 
