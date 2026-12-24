@@ -526,11 +526,12 @@ class Prober:
     to `backend` (backend.py), and such a prober has neither a client nor a
     slot folder.
 
-    `render_check` off skips cross_check for a llama-server that tokenizes a
-    chat request's string values apart from its template
+    `render_check` off skips cross_check for a llama-server that tokenizes the
+    text it marks as input apart from its template's text
     (--no-chat-input-special): /apply-template gives the prompt as one flat
     string, so tokenizing it again would differ by construction wherever the
-    server kept a special spelling as text.
+    server kept a special spelling as text, and wherever tokens would merge
+    across the edge of the marked text.
     """
 
     def __init__(

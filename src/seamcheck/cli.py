@@ -858,9 +858,10 @@ def cmd_lab(args: argparse.Namespace) -> int:
             server.slot_dir,
             prompts_dir=server.prompts_dir,
             generation_limit=args.generation_limit,
-            # The server tokenizes a request's string values apart from its template;
-            # /apply-template cannot show that, so the render check would differ by
-            # construction.
+            # The server tokenizes the text it marks as input apart from its template's
+            # text; /apply-template cannot show that, so the render check would differ by
+            # construction wherever the server keeps a spelling as text or tokens would
+            # merge across that edge.
             render_check=chat_input_special,
         )
         result = run_probe(
@@ -1374,11 +1375,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--no-chat-input-special",
         action="store_true",
-        help="start llama-server with --no-chat-input-special, which tokenizes the string "
-        "values of chat requests with special-token parsing off (experimental upstream; object "
-        "keys are not marked, and user-defined tokens still match; a build without the option "
-        "refuses to start); the record's engine mode says so, and the render cross-check is "
-        "skipped",
+        help="start llama-server with --no-chat-input-special, which marks the string values "
+        "of chat requests as input and tokenizes what keeps that mark through the template "
+        "with special-token parsing off (experimental upstream; object keys are not marked, "
+        "and user-defined tokens still match; a build without the option refuses to start); "
+        "the record's engine mode says so, and the render cross-check is skipped",
     )
     p.set_defaults(func=cmd_lab)
 

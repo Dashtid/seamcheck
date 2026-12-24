@@ -14,10 +14,12 @@ it is stopped by hand; the next lab run refuses the busy port rather than
 probing a server it did not start.
 
 Asked to, the server starts with --no-chat-input-special: llama-server then
-marks the string values of a chat request as input and tokenizes what it
-marked with special-token parsing off, and its template's own text as before.
-It never marks an object key, and with parsing off llama.cpp's tokenizer still
-matches user-defined tokens. A build without that option refuses to start.
+marks the string values of a chat request as input, tokenizes what keeps that
+mark through the template with special-token parsing off, and tokenizes the
+template's own text with it on, as before, but apart from the marked text, so
+no token spans the edge between the two. It never marks an object key, and
+with parsing off llama.cpp's tokenizer still matches user-defined tokens. A
+build without that option refuses to start.
 """
 
 from __future__ import annotations
@@ -36,9 +38,10 @@ from .probe import SLOT_FILE
 
 HOST = "127.0.0.1"
 _DROPPED_ENV_PREFIXES = ("LLAMA_", "GGML_", "HF_", "HUGGING_FACE_")
-# llama-server's option that tokenizes the string values of chat requests with
-# special-token parsing off (llama.cpp PR 32033, merged 12 December 2026), and a
-# record's engine mode for a run started with it.
+# llama-server's option that marks the string values of chat requests as input
+# and tokenizes what keeps that mark through the template with special-token
+# parsing off (llama.cpp PR 32033, merged 12 December 2026), and a record's
+# engine mode for a run started with it.
 NO_CHAT_INPUT_SPECIAL = "--no-chat-input-special"
 NO_CHAT_INPUT_SPECIAL_MODE = "no-chat-input-special"
 
