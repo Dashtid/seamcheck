@@ -20,7 +20,16 @@ import pytest
 
 from seamcheck import __version__, cli, disclosure, ollama_lab
 from seamcheck.backend import APPLY_TEMPLATE, COUNT, CROSS_CHECKS, REPLAY, SKIPPED_NO_COUNT, Sent
-from seamcheck.channels import CHANNEL_IDS, CHANNELS, KEY_STRING, VALUE
+from seamcheck.channels import (
+    CHANNEL_IDS,
+    CHANNELS,
+    CHAT,
+    KEY_STRING,
+    MESSAGES,
+    OAI_COMPLETIONS,
+    RESPONSES,
+    VALUE,
+)
 from seamcheck.client import Client
 from seamcheck.gate import (
     CLEAN,
@@ -47,7 +56,15 @@ from seamcheck.labels import (
     label_for,
 )
 from seamcheck.markers import NEGATIVE_CONTROL, control_marker
-from seamcheck.ollama_channels import OLLAMA_CHANNELS, json_escaped_channels
+from seamcheck.ollama_channels import (
+    API_CHAT,
+    API_GENERATE,
+    OLLAMA_CHANNEL_IDS,
+    OLLAMA_CHANNELS,
+    QWEN3_LIBRARY_TEMPLATE_SHA256,
+    finish,
+    json_escaped_channels,
+)
 from seamcheck.ollama_lab import (
     CHAT_INPUT_SPECIAL_ENV,
     CHAT_INPUT_SPECIAL_FLAGS,
@@ -73,11 +90,13 @@ from seamcheck.probe import (
     SWAP_SANITIZED,
     TEXT,
     VERDICTS,
+    diff_region,
     not_served,
     rebuild_probe_tokens,
+    specials_moved,
     tokens_sha256,
 )
-from seamcheck.report import compare, overall, table
+from seamcheck.report import compare, overall, record_label, table
 from seamcheck.vllm_backend import RenderBackend
 from seamcheck.vllm_channels import RENDER_CHANNELS
 
@@ -708,6 +727,43 @@ def check_prompt_ids(record):
 @pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
 def test_every_probe_token_list_rebuilds_to_its_hash(path):
     assert check_prompt_ids(_load(path)) > 0
+
+
+def check_verdict_ids(record):
+    """Assert each control-token and text verdict meets the conditions probe.judge puts on the
+    token IDs, and each injected count is the one the IDs give.
+
+    The IDs judged special here are the spellings' and the held-back tokens': a text verdict
+    needs no special ID moved, so none of these may move either.
+    """
+    known = frozenset(
+        x["id"] for x in record["literals"] + record["held_back"] if x.get("id") is not None
+    )
+    for channel in record["channels"]:
+        control = channel["control"].get("tokens")
+        if not control:
+            continue
+        for probe in channel["probes"]:
+            verdict = probe.get("verdict_before_drift", probe["verdict"])
+            if verdict not in (CONTROL_TOKEN, TEXT) or probe.get("id") is None:
+                continue
+            if "probe_ids" not in probe or probe.get("window_truncated"):
+                continue
+            tokens = rebuild_probe_tokens(control, probe)
+            prefix, end, _ = diff_region(tokens, control)
+            injected = tokens.count(probe["id"]) - control.count(probe["id"])
+            inside = probe["id"] in tokens[prefix:end]
+            where = (channel["id"], probe["literal"])
+            assert probe["injected"] == injected, where
+            if verdict == CONTROL_TOKEN:
+                assert injected > 0 and inside, where
+            else:
+                assert not inside and not specials_moved(tokens, control, known), where
+
+
+@pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
+def test_every_verdict_follows_from_its_token_ids(path):
+    check_verdict_ids(_load(path))
 
 
 @pytest.mark.parametrize("path", RECORDS, ids=[p.name for p in RECORDS])
@@ -1410,12 +1466,13 @@ def _verdicts(record):
     }
 
 
-def _rendered_chat_channels(record):
-    """The chat APIs' channels whose field the template renders."""
+def _rendered_chat_channels(record, apis=CHAT_APIS):
+    """The channels of the chat `apis` whose field the template renders: llama-server's by
+    default."""
     return [
         channel
         for channel in record["channels"]
-        if channel["endpoint"] in CHAT_APIS
+        if channel["endpoint"] in apis
         and any(probe["verdict"] != NOT_RENDERED for probe in channel["probes"])
     ]
 
@@ -1824,12 +1881,14 @@ def test_readme_states_the_b13368_records_counts():
 
 
 def test_readme_names_the_release_state():
-    # Status and the install line: main is ahead of the latest release.
+    # Status and the install line: main is ahead of the latest release, and holds ollama-lab's
+    # option, which no release does.
     readme = _readme_folded()
     latest = "0.4.0"
     assert f"{__version__} on main, unreleased; {latest} is the latest release." in readme
     assert (
         f"`pip install git+https://github.com/Dashtid/seamcheck@v{latest}`. "
+        f"`ollama-lab {NO_CHAT_INPUT_SPECIAL}` is on main only: no release holds it yet. "
         "Each command is one line, for any shell."
     ) in readme
 
@@ -2279,15 +2338,15 @@ def test_readme_states_the_object_key_records_counts():
     assert raw.count(heading) == raw.count(f"\n\n{heading}\n\n") == 1
     section = raw.split(f"\n\n{heading}\n\n")[1].split("\n\n## ", 1)[0]
     assert " ".join(section.split()) == " ".join(" ".join(paragraphs).split())
-    # Lines outside the section. The intro's last sentence, after the sixth result's, ends its
-    # paragraph; its example is the three tool calls' arguments, whose one value is the number
-    # above.
+    # Lines outside the section. The intro's sentence, after the sixth result's (the eighth
+    # result's follows it: test_readme_states_the_eighth_records_counts); its example is the
+    # three tool calls' arguments, whose one value is the number above.
     assert {json.dumps(value) for c in calls for value in holders[c].values()} == {number}
     assert (
         "such as Qwen3's `<think>` and `<tool_call>`. The seventh shows that with that option, a "
         "special-token spelling used as a JSON object key still arrives as its ID when the "
         "template prints it inside JSON that holds no string value, such as tool-call arguments "
-        "whose values are all numbers. ## How it works"
+        "whose values are all numbers."
     ) in readme
     # The sixth result's list of what it does not cover, whose channels held no key.
     assert _key_channels(sixth) == []
@@ -2295,6 +2354,481 @@ def test_readme_states_the_object_key_records_counts():
         "This result's channels sent the marker in string values only; the seventh result "
         "measures keys."
     ) in readme
+
+
+# The eighth result: Ollama 0.40.25 with the second result's model file and Go template, in both
+# modes with Ollama's defaults, and in native mode with llama-server's --no-chat-input-special,
+# which the variable in Ollama's environment turns on in its runner. The README compares the
+# three side by side, each under its own heading, its mode.
+EIGHTH = {
+    NATIVE: _RESULTS / "2026-12-24-ollama-0.40.25-qwen3-0.6b-q8_0-native.json",
+    GO_TEMPLATE: _RESULTS / "2026-12-24-ollama-0.40.25-qwen3-0.6b-q8_0-go-template.json",
+    NATIVE_NO_CHAT_INPUT_SPECIAL: _RESULTS
+    / "2026-12-24-ollama-0.40.25-qwen3-0.6b-q8_0-native-no-chat-input-special.json",
+}
+# Each run with defaults' counterpart: the second result's record of its mode.
+EIGHTH_BEFORE = {NATIVE: OLLAMA_PAIR[0], GO_TEMPLATE: OLLAMA_PAIR[1]}
+# The commit whose sources made the three records, as the README names it.
+EIGHTH_SOURCE_COMMIT = "e79ba17"
+# The build the records' runner reports: llama.cpp b13494's commit, as build 1 because Ollama
+# fetches the tag shallowly.
+EIGHTH_BUILD_INFO = "b1-22089e2be"
+# Ollama's chat APIs, in the README's order: its own, and the OpenAI and Anthropic compatible
+# ones, whose fields reach the prompt through the model's template.
+OLLAMA_CHAT_APIS = (API_CHAT, CHAT, RESPONSES, MESSAGES)
+
+
+def _not_rendered(record):
+    """The ids of the record's channels whose field never reaches the prompt."""
+    return [
+        channel["id"]
+        for channel in record["channels"]
+        if all(probe["verdict"] == NOT_RENDERED for probe in channel["probes"])
+    ]
+
+
+def _altered(record):
+    """(channel id, spelling) of each probe whose prompt the template changed around it."""
+    return [
+        (channel["id"], probe["literal"])
+        for channel in record["channels"]
+        for probe in channel["probes"]
+        if probe["verdict"] == ALTERED
+    ]
+
+
+def test_the_eighth_records_are_committed():
+    assert set(EIGHTH.values()) <= set(RECORDS)
+    records = {mode: _load(path) for mode, path in EIGHTH.items()}
+    assert list(records) == [NATIVE, GO_TEMPLATE, NATIVE_NO_CHAT_INPUT_SPECIAL]
+    second = _load(OLLAMA_PAIR[0])
+    for mode, record in records.items():
+        engine = record["engine"]
+        assert (engine["name"], engine["started_by"], engine["version"], engine["mode"]) == (
+            OLLAMA,
+            "seamcheck ollama-lab",
+            "0.40.25",
+            mode,
+        )
+        assert engine["runner"]["build_info"] == EIGHTH_BUILD_INFO, mode
+        # The second result's model file, spellings, held-back tokens and tokenizer rows, over
+        # every channel of Ollama's table.
+        for key in ("model", "literals", "held_back", "tokenizer"):
+            assert record[key] == second[key], (mode, key)
+        assert tuple(channel["id"] for channel in record["channels"]) == OLLAMA_CHANNEL_IDS, mode
+        assert record["tool"]["version"] == "0.5.0.dev0", mode
+        assert record["disclosure"]["state"] == disclosure.NONE, mode
+        # The README's How sure paragraph rests on the slot walk's premises.
+        assert walk_premises_missing(record) is None, mode
+    # One environment for all three but the variable, which the run with the option alone
+    # holds; that run's runner starts with native mode's command line, and only the go-template
+    # runner runs without Jinja: its command line is native mode's and the three arguments that
+    # turn Jinja off, which point 4 names.
+    native, go_template, option = (record["engine"] for record in records.values())
+    assert go_template["env"] == native["env"]
+    assert CHAT_INPUT_SPECIAL_ENV not in native["env"]
+    assert option["env"] == {**native["env"], CHAT_INPUT_SPECIAL_ENV: "0"}
+    assert option["runner"]["args"] == native["runner"]["args"]
+    for mode, record in records.items():
+        no_jinja = "--no-jinja" in record["engine"]["runner"]["args"]
+        assert no_jinja is (mode == GO_TEMPLATE), mode
+    args = go_template["runner"]["args"]
+    at = args.index("--no-jinja")
+    assert args[:at] + args[at + 3 :] == native["runner"]["args"]
+    # The go-template run's Go template is the library model's, as in the second result.
+    assert go_template["template_sha256"] == QWEN3_LIBRARY_TEMPLATE_SHA256
+    assert _load(OLLAMA_PAIR[1])["engine"]["template_sha256"] == QWEN3_LIBRARY_TEMPLATE_SHA256
+
+
+@pytest.mark.parametrize("mode", [NATIVE, GO_TEMPLATE])
+def test_the_eighth_defaults_repeat_the_second_result(mode):
+    # The verdict, shape and injected IDs of every probe.
+    assert _verdicts(_load(EIGHTH[mode])) == _verdicts(_load(EIGHTH_BEFORE[mode]))
+
+
+def test_the_eighth_option_record_follows_the_option():
+    record = _load(EIGHTH[NATIVE_NO_CHAT_INPUT_SPECIAL])
+    native = _load(EIGHTH[NATIVE])
+    spellings, user_defined = _spellings(record), _user_defined(record)
+    assert len(user_defined) == 6
+    # The same fields reach the prompt as in native mode, and the template drops </think> from
+    # the same earlier assistant turns.
+    assert _not_rendered(record) == _not_rendered(native)
+    assert _altered(record) == _altered(native)
+    assert {spelling for _, spelling in _altered(record)} == {"</think>"}
+    # Every field Ollama's chat APIs put into the prompt takes the control spellings as text, as
+    # sent, and the user-defined ones as IDs, but where the template drops one; the tool
+    # search's output, which Go's encoder escapes before any template sees it, takes every
+    # spelling as escaped text.
+    [escaped] = json_escaped_channels(NATIVE)
+    chat = _rendered_chat_channels(record, OLLAMA_CHAT_APIS)
+    assert escaped in {channel["id"] for channel in chat}
+    expected = {text: CONTROL_TOKEN if text in user_defined else TEXT for text in spellings}
+    for channel in chat:
+        where = channel["id"]
+        verdicts = _spelling_verdicts(channel)
+        if where == escaped:
+            assert set(verdicts.values()) == {TEXT}, where
+            assert {probe["spelling"] for probe in channel["probes"]} == {JSON_ESCAPED}, where
+            continue
+        altered = {text for text, verdict in verdicts.items() if verdict == ALTERED}
+        assert altered <= user_defined, where
+        assert verdicts == {**expected, **dict.fromkeys(altered, ALTERED)}, where
+        for probe in channel["probes"]:
+            if probe["verdict"] == TEXT:
+                assert probe["spelling"] == RAW, (where, probe["literal"])
+    # /api/generate and /v1/completions take every spelling as IDs, raw prompt API or not.
+    every = dict.fromkeys(spellings, CONTROL_TOKEN)
+    others = [c for c in record["channels"] if c["endpoint"] in (API_GENERATE, OAI_COMPLETIONS)]
+    assert len(others) == 5
+    for channel in others:
+        assert _spelling_verdicts(channel) == every, channel["id"]
+    # Those, the chat APIs' and the fields that never reach the prompt are all the channels.
+    found = [channel["id"] for channel in chat + others] + _not_rendered(record)
+    assert sorted(found) == sorted(OLLAMA_CHANNEL_IDS)
+
+
+def test_readme_compares_the_eighth_records():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    records = [_load(path) for path in EIGHTH.values()]
+    # Each column is headed by its record's own label, its mode.
+    assert [record_label(record) for record in records] == list(EIGHTH)
+    # The whole table, between its paragraphs: no row before or after.
+    assert f"\n\n{compare(records, markdown=True)}\n\nWhat the table says:\n" in readme
+
+
+def test_the_eighth_records_come_from_the_commit_the_readme_names():
+    records = [_load(path) for path in EIGHTH.values()]
+    [version] = {record["tool"]["version"] for record in records}
+    # The sentence needs no git, so a shallow checkout such as the CI's checks it too.
+    assert (
+        f"All three records' `tool.source_sha256` is that of commit `{EIGHTH_SOURCE_COMMIT}`, "
+        f"which added `{NO_CHAT_INPUT_SPECIAL}` to `ollama-lab`, and `tool.version` reads "
+        f"{version}."
+    ) in _readme_folded()
+    digest = _source_sha256(EIGHTH_SOURCE_COMMIT)
+    assert {record["tool"]["source_sha256"] for record in records} == {digest}
+    # The commit added the option to ollama-lab: its parent's lab names neither the variable nor
+    # the warning a run with the option waits for.
+    lab = "src/seamcheck/ollama_lab.py"
+    parent = f"{EIGHTH_SOURCE_COMMIT}^"
+    after = _git_read(EIGHTH_SOURCE_COMMIT, "show", f"{EIGHTH_SOURCE_COMMIT}:{lab}")
+    before = _git_read(parent, "show", f"{parent}:{lab}")
+    for text in (CHAT_INPUT_SPECIAL_ENV, ollama_lab.OPTION_WARNING):
+        assert text.encode() in after, text
+        assert text.encode() not in before, text
+
+
+def test_readme_states_the_eighth_records_counts():
+    readme = _readme_folded()
+    records = {mode: _load(path) for mode, path in EIGHTH.items()}
+    native, go_template, option = records.values()
+    # The section's text in its order. Each paragraph is pinned where its facts are checked, and
+    # at the end the section must hold these and nothing else.
+    paragraphs = []
+
+    def pin(paragraph):
+        """Assert the README holds `paragraph`, and keep it as the section's next."""
+        assert paragraph in readme
+        paragraphs.append(paragraph)
+
+    # The records, the release and its runner, and the second result's model file, Go template,
+    # spellings and held-back tokens (test_the_eighth_records_are_committed). The release's
+    # digest and commit and the runner's tag are read from Ollama's release and source.
+    links = [f"[results/{path.name}](results/{path.name})" for path in EIGHTH.values()]
+    [version] = {record["engine"]["version"] for record in records.values()}
+    [build_info] = {record["engine"]["runner"]["build_info"] for record in records.values()}
+    [started_by] = {record["engine"]["started_by"] for record in records.values()}
+    [before] = {_load(path)["engine"]["version"] for path in OLLAMA_PAIR}
+    spellings = len(_spellings(option))
+    assert len(option["held_back"]) == 5
+    variable = f"{CHAT_INPUT_SPECIAL_ENV}=0"
+    pin(
+        f"Records: {', '.join(links[:-1])} and {links[-1]}. Engine: stock Ollama v{version}, the "
+        "`ollama-windows-amd64.zip` release (SHA-256 "
+        "`200af8fb0c11526e1f35fff6302edd18908e571da77d30a228eeed49a73b0ec1`, Ollama commit "
+        "`8a71c43`), CPU files only. Its runner is llama.cpp b13494 (commit "
+        f"`{build_info.split('-')[1]}`), built with the same compatibility hooks as {before}'s, "
+        f"and reports build `{build_info}`. The runs use the second result's model file, Go "
+        f"template, {spellings} spellings and five held-back vision and video tokens. "
+        f"`{started_by}` ran each in an `ollama serve` process of its own: native and go-template "
+        f"mode with Ollama's defaults, and native mode with `{variable}` in Ollama's environment."
+    )
+    # Why the variable. Ollama's and llama.cpp's source lines are read from their source, and
+    # point 4 holds the models it keeps from loading; the option's warning is the one ollama-lab
+    # waits for.
+    assert ollama_lab.OPTION_WARNING == (
+        f"{NO_CHAT_INPUT_SPECIAL} is experimental and not a security feature"
+    )
+    pin(
+        f"Ollama has no setting for llama-server's `{NO_CHAT_INPUT_SPECIAL}`. It passes its own "
+        f"environment to every runner it starts (`llm/llama_server.go`:599 at v{version}), and "
+        f"llama.cpp reads the option from `{CHAT_INPUT_SPECIAL_ENV}` (`common/arg.cpp`:3967 at "
+        f"b13494). So `{variable}` in the environment of `ollama serve` turns the option on for "
+        "every model that process runs in native mode. It also keeps every model that Ollama "
+        "renders itself from loading (point 4). The option is experimental, and its own warning "
+        "says it is not a security feature."
+    )
+    # Then the table and the line before its points (test_readme_compares_the_eighth_records).
+    paragraphs.extend([compare(list(records.values()), markdown=True), "What the table says:"])
+    # Point 1: test_the_eighth_defaults_repeat_the_second_result. The pull request and the
+    # issue are read from Ollama's source and tracker; the second result's point 1 names the
+    # issue.
+    second_result = readme.split("What the table says: 1. 46 of the 76 channels", 1)[1]
+    point_1 = second_result.split(" 2. `api.generate.raw`", 1)[0]
+    assert "Ollama issue 15931 (open on 5 December 2026) reports the same" in point_1
+    pin(
+        "1. With Ollama's defaults, every probe gets the second result's verdict in both modes. "
+        "Ollama pull request 20661, merged on 19 December 2026, changes neither mode for Qwen3: "
+        "by its source, it tokenizes message text apart from the template's text only for a "
+        "model whose built-in renderer marks that text (`server/prompt.go`:138-140 at "
+        f"v{version}). Ollama issue 15931 (point 1 of the second result) is still open on 24 "
+        "December 2026, and these runs still show what it reports."
+    )
+    # Point 2: test_the_eighth_option_record_follows_the_option, counted. The tool search's
+    # output was escaped text with defaults too.
+    chat = _rendered_chat_channels(option, OLLAMA_CHAT_APIS)
+    assert {channel["endpoint"] for channel in chat} == set(OLLAMA_CHAT_APIS)
+    user_defined = _user_defined(option)
+    [escaped] = json_escaped_channels(NATIVE)
+    altered = _altered(option)
+    assert len(altered) == 6
+    assert {channel_id for channel_id, _ in altered} < {channel["id"] for channel in chat}
+    [before_escaped] = [c for c in native["channels"] if c["id"] == escaped]
+    assert set(_spelling_verdicts(before_escaped).values()) == {TEXT}
+    assert {probe["spelling"] for probe in before_escaped["probes"]} == {JSON_ESCAPED}
+    listed = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>"]
+    listed.append("</tool_response>")
+    assert set(listed) == user_defined
+    tags = ", ".join(f"`{text}`" for text in listed)
+    apis = [f"`{api}`" for api in OLLAMA_CHAT_APIS]
+    pin(
+        f"2. With the variable, Qwen3's {spellings - len(user_defined)} control spellings arrive "
+        f"as text in all {len(chat)} fields that Ollama's four chat APIs ({', '.join(apis[:-1])} "
+        f"and {apis[-1]}) put into the prompt. In {len(chat) - 1} of them that text is the "
+        "spelling as sent. As on llama-server in the sixth result, Qwen3's six user-defined tags "
+        f"({tags}) still arrive as IDs in those {len(chat) - 1}. The exception is `</think>` in "
+        "the six `altered` rows: there the template drops it from an earlier assistant turn, as "
+        f"it does with defaults. The {len(chat)}th, `{escaped}`, takes every spelling as escaped "
+        "text, as with defaults."
+    )
+    # Point 3: every field of /api/generate and /v1/completions takes every spelling as IDs
+    # (test_the_eighth_option_record_follows_the_option); three are not raw prompt APIs.
+    wrapped = [
+        channel["id"]
+        for channel in option["channels"]
+        if channel["endpoint"] in (API_GENERATE, OAI_COMPLETIONS) and not channel["raw_prompt"]
+    ]
+    assert len(wrapped) == 3
+    pin(
+        f"3. With the variable, `{API_GENERATE}` and `{OAI_COMPLETIONS}` keep all {spellings} "
+        "spellings as IDs, also in the three fields that are not raw prompt APIs, which Ollama "
+        f"wraps in the model's template: `{wrapped[0]}`, `{wrapped[1]}` and `{wrapped[2]}`. "
+        "Ollama renders them through the runner's `/apply-template` and posts the string to its "
+        "`/completion`, which the option does not cover."
+    )
+    # Point 4: the go-template runner's command line is on record, and ollama-lab refuses the
+    # option in that mode. The runner's refusal and the failed load were seen once, and no
+    # record holds them.
+    args = go_template["engine"]["runner"]["args"]
+    at = args.index("--no-jinja")
+    assert args[at : at + 3] == ["--no-jinja", "--chat-template", "chatml"]
+    with pytest.raises(ValueError, match="--no-jinja"):
+        ollama_lab.record_mode(GO_TEMPLATE, chat_input_special=False)
+    assert ollama_lab.OPTION_REFUSED == f"{NO_CHAT_INPUT_SPECIAL} is not compatible with --no-jinja"
+    pin(
+        "4. Go-template mode cannot run with the variable. Ollama starts that runner with "
+        f"`{' '.join(args[at : at + 3])}`, and llama-server refuses `--no-jinja` together with "
+        f'the option. As observed once, the runner logs "{ollama_lab.OPTION_REFUSED}" and exits. '
+        f'The load fails with HTTP 500 from `{API_GENERATE}` and the error "llama-server process '
+        'has terminated: exit status 1". Ollama does not retry, and `ollama serve` keeps running. '
+        "By source (`server/routes.go`:3021-3032 and `llm/llama_server.go`:947-955 at "
+        f"v{version}), every model Ollama renders itself (a built-in renderer or parser, a "
+        "Harmony template or a Go template) starts its runner that way. `ollama-lab` refuses "
+        "this combination up front."
+    )
+    # Point 5: check fails all three records; with the variable, on the chat fields that take
+    # the user-defined tags as IDs, and with every spelling on the three wrapped fields.
+    for path in EIGHTH.values():
+        _, loaded = load_record(path)
+        assert evaluate(loaded, f"results/{path.name}").outcome == FINDINGS, path.name
+    _, loaded = load_record(EIGHTH[NATIVE_NO_CHAT_INPUT_SPECIAL])
+    findings = evaluate(loaded, "eighth").findings
+    full = [channel.id for channel in findings if not channel.partial]
+    partial = [channel for channel in findings if channel.partial]
+    assert full == wrapped
+    assert {channel.id for channel in partial} == {c["id"] for c in chat} - {escaped}
+    assert {text for channel in partial for text, _ in channel.as_ids} == user_defined
+    pin(
+        f"5. `check` fails all three records. With the variable it still fails on {len(findings)} "
+        f"channels: {len(partial)} on the user-defined tags and {len(full)} with every spelling."
+    )
+    # How sure: clean swaps, stable controls, every token list rebuilt, one runner start per run
+    # and the slot walk in all three; the runs with defaults cross-checked on every templated
+    # channel, and the run with the variable on none, its verdicts resting on the slot file.
+    counts = []
+    for mode, record in records.items():
+        probes = [probe for channel in record["channels"] for probe in channel["probes"]]
+        as_ids = [probe for probe in probes if probe["verdict"] == CONTROL_TOKEN]
+        as_text = [probe for probe in probes if probe["verdict"] == TEXT]
+        assert {probe["shape"] for probe in as_ids + as_text} == {"swap"}, mode
+        assert all(c["control"]["repeat_same"] is True for c in record["channels"]), mode
+        assert check_prompt_ids(record) == len(probes), mode
+        assert record["engine"]["runner_starts"] == 1, mode
+        assert check_slot_walk(record) > 0, mode
+        counts.append((len(as_ids), len(as_text), len(probes)))
+    (native_ids, native_text, _), (go_ids, go_text, _), (option_ids, option_text, _) = counts
+    rebuilt = sum(total for _, _, total in counts)
+    # The channels of the three APIs that answer _debug_render_only, all but one templated.
+    answering = [c for c in OLLAMA_CHANNELS if c.endpoint in (API_CHAT, API_GENERATE, CHAT)]
+    templated = [channel.id for channel in answering if channel.templated_chat]
+    unchecked = [channel.id for channel in answering if not channel.templated_chat]
+    assert unchecked == ["api.generate.raw"]
+    assert set(templated) == OLLAMA_TEMPLATED_CHAT
+    checked = set()
+    for record in (native, go_template):
+        controls = [c["control"] for c in record["channels"] if "cross_check" in c["control"]]
+        probes = [p for c in record["channels"] for p in c["probes"] if "cross_check" in p]
+        assert {entry["cross_check"] for entry in controls + probes} == {"match"}
+        with_one = {c["id"] for c in record["channels"] if "cross_check" in c["control"]}
+        assert with_one == set(templated)
+        checked.add((len(controls), len(probes)))
+    [(controls_checked, probes_checked)] = checked
+    assert prompt_source(option) == FROM_SLOT_FILE
+    assert option["engine"]["prompt_ids"]["cross_check"] == {}
+    assert not any(
+        "cross_check" in entry
+        for channel in option["channels"]
+        for entry in (channel["control"], *channel["probes"])
+    )
+    # The tools half of the sixth result's reason, on those three APIs: with the variable, the
+    # controls that differ from native mode's are those of the requests that carry tools, and
+    # every request there that carries a tool call carries tools too.
+    native_controls, option_controls = (
+        {channel["id"]: channel["control"]["tokens"] for channel in record["channels"]}
+        for record in (native, option)
+    )
+    bodies = {channel.id: channel.build(NEGATIVE_CONTROL) for channel in answering}
+    differ = {cid for cid in bodies if native_controls[cid] != option_controls[cid]}
+    with_tools = {cid for cid, body in bodies.items() if "tools" in body}
+    with_calls = {
+        cid
+        for cid, body in bodies.items()
+        if any("tool_calls" in message for message in body.get("messages", ()))
+    }
+    assert differ == with_tools
+    assert with_calls <= with_tools
+    [tool_version] = {record["tool"]["version"] for record in records.values()}
+    pin(
+        "How sure: in all three runs every `control-token` and `text` verdict is a clean swap "
+        f"({native_ids:,} and {native_text:,} in native mode, {go_ids:,} and {go_text:,} in "
+        f"go-template mode, {option_ids:,} and {option_text:,} with the variable); every "
+        "channel's control tokenized identically before and after its probes; every probe's "
+        f"full token list, all {rebuilt:,}, rebuilds from the record to its recorded SHA-256; "
+        "Ollama started its runner once per run; and every request's cached-prompt count is "
+        "exactly the prefix it shares with the previous request (all but one token when the two "
+        "prompts are identical), so the slot never held a stale prompt. In both runs with "
+        f"defaults, {len(templated)} of the {len(answering)} channels on `{API_CHAT}`, "
+        f"`{API_GENERATE}` and `{CHAT}` (all but the raw `{unchecked[0]}`) were cross-checked "
+        f"through `_debug_render_only`, and all {controls_checked} controls and {probes_checked} "
+        "probes matched in each run. The run with the variable has no cross-check, for the sixth "
+        "result's reason: `_debug_render_only` returns the prompt as one string, so tokenizing "
+        "that again would differ by construction wherever the runner kept a spelling as text, "
+        "and in every request that carries tools or a tool call. Its verdicts rest on the slot "
+        "file alone. `ollama-lab` probed that run only after its runner had logged the option's "
+        "warning, and each run with defaults only after its runner had started without logging "
+        "it. All three records' `tool.source_sha256` is that of commit "
+        f"`{EIGHTH_SOURCE_COMMIT}`, which added `{NO_CHAT_INPUT_SPECIAL}` to `ollama-lab`, and "
+        f"`tool.version` reads {tool_version}."
+    )
+    # What the result does not cover. Every Ollama channel puts the marker in a string value,
+    # and no request, as Ollama gets it, sets think or a compatible API's switch Ollama reads as
+    # think. The other builds, and the routes Ollama serves, are read from Ollama's and
+    # llama.cpp's source; no channel sends to the routes named.
+    assert {channel.placement for channel in OLLAMA_CHANNELS} == {VALUE}
+    switches = {"think", "reasoning_effort", "reasoning", "thinking", "output_config"}
+    assert not any(
+        switches & set(finish(channel.endpoint, channel.build(NEGATIVE_CONTROL), "m", 1))
+        for channel in OLLAMA_CHANNELS
+    )
+    assert not {"/v1/responses/compact", "/api/embed", "/api/embeddings", "/v1/embeddings"} & {
+        channel.endpoint for channel in OLLAMA_CHANNELS
+    }
+    pin(
+        "This result does not cover: - Other models; models that name one of Ollama's built-in "
+        "renderers or parsers, which the lab refuses; and the library model's own weights (see "
+        "the second result). - Object keys: every Ollama channel puts the marker in a string "
+        "value. - `think=false`, or any request that sets `think`. - Other builds. Ollama "
+        "v0.40.26-rc1, a release candidate, ships llama.cpp b13665, which brings a new regex "
+        "engine for the tokenizer's pre-tokenizer (commit `af0cdb0a1`) and tool hints in the "
+        "prompt (commit `2bd161d32`). - GPU builds and platforms other than Windows. - Routes "
+        "seamcheck does not probe, such as `/v1/responses/compact` and the embedding routes."
+    )
+    # The section holds those paragraphs and the table alone, in order, under its heading, which
+    # names the release and the variable and stands once, between blank lines: no sentence or
+    # paragraph added anywhere in the section passes.
+    raw = (ROOT / "README.md").read_text(encoding="utf-8")
+    heading = f"## Eighth result: Ollama {version} with defaults and with `{variable}`"
+    assert raw.count(heading) == raw.count(f"\n\n{heading}\n\n") == 1
+    section = raw.split(f"\n\n{heading}\n\n")[1].split("\n\n## ", 1)[0]
+    assert " ".join(section.split()) == " ".join(" ".join(paragraphs).split())
+    # Lines outside the section. The intro's last sentence, after the seventh result's, ends its
+    # paragraph.
+    assert (
+        "whose values are all numbers. The eighth turns that option on for Ollama "
+        f"{version} through the environment variable `{variable}`: user-defined tokens still "
+        f"arrive as their IDs, and Ollama's `{API_GENERATE}` and `{OAI_COMPLETIONS}` are not "
+        "covered at all. ## How it works"
+    ) in readme
+    # How it works: a run of ollama-lab with the option is not cross-checked either.
+    assert (
+        "rest on the slot file alone. An Ollama that "
+        f"`seamcheck ollama-lab {NO_CHAT_INPUT_SPECIAL}` starts is not cross-checked either: its "
+        "runner runs with the same option."
+    ) in readme
+    # Usage: the heading sentence; the examples, which run the measured release, the option's
+    # third; and the environment paragraph.
+    assert (
+        f"headed by its Ollama mode (as in `{NATIVE_NO_CHAT_INPUT_SPECIAL}` for an `ollama-lab` "
+        "run with that option), its llama-server build (followed by "
+        f"`{NO_CHAT_INPUT_SPECIAL_MODE}` for a `lab` run with that option)"
+    ) in readme
+    assert (
+        "(both are described under the second result). The third command below runs native "
+        f"mode with llama-server's `{NO_CHAT_INPUT_SPECIAL}` (the eighth result):"
+    ) in readme
+    examples = [
+        cli.build_parser().parse_args(line.split()[1:])
+        for line in raw.splitlines()
+        if line.startswith("seamcheck ollama-lab ")
+    ]
+    assert [(args.mode, args.no_chat_input_special) for args in examples] == [
+        (NATIVE, False),
+        (GO_TEMPLATE, False),
+        (NATIVE, True),
+    ]
+    assert {Path(args.ollama).parent.name for args in examples} == {f"ollama-{version}"}
+    assert {Path(args.model).name for args in examples} == {option["model"]["file"]}
+    # Each example writes a record and a work directory of its own, and the summary line
+    # compares the three records in their order.
+    outs = [args.out for args in examples]
+    assert len(set(outs)) == len({args.work_dir for args in examples}) == len(examples)
+    assert f"seamcheck summary {' '.join(outs)} --markdown" in raw.splitlines()
+    assert (
+        f"With `{NO_CHAT_INPUT_SPECIAL}`, in native mode only, the environment also holds "
+        f"`{variable}`, which Ollama passes to its runner. A runner build that lacks the option "
+        "ignores the variable and says nothing, so the run stops unless the runner's own output "
+        f"in Ollama's log shows the option's warning. A run without `{NO_CHAT_INPUT_SPECIAL}` "
+        "stops if that warning appears. In go-template mode the option is refused before "
+        "anything starts: Ollama starts that runner with `--no-jinja`, which llama-server "
+        "refuses together with the option."
+    ) in readme
+    # Status: every Ollama release the records ran.
+    releases = sorted(
+        {_load(path)["engine"]["version"] for path in OLLAMA_RECORDS},
+        key=lambda release: tuple(int(part) for part in release.split(".")),
+    )
+    assert f"Ollama {' and '.join(releases)}, transformers" in readme
 
 
 def _tracked_text_files():
@@ -2449,6 +2983,7 @@ def test_a_new_record_meets_every_rule_a_committed_one_does(tmp_path, kind):
     check_negative_control(record)
     check_chat_input_special(record)
     check_spelling(record)
+    check_verdict_ids(record)
     if _is_ollama(record):
         check_ollama_record(record)
     assert record["summary"] == overall(record["channels"])

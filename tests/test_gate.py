@@ -6,9 +6,9 @@ from collections import Counter
 
 import pytest
 from _build import FakeServer
-from test_results import FIRST, OLLAMA_PAIR, ROOT, THIRD
+from test_results import EIGHTH, FIRST, OLLAMA_CHAT_APIS, OLLAMA_PAIR, ROOT, THIRD
 
-from seamcheck import cli
+from seamcheck import cli, ollama_lab
 from seamcheck.channels import CHANNEL_IDS, CHAT, select
 from seamcheck.disclosure import EMBARGOED, NONE, PUBLIC, REPORTED
 from seamcheck.gate import (
@@ -44,10 +44,14 @@ from seamcheck.gate import (
 from seamcheck.hf_channels import HF_CHANNEL_IDS
 from seamcheck.labels import DICT_KEY, LEAK, OUTSIDE_CONTROL_SET
 from seamcheck.markers import NEGATIVE_CONTROL, Literal
-from seamcheck.ollama_channels import OLLAMA_CHANNEL_IDS
+from seamcheck.ollama_channels import OLLAMA_CHANNEL_IDS, OLLAMA_CHANNELS
 from seamcheck.probe import ALTERED, CONTROL_TOKEN, ERROR, NOT_RENDERED, REJECTED, TEXT, Prober
 
 NATIVE, GO_TEMPLATE = OLLAMA_PAIR
+# The eighth result's records: Ollama 0.40.25 in both modes, and in native mode with the option.
+EIGHTH_NATIVE = EIGHTH[ollama_lab.NATIVE]
+EIGHTH_GO_TEMPLATE = EIGHTH[ollama_lab.GO_TEMPLATE]
+EIGHTH_OPTION = EIGHTH[ollama_lab.NATIVE_NO_CHAT_INPUT_SPECIAL]
 REFERENCE = "https://example.org/advisories/1"
 
 
@@ -794,6 +798,18 @@ def test_an_ollama_run_with_the_option_is_labelled_by_its_mode():
     )
 
 
+def test_the_eighth_records_are_labelled_by_release_and_mode():
+    assert label(load_record(EIGHTH_NATIVE)[1]) == (
+        "Ollama 0.40.25 native, model Qwen3-0.6B-Q8_0.gguf"
+    )
+    assert label(load_record(EIGHTH_GO_TEMPLATE)[1]) == (
+        "Ollama 0.40.25 go-template, model Qwen3-0.6B-Q8_0.gguf"
+    )
+    assert label(load_record(EIGHTH_OPTION)[1]) == (
+        "Ollama 0.40.25 native no-chat-input-special, model Qwen3-0.6B-Q8_0.gguf"
+    )
+
+
 def test_a_snapshot_record_is_labelled_by_its_repo_and_revision():
     engine = {"name": "transformers", "version": "9.8.7", "mode": "sanitizer:on"}
     model = {"repo": "example/toy-chat", "revision": "0123456789abcdef0123"}
@@ -1101,6 +1117,34 @@ PARTIAL_IN_NATIVE = dict.fromkeys(
     ],
     (21, 22),
 )
+# Native mode's fields of Ollama's chat APIs that take no spelling as IDs: those that never reach
+# the prompt, and the tool search's output, which Go's encoder escapes.
+NO_IDS_IN_NATIVE_CHAT = frozenset(
+    {
+        "api.chat.assistant.thinking",
+        "api.chat.tool.name",
+        "api.chat.format",
+        "v1.chat.user.name",
+        "v1.chat.assistant.reasoning",
+        "v1.chat.assistant.reasoning_content",
+        "v1.chat.response_format.schema",
+        "v1.chat.template_kwargs.documents",
+        "v1.responses.reasoning",
+        "v1.responses.tool_search_output",
+        "v1.messages.thinking",
+        "v1.messages.document",
+    }
+)
+# With the option, every other field of those APIs takes Qwen3's six user-defined tags alone as
+# IDs, and five of them where the template drops </think>.
+PARTIAL_WITH_THE_OPTION = {
+    **{
+        channel.id: (6, 22)
+        for channel in OLLAMA_CHANNELS
+        if channel.endpoint in OLLAMA_CHAT_APIS and channel.id not in NO_IDS_IN_NATIVE_CHAT
+    },
+    **dict.fromkeys(PARTIAL_IN_NATIVE, (5, 22)),
+}
 
 
 @pytest.mark.parametrize(
@@ -1109,8 +1153,18 @@ PARTIAL_IN_NATIVE = dict.fromkeys(
         (FIRST, 44, 40, 3, 3, PARTIAL_IN_FIRST),
         (NATIVE, 74, 62, 6, 2, PARTIAL_IN_NATIVE),
         (GO_TEMPLATE, 74, 54, 0, 2, {}),
+        (EIGHTH_NATIVE, 74, 62, 6, 2, PARTIAL_IN_NATIVE),
+        (EIGHTH_GO_TEMPLATE, 74, 54, 0, 2, {}),
+        (EIGHTH_OPTION, 74, 62, 6, 2, PARTIAL_WITH_THE_OPTION),
     ],
-    ids=["llama.cpp", "ollama-native", "ollama-go-template"],
+    ids=[
+        "llama.cpp",
+        "ollama-native",
+        "ollama-go-template",
+        "ollama-0.40.25-native",
+        "ollama-0.40.25-go-template",
+        "ollama-0.40.25-native-no-chat-input-special",
+    ],
 )
 def test_the_committed_records(path, gated, findings, altered, raw, partial):
     _, record = load_record(path)
