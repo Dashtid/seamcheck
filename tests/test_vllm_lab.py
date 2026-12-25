@@ -86,6 +86,8 @@ SETUP_KEYS = [
     "lock_sha256",
 ]
 # The process that holds the server's port on Windows as WSL forwards it: none of the run's.
+# Whole runs watch the real PIDs of what they start, and Windows gives every process but the
+# idle one (0) and System (4) a multiple of 4, so this PID, no multiple of 4, is no process's.
 RELAY = 4242
 # A launch command no refused run may get to.
 NEVER = ["never-started.exe"]
@@ -637,6 +639,12 @@ def test_too_little_free_memory_on_windows_refuses_the_run():
 # --- the Windows port check -----------------------------------------------------------------
 
 FORWARDED = QUIET + _row("127.0.0.1:8791")
+
+
+def test_the_relay_has_a_pid_no_process_of_a_run_could_have():
+    # Its rows join the tables a whole run's watch reads, as _row's default PID.
+    assert RELAY % 4 != 0
+    assert _row("127.0.0.1:8791").split()[-1] == str(RELAY)
 
 
 @pytest.mark.parametrize(

@@ -428,7 +428,7 @@ NETSTAT = """
 Active Connections
 
   Proto  Local Address          Foreign Address        State           PID
-  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1180
+  TCP    0.0.0.0:445            0.0.0.0:0              LISTENING       4
   TCP    127.0.0.1:11500        0.0.0.0:0              LISTENING       4242
   TCP    127.0.0.1:11500        127.0.0.1:50000        ESTABLISHED     4242
   TCP    [::]:445               [::]:0                 LISTENING       4

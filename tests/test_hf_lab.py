@@ -57,25 +57,29 @@ def _outside_git(tmp_path):
         pytest.skip("the temporary folder is inside a git work tree")
 
 
+# The other process in these tables is System, PID 4, on sockets System holds. Windows gives
+# every process a PID that is a multiple of 4 and gives 4 to System alone, so the watch of a
+# whole run, which watches the real PIDs of what the run started, never takes System's rows for
+# the run's. The fake PIDs, 4242 and 4343, are no multiple of 4: no real process has them.
 QUIET = """
 Active Connections
 
   Proto  Local Address          Foreign Address        State           PID
-  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1180
+  TCP    0.0.0.0:445            0.0.0.0:0              LISTENING       4
 """
 
 NETSTAT = """
 Active Connections
 
   Proto  Local Address          Foreign Address        State           PID
-  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1180
+  TCP    0.0.0.0:445            0.0.0.0:0              LISTENING       4
   TCP    127.0.0.1:8790         0.0.0.0:0              LISTENING       4242
   TCP    127.0.0.1:8790         127.0.0.1:50000        ESTABLISHED     4242
   TCP    127.0.0.1:50001        127.0.0.1:50002        ESTABLISHED     4343
   TCP    [::1]:50003            [::1]:50004            ESTABLISHED     4343
-  TCP    10.0.0.5:50005         203.0.113.7:443        ESTABLISHED     1180
+  TCP    10.0.0.5:50005         203.0.113.7:445        ESTABLISHED     4
   TCP    10.0.0.5:50006         203.0.113.7:443        TIME_WAIT       0
-  UDP    0.0.0.0:500            *:*                                    1180
+  UDP    10.0.0.5:137           *:*                                    4
   UDP    127.0.0.1:50007        *:*                                    4343
 """
 WATCHED = {4242, 4343}
@@ -381,11 +385,21 @@ def test_the_helpers_versions_must_name_transformers(capsys):
 def test_netstat_shows_nothing_off_loopback_for_the_watched_processes():
     assert hf_lab.net_problems(NETSTAT, WATCHED) == []
     # The sockets of other processes are not the run's.
-    assert hf_lab.net_problems(NETSTAT, {1180}) == [
-        "process 1180 listens on 0.0.0.0:135",
-        "process 1180 has a connection to 203.0.113.7:443",
-        "process 1180 has a UDP socket on 0.0.0.0:500",
+    assert hf_lab.net_problems(NETSTAT, {4}) == [
+        "process 4 listens on 0.0.0.0:445",
+        "process 4 has a connection to 203.0.113.7:445",
+        "process 4 has a UDP socket on 10.0.0.5:137",
     ]
+
+
+def test_no_row_of_the_tables_names_a_pid_a_process_of_a_run_could_have():
+    # The idle process has PID 0 and System 4; Windows gives every other process a multiple of 4.
+    for table in (QUIET, NETSTAT):
+        rows = [line.split() for line in table.splitlines()]
+        # Rows as net_problems reads them: TCPv6 and UDPv6 too, in any case.
+        protos = ("TCP", "TCPV6", "UDP", "UDPV6")
+        pids = [int(parts[-1]) for parts in rows if parts and parts[0].upper() in protos]
+        assert pids and [pid for pid in pids if pid % 4 == 0 and pid not in (0, 4)] == []
 
 
 @pytest.mark.parametrize(
