@@ -1881,17 +1881,18 @@ def test_readme_states_the_b13368_records_counts():
 
 
 def test_readme_names_the_release_state():
-    # Status and the install line name this version, a release.
+    # Status and the install line: main is ahead of the latest release.
     readme = _readme_folded()
-    assert ".dev" not in __version__
-    status = f"## Status {__version__}. Engines: llama.cpp's `llama-server` (b12845 and b13368),"
-    assert status in readme
+    latest = "0.5.0"
+    assert ".dev" in __version__
     assert (
-        f"`pip install git+https://github.com/Dashtid/seamcheck@v{__version__}`. "
+        f"## Status {__version__} on main, unreleased; {latest} is the latest release. "
+        "Engines: llama.cpp's `llama-server` (b12845 and b13368),"
+    ) in readme
+    assert (
+        f"`pip install git+https://github.com/Dashtid/seamcheck@v{latest}`. "
         "Each command is one line, for PowerShell or a Unix shell."
     ) in readme
-    assert "unreleased" not in readme
-    assert "no release holds it yet" not in readme
 
 
 # The seventh result: the sixth result's runs again, each record named as its sixth result
