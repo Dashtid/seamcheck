@@ -1790,6 +1790,37 @@ def test_each_orphan_is_stopped_once_by_its_own_roots_group(monkeypatch):
     assert server.stops == [(7.0, [400, 401, 600])]
 
 
+@pytest.mark.parametrize(
+    "held", [[], ["INFO held back until ready"]], ids=["after-ready", "before-ready"]
+)
+def test_every_line_the_server_logged_goes_out_before_the_end_line(held):
+    # vllm-lab judges the access lines it has once the end line came (access_problem). The last
+    # ones are still unread as the server has stopped, so the launcher waits for the thread that
+    # reads them, whose join reads them here.
+    last = ["INFO the last request", "INFO the server stopped"]
+    unread = io.BytesIO("".join(f"{line}\n" for line in last).encode())
+    out, order = io.BytesIO(), []
+    launcher = render.Launcher(io.BytesIO(), out, proc=FakeProc())
+    launcher._why, launcher._early, launcher._streaming = "eof", list(held), not held
+
+    def stop(grace, hurry):
+        order.append("stop")
+        return []
+
+    def join(timeout):
+        order.append("join")
+        launcher._pump_log(unread)
+
+    launcher._server = SimpleNamespace(code=0, tree=SimpleNamespace(members=dict), stop=stop)
+    launcher._groups.append(launcher._server)
+    launcher._pump = SimpleNamespace(join=join)
+    assert launcher._finish() == 0
+    assert order == ["stop", "join"]
+    *lines, end = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert [line["line"] for line in lines] == [*held, *last]
+    assert (end["event"], end["why"]) == ("end", "eof")
+
+
 def test_an_orphan_the_launcher_adopted_joins_the_watch():
     proc = fake(tcp=[SERVER_ROW, row(ANY4, 9000, inode=8000)])
     watch = render.Watch(proc, OWN)

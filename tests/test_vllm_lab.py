@@ -2039,10 +2039,16 @@ def test_an_access_log_that_shows_no_request_from_loopback_aborts_the_record(
 
 
 @WINDOWS_ONLY
-def test_requests_after_ready_from_another_client_abort_the_record(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    "sent", [(), ("--log-interval", "3600")], ids=["as-logged", "with-the-end-line"]
+)
+def test_requests_after_ready_from_another_client_abort_the_record(
+    tmp_path, monkeypatch, capsys, sent
+):
     # The launcher's own GET /health, before ready, came from 127.0.0.1; every request after it
-    # names 10.0.0.5, as one forwarded from another host would.
-    flags = ("--render", json.dumps({"forwarded_host": "10.0.0.5"}))
+    # names 10.0.0.5, as one forwarded from another host would. A line may come as late as just
+    # before the end line.
+    flags = ("--render", json.dumps({"forwarded_host": "10.0.0.5"}), *sent)
     record, _ = _render(tmp_path, monkeypatch, flags=flags)
     assert record["run"]["aborted"] == vllm_lab.ACCESS_TRIPPED
     said = "access line(s) from a client other than 127.0.0.1, the first from '10.0.0.5:"

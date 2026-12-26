@@ -8,10 +8,11 @@ hello answers the run folder vllm-lab named and makes nothing; files hashes what
 facts answers FACTS with the date of now; start serves _build.FakeRender on 127.0.0.1:P, asks
 it GET /health as the launcher does before ready, and answers with the launcher's own
 server_args and server_env, the fake's listener and its start-up log, that request's access line
-in it. From then on it streams the fake's new log lines, and a memory event every
---memory-interval seconds. Once stdin ends or stop comes, it stops serving and sends the end
-line, the last it writes. Its stderr says when the fake starts and stops serving (SERVING,
-STOPPED), which the tests' netstat reads, and how many pings it read.
+in it. From then on it looks every --log-interval seconds for the fake's new log lines, which
+it streams, and sends a memory event once --memory-interval seconds have passed. Once stdin
+ends or stop comes, it stops serving and sends the end line, the last it writes, after every
+line the fake logged, as the launcher does. Its stderr says when the fake starts and stops
+serving (SERVING, STOPPED), which the tests' netstat reads, and how many pings it read.
 
 Trouble for the tests: --refuse-boot; --copy-differs NAME, a wrong hash for that copy;
 --facts JSON, facts changed; --start-error TEXT, start's refusal; --available BYTES, the VM's
@@ -131,6 +132,7 @@ class FakeLauncher:
         self.server: Any = None
         self.shown = 0
         self._out = threading.Lock()
+        self._log = threading.Lock()
         self._state = threading.Lock()
         self._stop = threading.Event()
 
@@ -144,7 +146,18 @@ class FakeLauncher:
             self.stdout.write(line)
             self.stdout.flush()
 
+    def pass_on_log(self) -> None:
+        """The lines the fake logged since the last look, each once and in order."""
+        with self._log:
+            lines = self.server.log[self.shown :] if self.server is not None else []
+            self.shown += len(lines)
+            for line in lines:
+                self.send({"event": "log", "line": line})
+
     def end(self, why: str, code: int | None = None, problems: Sequence[str] = ()) -> None:
+        # The launcher reads the server's log to its end before it sends its end line, and
+        # vllm-lab judges the log it has by then.
+        self.pass_on_log()
         polls = max(1, int((time.monotonic() - self.started) / 0.1))
         end = {"why": why, "code": code, "polls": polls, "problems": list(problems), "left": []}
         self.send({"event": "end", **end}, last=True)
@@ -288,13 +301,11 @@ class FakeLauncher:
         time.sleep(0.5)
 
     def stream(self) -> None:
-        """The fake's new log lines, and a memory event every --memory-interval seconds."""
+        """Every --log-interval seconds, the fake's new log lines, and a memory event once
+        --memory-interval seconds have passed."""
         due = time.monotonic() + self.args.memory_interval
-        while not self._stop.wait(0.05):
-            lines = self.server.log[self.shown :]
-            self.shown += len(lines)
-            for line in lines:
-                self.send({"event": "log", "line": line})
+        while not self._stop.wait(self.args.log_interval):
+            self.pass_on_log()
             if time.monotonic() >= due:
                 memory = {"available": self.args.available, "rss": 2**20, "hwm": 2**21}
                 self.send({"event": "memory", **memory, "processes": 1})
@@ -313,6 +324,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--render")
     parser.add_argument("--inject", choices=("net", "exit", "heartbeat", "memory", "port"))
     parser.add_argument("--after", type=int, default=1)
+    parser.add_argument("--log-interval", type=float, default=0.05)
     parser.add_argument("--memory-interval", type=float, default=0.2)
     parser.add_argument("sha256")
     parser.add_argument("length", type=int)
