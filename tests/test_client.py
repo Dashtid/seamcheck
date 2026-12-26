@@ -103,7 +103,7 @@ def test_http_error_becomes_server_error(local_server):
 @pytest.mark.parametrize("method", ["get", "post"])
 def test_redirects_are_refused_not_followed(local_server, method):
     # Following would carry the request, and the API key, off loopback.
-    client = Client(local_server, api_key="k", timeout=5)
+    client = Client(local_server, api_key="k", timeout=60)
     call = client.get if method == "get" else lambda path: client.post(path, {"a": 1})
     with pytest.raises(ServerError) as info:
         call("/moved")

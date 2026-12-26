@@ -1313,6 +1313,13 @@ SANITIZED = {
 
 def test_the_launcher_client_speaks_the_launchers_protocol(tmp_path, monkeypatch):
     monkeypatch.setattr(vllm_lab, "PING_INTERVAL", 0.05)
+    send, ops = vllm_lab.LauncherClient._send, []
+
+    def kept(client, message):
+        send(client, message)
+        ops.append(message["op"])
+
+    monkeypatch.setattr(vllm_lab.LauncherClient, "_send", kept)
     client, port = _launched(tmp_path, "--memory-interval", "0.05")
     try:
         hello = client.call("hello", 30, venv=VENV, run_root=RUN_ROOT, run_id="r1")
@@ -1337,6 +1344,7 @@ def test_the_launcher_client_speaks_the_launchers_protocol(tmp_path, monkeypatch
         with pytest.raises(ServerError):
             Client(f"http://127.0.0.1:{port}").post(RENDER_PATHS[CHAT], SANITIZED)
         _until(lambda: client.seen()[0] and client.seen()[1]["events"] > 1)
+        _until(lambda: "ping" in ops)
         client.check()
     finally:
         end = client.close()

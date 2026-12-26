@@ -726,7 +726,7 @@ def test_the_fake_logs_what_vllm_logs_at_start_up_and_on_a_refusal():
 def _health(server):
     """GET /health from a client whose port the test reads: that port."""
     port = int(server.base_url.rpartition(":")[2])
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
     try:
         connection.request("GET", "/health")
         mine = connection.sock.getsockname()[1]

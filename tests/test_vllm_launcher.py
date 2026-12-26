@@ -2125,10 +2125,11 @@ class Session:
         return self.lines.get(timeout=timeout)
 
     def until_end(self, timeout=60):
-        """Every line up to the end event, which is the last."""
+        """Every line up to the end event, which is the last, within `timeout` seconds in all."""
+        deadline = time.monotonic() + timeout
         lines = [self.next(timeout)]
         while lines[-1].get("event") != "end":
-            lines.append(self.next(timeout))
+            lines.append(self.next(max(0.0, deadline - time.monotonic())))
         return lines
 
 
@@ -2254,12 +2255,20 @@ def test_a_lost_heartbeat_ends_the_launcher(session):
     assert s.code == 1
 
 
-def test_pings_keep_the_launcher_alive(session):
+def test_pings_keep_the_launcher_alive(session, monkeypatch):
+    # The launcher's clock is the test's, so that no pause of the machine counts as silence.
+    now = [0.0]
+    monkeypatch.setattr(render, "time", SimpleNamespace(monotonic=lambda: now[0]))
     s = session(heartbeat=1.0)
-    with pinging(s, 0.1):
-        time.sleep(2.5)
-        assert s.thread.is_alive() and s.lines.empty()
-    assert s.until_end(timeout=10) == [ended("heartbeat")]
+    for _ in range(10):
+        now[0] += 0.25
+        s.send({"op": "ping"})
+        time.sleep(0.25)
+    # Still running, it has answered no ping; once it answers this, it has read them all.
+    s.send({"id": 1, "op": "nope"})
+    assert s.next() == {"id": 1, "error": "unknown op 'nope'"}
+    now[0] += 1.1
+    assert s.until_end() == [ended("heartbeat")]
 
 
 def test_a_signal_ends_the_launcher(session):
@@ -2601,11 +2610,13 @@ def test_the_launcher_runs_from_its_source_and_stops_the_group_when_stdin_ends(t
 
 @LINUX_ONLY
 def test_a_lost_heartbeat_stops_the_server_and_its_group(tmp_path, session):
-    s = session(heartbeat=2.0, grace=2.0, interval=0.2, memory_interval=0.2)
+    s = session(heartbeat=60.0, grace=2.0, interval=0.2, memory_interval=0.2)
     with pinging(s, 0.2):
         hello(s, tmp_path)
         sha256 = ask(s, 2, "files", files=encoded({"config.json": b"{}"}))["sha256"]
         ready = ask(s, 3, "start", mode="off", min_available=0)
+    # Only now may the heartbeat lapse: a pause of the machine during the start is none.
+    s.launcher.heartbeat = 2.0
     assert sha256 == {"config.json": hashlib.sha256(b"{}").hexdigest()}
     lines = s.until_end()
     end = lines[-1]

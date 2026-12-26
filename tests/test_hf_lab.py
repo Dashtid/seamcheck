@@ -582,7 +582,7 @@ def test_the_watch_polls_in_its_thread_until_stopped(monkeypatch):
     _quiet(monkeypatch)
     watch = hf_lab.NetWatch(lambda: WATCHED, interval=0.01)
     watch.start()
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 60
     while watch.polls < 3 and time.monotonic() < deadline:
         time.sleep(0.01)
     watch.stop()
@@ -759,7 +759,7 @@ def test_a_tree_stops_every_process_under_the_one_it_started(tmp_path):
         tree.refresh()
         assert tree.descends(inner, proc.pid)
     finally:
-        problems = tree.stop(timeout=10)
+        problems = tree.stop(timeout=30)
         tree.close()
         proc.stdout.close()
     assert problems == []
@@ -775,21 +775,20 @@ def test_a_tree_takes_in_no_process_newer_than_its_list_or_older_than_its_parent
     tree = hf_lab.ProcessTree(hf_lab.PopenProcess(member, "the member"))
     other = None
     try:
-        taken = hf_lab.system_time()
-        time.sleep(0.05)  # past a tick of the system clock
         other = subprocess.Popen(SLEEPER, stdin=subprocess.DEVNULL, cwd=tmp_path)  # noqa: S603
         # A list read before `other` started cannot have named it: that PID was another's.
         # This process started before the member, so it is not under the member either.
+        taken = hf_lab.creation_time(other.pid) - 1
         tree._take_in({other.pid: member.pid, os.getpid(): member.pid}, taken)
         assert tree.pids() == {member.pid}
-        assert tree.stop(timeout=10) == []
+        assert tree.stop(timeout=30) == []
         assert other.poll() is None
     finally:
         tree.close()
         for proc in (member, other):
             if proc is not None and proc.poll() is None:
                 proc.kill()
-                proc.wait(10)
+                proc.wait(30)
 
 
 @WINDOWS_ONLY
@@ -808,8 +807,8 @@ def test_closing_the_job_ends_every_process_under_one_put_into_it(tmp_path):
         inner = hf_lab.open_process(int(proc.stdout.readline()), "the inner process")
         assert inner is not None and inner.alive()
         job.close()  # no tree, no stop(): the job alone ends them
-        assert inner.wait(10)
-        assert proc.wait(10) is not None
+        assert inner.wait(30)
+        assert proc.wait(30) is not None
     finally:
         job.close()
         if proc.poll() is None:
@@ -831,7 +830,7 @@ def test_a_process_the_job_cannot_take_is_stopped_and_stops_the_run(tmp_path):
     try:
         with pytest.raises(hf_lab.LabError, match="the helper could not be put into the run's job"):
             hf_lab.hold(Refusing(), proc, "the helper")
-        assert proc.wait(10) is not None
+        assert proc.wait(30) is not None
     finally:
         if proc.poll() is None:
             proc.kill()

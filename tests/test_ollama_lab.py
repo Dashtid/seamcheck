@@ -539,7 +539,7 @@ def test_check_option_waits_for_the_runner_to_finish_starting(
         _append(log, "\n".join(late) + "\n")
 
     monkeypatch.setattr(ollama_lab.time, "sleep", nap)
-    ollama_lab.check_option(lab)
+    ollama_lab.check_option(lab, settle=60)
     assert naps == [0.5]
     # A runner that never gets there stops the run once `settle` has passed.
     log.write_text(_option_log() + "\n", encoding="utf-8")

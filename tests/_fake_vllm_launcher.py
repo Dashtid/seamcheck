@@ -22,7 +22,8 @@ arguments for FakeRender; and --inject KIND with --after N, what happens once N 
 for the served model came: the end line the launcher would send for net, exit or heartbeat, a
 memory event below the floor for memory, and for port EXPOSED on stderr, from which the tests'
 netstat shows the port off loopback on Windows. The request that brings it is answered half a
-second later, once vllm-lab has read it.
+second later, once vllm-lab has read it; a run that has not read an event by then asks for more,
+and that next request waits 5 s.
 """
 
 from __future__ import annotations
@@ -124,7 +125,6 @@ class FakeLauncher:
         self.build = build
         self.pings = 0
         self.renders = 0
-        self.injected = False
         self.ended = False
         self.started = time.monotonic()
         self.run: str | None = None
@@ -276,7 +276,7 @@ class FakeLauncher:
     def health(self) -> None:
         """GET /health, as the launcher waits for it before ready: its access line goes into
         the start-up log."""
-        connection = http.client.HTTPConnection("127.0.0.1", self.args.port, timeout=10)
+        connection = http.client.HTTPConnection("127.0.0.1", self.args.port, timeout=60)
         try:
             connection.request("GET", "/health")
             connection.getresponse().read()
@@ -284,13 +284,15 @@ class FakeLauncher:
             connection.close()
 
     def rendered(self) -> None:
+        kind = self.args.inject
         with self._state:
             self.renders += 1
-            due = bool(self.args.inject) and not self.injected and self.renders >= self.args.after
-            self.injected = self.injected or due
-        if not due:
+            later = self.renders - self.args.after
+        if kind and kind != "port" and later == 1:
+            # Only a run that has not read the event yet asks for more: give it time to.
+            time.sleep(5)
+        if not kind or later != 0:
             return
-        kind = self.args.inject
         if kind == "memory":
             low = {"available": 100 * 2**20, "rss": 2**20, "hwm": 2**21, "processes": 1}
             self.send({"event": "memory", **low})
