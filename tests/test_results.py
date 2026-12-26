@@ -1881,16 +1881,17 @@ def test_readme_states_the_b13368_records_counts():
 
 
 def test_readme_names_the_release_state():
-    # Status and the install line: main is ahead of the latest release, and holds ollama-lab's
-    # option, which no release does.
+    # Status and the install line name this version, a release.
     readme = _readme_folded()
-    latest = "0.4.0"
-    assert f"{__version__} on main, unreleased; {latest} is the latest release." in readme
+    assert ".dev" not in __version__
+    status = f"## Status {__version__}. Engines: llama.cpp's `llama-server` (b12845 and b13368),"
+    assert status in readme
     assert (
-        f"`pip install git+https://github.com/Dashtid/seamcheck@v{latest}`. "
-        f"`ollama-lab {NO_CHAT_INPUT_SPECIAL}` is on main only: no release holds it yet. "
+        f"`pip install git+https://github.com/Dashtid/seamcheck@v{__version__}`. "
         "Each command is one line, for any shell."
     ) in readme
+    assert "unreleased" not in readme
+    assert "no release holds it yet" not in readme
 
 
 # The seventh result: the sixth result's runs again, each record named as its sixth result
