@@ -2759,7 +2759,7 @@ def test_readme_states_the_eighth_records_counts():
         "renderers or parsers, which the lab refuses; and the library model's own weights (see "
         "the second result). - Object keys: every Ollama channel puts the marker in a string "
         "value. - `think=false`, or any request that sets `think`. - Other builds. Ollama "
-        "v0.40.26-rc1, a release candidate, ships llama.cpp b13665, which brings a new regex "
+        "v0.40.26, released on 24 December 2026, ships llama.cpp b13665, which brings a new regex "
         "engine for the tokenizer's pre-tokenizer (commit `af0cdb0a1`) and tool hints in the "
         "prompt (commit `2bd161d32`). - GPU builds and platforms other than Windows. - Routes "
         "seamcheck does not probe, such as `/v1/responses/compact` and the embedding routes."

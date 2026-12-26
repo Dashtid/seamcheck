@@ -1227,8 +1227,8 @@ What the table says:
    are aborted, with `engine.sanitizer.refused` true, and not committed. Reported as
    [vLLM issue 77303](https://github.com/vllm-project/vllm/issues/77303) on 23 December 2026.
 
-   vLLM's source shows other paths, none of which seamcheck has run. vLLM 0.35.0 also accepts
-   transformers 5.16.1 to 5.19, which have no such option: there vLLM drops
+   vLLM's source shows other paths, none of which seamcheck has run. vLLM 0.35.0 also installs with
+   transformers 5.18 and 5.19, which have no such option: there vLLM drops
    `sanitize_control_tokens` without an error unless the chat template reads a variable of that
    name (`renderers/hf.py`), so the request renders unsanitized. A checkpoint can also turn the
    sanitizer on by default in its `tokenizer_config.json` (transformers 5.25.1 added that), but
@@ -1622,8 +1622,8 @@ This result does not cover:
   refuses; and the library model's own weights (see the second result).
 - Object keys: every Ollama channel puts the marker in a string value.
 - `think=false`, or any request that sets `think`.
-- Other builds. Ollama v0.40.26-rc1, a release candidate, ships llama.cpp b13665, which brings a
-  new regex engine for the tokenizer's pre-tokenizer (commit `af0cdb0a1`) and tool hints in the
+- Other builds. Ollama v0.40.26, released on 24 December 2026, ships llama.cpp b13665, which brings
+  a new regex engine for the tokenizer's pre-tokenizer (commit `af0cdb0a1`) and tool hints in the
   prompt (commit `2bd161d32`).
 - GPU builds and platforms other than Windows.
 - Routes seamcheck does not probe, such as `/v1/responses/compact` and the embedding routes.
