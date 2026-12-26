@@ -2605,7 +2605,8 @@ def test_readme_states_the_eighth_records_counts():
     apis = [f"`{api}`" for api in OLLAMA_CHAT_APIS]
     pin(
         f"2. With the variable, Qwen3's {spellings - len(user_defined)} control spellings arrive "
-        f"as text in all {len(chat)} fields that Ollama's four chat APIs ({', '.join(apis[:-1])} "
+        f"as text in all {len(chat)} probed fields that Ollama's four chat APIs "
+        f"({', '.join(apis[:-1])} "
         f"and {apis[-1]}) put into the prompt. In {len(chat) - 1} of them that text is the "
         "spelling as sent. As on llama-server in the sixth result, Qwen3's six user-defined tags "
         f"({tags}) still arrive as IDs in those {len(chat) - 1}. The exception is `</think>` in "
@@ -2818,7 +2819,8 @@ def test_readme_states_the_eighth_records_counts():
     assert (
         f"With `{NO_CHAT_INPUT_SPECIAL}`, in native mode only, the environment also holds "
         f"`{variable}`, which Ollama passes to its runner. A runner build that lacks the option "
-        "ignores the variable and says nothing, so the run stops unless the runner's own output "
+        "(Ollama 0.40.22 and older, by the llama.cpp build each names) ignores the variable and "
+        "says nothing, so the run stops unless the runner's own output "
         f"in Ollama's log shows the option's warning. A run without `{NO_CHAT_INPUT_SPECIAL}` "
         "stops if that warning appears. In go-template mode the option is refused before "
         "anything starts: Ollama starts that runner with `--no-jinja`, which llama-server "

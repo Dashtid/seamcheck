@@ -228,9 +228,10 @@ instead.
 
 ## Usage
 
-Python 3.11 or later, standard library only. seamcheck is not on PyPI: install it from a clone,
-as below, or from a release tag with `pip install git+https://github.com/Dashtid/seamcheck@v0.5.0`.
-Each command is one line, for any shell.
+Python 3.11 or later, standard library only. This seamcheck is not on PyPI, where the project of
+that name is an unrelated one: install it from a clone, as below, or from a release tag with
+`pip install git+https://github.com/Dashtid/seamcheck@v0.5.0`. Each command is one line, for any
+shell.
 
 ```text
 pip install -e .
@@ -309,10 +310,11 @@ that carries the `--template` file. It probes every Ollama channel, then stops O
 which ends the runner too. The work directory then holds Ollama's logs, which name local paths.
 With `--no-chat-input-special`, in native mode only, the environment also holds
 `LLAMA_ARG_CHAT_INPUT_SPECIAL=0`, which Ollama passes to its runner. A runner build that lacks the
-option ignores the variable and says nothing, so the run stops unless the runner's own output in
-Ollama's log shows the option's warning. A run without `--no-chat-input-special` stops if that
-warning appears. In go-template mode the option is refused before anything starts: Ollama starts
-that runner with `--no-jinja`, which llama-server refuses together with the option.
+option (Ollama 0.40.22 and older, by the llama.cpp build each names) ignores the variable and says
+nothing, so the run stops unless the runner's own output in Ollama's log shows the option's
+warning. A run without `--no-chat-input-special` stops if that warning appears. In go-template mode
+the option is refused before anything starts: Ollama starts that runner with `--no-jinja`, which
+llama-server refuses together with the option.
 
 To probe transformers (on Windows only, like `ollama-lab`), build a virtual environment outside the
 clone from a hash-locked requirements file: transformers, a CPU-only torch and, for `serve-lab`,
@@ -1572,14 +1574,14 @@ What the table says:
    tokenizes message text apart from the template's text only for a model whose built-in renderer
    marks that text (`server/prompt.go`:138-140 at v0.40.25). Ollama issue 15931 (point 1 of the
    second result) is still open on 24 December 2026, and these runs still show what it reports.
-2. With the variable, Qwen3's 16 control spellings arrive as text in all 60 fields that Ollama's
-   four chat APIs (`/api/chat`, `/v1/chat/completions`, `/v1/responses` and `/v1/messages`) put
-   into the prompt. In 59 of them that text is the spelling as sent. As on llama-server in the
-   sixth result, Qwen3's six user-defined tags (`<think>`, `</think>`, `<tool_call>`,
-   `</tool_call>`, `<tool_response>`, `</tool_response>`) still arrive as IDs in those 59. The
-   exception is `</think>` in the six `altered` rows: there the template drops it from an earlier
-   assistant turn, as it does with defaults. The 60th, `v1.responses.tool_search_output`, takes
-   every spelling as escaped text, as with defaults.
+2. With the variable, Qwen3's 16 control spellings arrive as text in all 60 probed fields that
+   Ollama's four chat APIs (`/api/chat`, `/v1/chat/completions`, `/v1/responses` and
+   `/v1/messages`) put into the prompt. In 59 of them that text is the spelling as sent. As on
+   llama-server in the sixth result, Qwen3's six user-defined tags (`<think>`, `</think>`,
+   `<tool_call>`, `</tool_call>`, `<tool_response>`, `</tool_response>`) still arrive as IDs in
+   those 59. The exception is `</think>` in the six `altered` rows: there the template drops it
+   from an earlier assistant turn, as it does with defaults. The 60th,
+   `v1.responses.tool_search_output`, takes every spelling as escaped text, as with defaults.
 3. With the variable, `/api/generate` and `/v1/completions` keep all 22 spellings as IDs, also in
    the three fields that are not raw prompt APIs, which Ollama wraps in the model's template:
    `api.generate.prompt`, `api.generate.system` and `v1.completions.prompt`. Ollama renders them
