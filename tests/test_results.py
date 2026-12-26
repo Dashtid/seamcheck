@@ -1888,7 +1888,7 @@ def test_readme_names_the_release_state():
     assert status in readme
     assert (
         f"`pip install git+https://github.com/Dashtid/seamcheck@v{__version__}`. "
-        "Each command is one line, for any shell."
+        "Each command is one line, for PowerShell or a Unix shell."
     ) in readme
     assert "unreleased" not in readme
     assert "no release holds it yet" not in readme
@@ -2566,9 +2566,9 @@ def test_readme_states_the_eighth_records_counts():
         f"environment to every runner it starts (`llm/llama_server.go`:599 at v{version}), and "
         f"llama.cpp reads the option from `{CHAT_INPUT_SPECIAL_ENV}` (`common/arg.cpp`:3967 at "
         f"b13494). So `{variable}` in the environment of `ollama serve` turns the option on for "
-        "every model that process runs in native mode. It also keeps every model that Ollama "
-        "renders itself from loading (point 4). The option is experimental, and its own warning "
-        "says it is not a security feature."
+        "every model that process runs in native mode. It also keeps every GGUF model that "
+        "Ollama renders itself from loading (point 4). The option is experimental, and its "
+        "own warning says it is not a security feature."
     )
     # Then the table and the line before its points (test_readme_compares_the_eighth_records).
     paragraphs.extend([compare(list(records.values()), markdown=True), "What the table says:"])
@@ -2645,9 +2645,9 @@ def test_readme_states_the_eighth_records_counts():
         f'The load fails with HTTP 500 from `{API_GENERATE}` and the error "llama-server process '
         'has terminated: exit status 1". Ollama does not retry, and `ollama serve` keeps running. '
         "By source (`server/routes.go`:3021-3032 and `llm/llama_server.go`:947-955 at "
-        f"v{version}), every model Ollama renders itself (a built-in renderer or parser, a "
-        "Harmony template or a Go template) starts its runner that way. `ollama-lab` refuses "
-        "this combination up front."
+        f"v{version}), every GGUF model Ollama renders itself (a built-in renderer or parser, a "
+        "Harmony template, or a Go template that Ollama picks over the GGUF's) starts its runner "
+        "that way. `ollama-lab` refuses this combination up front."
     )
     # Point 5: check fails all three records; with the variable, on the chat fields that take
     # the user-defined tags as IDs, and with every spelling on the three wrapped fields.
@@ -2761,6 +2761,10 @@ def test_readme_states_the_eighth_records_counts():
         "renderers or parsers, which the lab refuses; and the library model's own weights (see "
         "the second result). - Object keys: every Ollama channel puts the marker in a string "
         "value. - `think=false`, or any request that sets `think`. - Other builds. Ollama "
+        "v0.40.23 is the first release with the option, and by source the option covers less "
+        "there: its llama.cpp build, b13269, is from before pull request 33388 (see the sixth "
+        "result), so what a chat template prints with `tojson`, such as Qwen3's tool definitions "
+        "and tool-call arguments, is still parsed for special tokens. Ollama "
         "v0.40.26, released on 24 December 2026, ships llama.cpp b13665, which brings a new regex "
         "engine for the tokenizer's pre-tokenizer (commit `af0cdb0a1`) and tool hints in the "
         "prompt (commit `2bd161d32`). - GPU builds and platforms other than Windows. - Routes "

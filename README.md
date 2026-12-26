@@ -230,8 +230,8 @@ instead.
 
 Python 3.11 or later, standard library only. This seamcheck is not on PyPI, where the project of
 that name is an unrelated one: install it from a clone, as below, or from a release tag with
-`pip install git+https://github.com/Dashtid/seamcheck@v0.5.0`. Each command is one line, for any
-shell.
+`pip install git+https://github.com/Dashtid/seamcheck@v0.5.0`. Each command is one line, for
+PowerShell or a Unix shell.
 
 ```text
 pip install -e .
@@ -1483,10 +1483,10 @@ environment.
 Ollama has no setting for llama-server's `--no-chat-input-special`. It passes its own environment
 to every runner it starts (`llm/llama_server.go`:599 at v0.40.25), and llama.cpp reads the option
 from `LLAMA_ARG_CHAT_INPUT_SPECIAL` (`common/arg.cpp`:3967 at b13494). So
-`LLAMA_ARG_CHAT_INPUT_SPECIAL=0` in the environment of `ollama serve` turns the option on for
-every model that process runs in native mode. It also keeps every model that Ollama renders
-itself from loading (point 4). The option is experimental, and its own warning says it is not a
-security feature.
+`LLAMA_ARG_CHAT_INPUT_SPECIAL=0` in the environment of `ollama serve` turns the option on for every
+model that process runs in native mode. It also keeps every GGUF model that Ollama renders itself
+from loading (point 4). The option is experimental, and its own warning says it is not a security
+feature.
 
 | channel | endpoint | native | go-template | native no-chat-input-special |
 | --- | --- | --- | --- | --- |
@@ -1594,9 +1594,9 @@ What the table says:
    HTTP 500 from `/api/generate` and the error
    "llama-server process has terminated: exit status 1". Ollama does not retry, and
    `ollama serve` keeps running. By source (`server/routes.go`:3021-3032 and
-   `llm/llama_server.go`:947-955 at v0.40.25), every model Ollama renders itself (a built-in
-   renderer or parser, a Harmony template or a Go template) starts its runner that way.
-   `ollama-lab` refuses this combination up front.
+   `llm/llama_server.go`:947-955 at v0.40.25), every GGUF model Ollama renders itself (a built-in
+   renderer or parser, a Harmony template, or a Go template that Ollama picks over the GGUF's)
+   starts its runner that way. `ollama-lab` refuses this combination up front.
 5. `check` fails all three records. With the variable it still fails on 62 channels: 59 on the
    user-defined tags and 3 with every spelling.
 
@@ -1623,9 +1623,12 @@ This result does not cover:
   refuses; and the library model's own weights (see the second result).
 - Object keys: every Ollama channel puts the marker in a string value.
 - `think=false`, or any request that sets `think`.
-- Other builds. Ollama v0.40.26, released on 24 December 2026, ships llama.cpp b13665, which brings
-  a new regex engine for the tokenizer's pre-tokenizer (commit `af0cdb0a1`) and tool hints in the
-  prompt (commit `2bd161d32`).
+- Other builds. Ollama v0.40.23 is the first release with the option, and by source the option
+  covers less there: its llama.cpp build, b13269, is from before pull request 33388 (see the sixth
+  result), so what a chat template prints with `tojson`, such as Qwen3's tool definitions and
+  tool-call arguments, is still parsed for special tokens. Ollama v0.40.26, released on 24 December
+  2026, ships llama.cpp b13665, which brings a new regex engine for the tokenizer's pre-tokenizer
+  (commit `af0cdb0a1`) and tool hints in the prompt (commit `2bd161d32`).
 - GPU builds and platforms other than Windows.
 - Routes seamcheck does not probe, such as `/v1/responses/compact` and the embedding routes.
 
