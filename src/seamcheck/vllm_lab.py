@@ -677,6 +677,14 @@ def early_end(end: Mapping[str, Any]) -> str:
     return f"the launcher ended during the run ({why})"
 
 
+def ended_early(end: Mapping[str, Any] | None) -> list[str]:
+    """That the launcher ended by itself, and why (early_end); nothing when vllm-lab ended it, or
+    when its watch tripped, whose problems the end line lists."""
+    if end is None or end.get("why") in (*ENDED_BY_VLLM_LAB, "net"):
+        return []
+    return [early_end(end)]
+
+
 class LauncherClient:
     """vllm-lab's end of the launcher's channel, over wsl.exe's stdin and stdout: the launcher's
     source first, then requests and their replies (call), its events, and a ping every
@@ -1175,28 +1183,33 @@ def server_env_record(env: Mapping[str, str], roots: Sequence[tuple[str, str]]) 
     return out
 
 
-def network_block(
-    watch: RenderWatch, end: Mapping[str, Any] | None
-) -> tuple[dict[str, Any], list[str]]:
-    """The record's network block, by side: the server's watch in the distro, from the
-    launcher's end line; the helper's on Windows; and the Windows port check. Only a run whose
-    three sides each looked and found nothing carries NETWORK_CLAIM. Also what they found. A
-    launcher that ended by itself had stopped the server: that its port closed is no problem
-    of the port check, and _finish marks the record aborted with the launcher's reason."""
+def watch_problems(watch: RenderWatch, end: Mapping[str, Any] | None) -> dict[str, list[str]]:
+    """What each side of the watch found: the server's in the distro, from the launcher's end
+    line; the helper's on Windows; and the Windows port check. A launcher that ended by itself
+    had stopped the server: that its port closed is no problem of the port check."""
     port = watch.port_problems
     helper = [problem for problem in watch.problems if problem not in port]
     if end is not None and end.get("why") not in ENDED_BY_VLLM_LAB:
         port = [problem for problem in port if problem != not_listening(watch.port)]
     server = [str(problem) for problem in (end or {}).get("problems") or []]
+    return {"server": server, "helper": helper, "windows_port": port}
+
+
+def network_block(
+    watch: RenderWatch, end: Mapping[str, Any] | None
+) -> tuple[dict[str, Any], list[str]]:
+    """The record's network block, by side (watch_problems). Only a run whose three sides each
+    looked and found nothing carries NETWORK_CLAIM. Also what they found. Of a launcher that
+    ended by itself, _finish marks the record aborted with the launcher's reason."""
+    problems = watch_problems(watch, end)
     polls = (end or {}).get("polls")
     if isinstance(polls, bool) or not isinstance(polls, int):
         polls = 0
+    looks = {"server": polls, "helper": watch.polls, "windows_port": watch.port_polls}
     sides: dict[str, dict[str, int]] = {
-        "server": {"polls": polls, "violations": len(server)},
-        "helper": {"polls": watch.polls, "violations": len(helper)},
-        "windows_port": {"polls": watch.port_polls, "violations": len(port)},
+        side: {"polls": looks[side], "violations": len(texts)} for side, texts in problems.items()
     }
-    found = [*server, *helper, *port]
+    found = [text for texts in problems.values() for text in texts]
     if end is None:
         found.append("the launcher sent no end line: its watch's verdict is unknown")
     clean = not found and all(side["polls"] > 0 for side in sides.values())
@@ -1471,6 +1484,19 @@ class _RenderRun(hf_lab.HelperRun):
         streamed = self.launcher.seen()[0] if self.launcher is not None else []
         return [*self.ready_log, *streamed]
 
+    def problems_found(self) -> list[str]:
+        """What a run refused before its record found, once all stopped: why its launcher ended
+        by itself, the trouble it reported, each side's problems of the watch, and a client
+        other than 127.0.0.1 in the server's access log."""
+        trouble = self.launcher.trouble if self.launcher is not None else []
+        sides = watch_problems(self.watch, self.end).values()
+        found = [*ended_early(self.end), *trouble, *(text for texts in sides for text in texts)]
+        lines = self.server_log()
+        # No access line at all is a problem for a record's claim, not for a refused run.
+        if any(ACCESS_LOG.fullmatch(line) for line in lines):
+            found += filter(None, [access_problem(lines)])
+        return found
+
     def shut_down(self) -> list[str]:
         """End the launcher, which stops the server; stop wsl.exe; terminate the distro, once
         its marker answered in this run; confirm the port free on Windows; then the helper's
@@ -1601,9 +1627,9 @@ def run(
             model=model,
             helper_lock_sha256=helper_lock_sha256,
         )
-    except BaseException:
-        for problem in lab_run.shut_down():
-            print(f"[-] {problem}", file=sys.stderr)
+    except BaseException as err:
+        problems = lab_run.shut_down()
+        hf_lab._say_refused(err, problems, lab_run.problems_found())
         raise
     problems = lab_run.shut_down()
     return _finish(lab_run, record, Path(out), problems)
@@ -1615,9 +1641,7 @@ def _finish(
     """The verdicts that come once everything stopped; labfacts.json; the record, scrubbed and
     written. Problems of the shut-down are raised once the record is written."""
     engine, end = record["engine"], lab_run.end
-    if end is not None and end.get("why") not in (*ENDED_BY_VLLM_LAB, "net"):
-        # The server stopped before vllm-lab stopped it. For `net`, the network block says why.
-        early = early_end(end)
+    for early in ended_early(end):
         print(f"[-] {early}: the record is marked aborted", file=sys.stderr)
         hf_lab._mark_aborted(record, early)
     network, found = network_block(lab_run.watch, end)

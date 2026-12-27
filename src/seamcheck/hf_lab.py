@@ -1128,6 +1128,15 @@ def _network_verdict(record: dict[str, Any], watch: NetWatch) -> None:
         record["engine"]["network"] = NETWORK_CLAIM
 
 
+def _say_refused(err: BaseException, problems: Sequence[str], found: Sequence[str]) -> None:
+    """For a run refused before there is a record: print the shut-down's `problems`, then what
+    a record would have said the run `found`, its network watch above all, but for what `err`,
+    the reason the command prints, says already."""
+    # A whole problem, as "; " joins them: one's text can begin another's.
+    for problem in [*problems, *(text for text in found if f"{text};" not in f"{err};")]:
+        print(f"[-] {problem}", file=sys.stderr)
+
+
 def _write_record(record: dict[str, Any], out: Path, run_dir: Path) -> None:
     """Write the record to `out`; one that may not go into out's git work tree goes into the
     run folder instead, and the refusal is raised."""
@@ -1605,9 +1614,9 @@ def _run(
             lock_sha256=lock_sha256,
             ready_timeout=ready_timeout,
         )
-    except BaseException:
-        for problem in run.shut_down():
-            print(f"[-] {problem}", file=sys.stderr)
+    except BaseException as err:
+        problems = run.shut_down()
+        _say_refused(err, problems, run.watch.problems)
         raise
     problems = run.shut_down()
     _network_verdict(record, run.watch)

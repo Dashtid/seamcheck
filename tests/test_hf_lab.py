@@ -83,6 +83,8 @@ Active Connections
   UDP    127.0.0.1:50007        *:*                                    4343
 """
 WATCHED = {4242, 4343}
+# What the watch of a run finds, in the tests of a run whose watch tripped.
+OUTWARD = "process 1 has a connection to 203.0.113.7:443"
 
 
 def _started_watches(monkeypatch):
@@ -96,6 +98,12 @@ def _started_watches(monkeypatch):
 
     monkeypatch.setattr(hf_lab.NetWatch, "start", keep)
     return watches
+
+
+def _said(capsys):
+    """The lines marked [-] on the terminal, without their mark."""
+    lines = capsys.readouterr().err.splitlines()
+    return [line.removeprefix("[-] ") for line in lines if line.startswith("[-]")]
 
 
 def _own_lines(watches):
@@ -982,11 +990,10 @@ def test_a_channel_the_template_leaves_out_is_refused(tmp_path, monkeypatch):
         _library(tmp_path, channels=["chat.user", skipped[0]])
 
 
-@WINDOWS_ONLY
-def test_a_socket_off_loopback_stops_the_run_at_its_next_step(tmp_path, monkeypatch):
+def _tripping(monkeypatch):
+    """netstat as _quiet has it, but the watch's first look finds a connection to outside."""
     _quiet(monkeypatch)
-    problem = ["process 1 has a connection to 203.0.113.7:443"]
-    monkeypatch.setattr(hf_lab, "net_problems", lambda text, pids: problem)
+    monkeypatch.setattr(hf_lab, "net_problems", lambda text, pids: [OUTWARD])
     start = hf_lab.NetWatch.start
 
     def look_first(watch):
@@ -994,9 +1001,55 @@ def test_a_socket_off_loopback_stops_the_run_at_its_next_step(tmp_path, monkeypa
         start(watch)
 
     monkeypatch.setattr(hf_lab.NetWatch, "start", look_first)
+
+
+@WINDOWS_ONLY
+def test_a_socket_off_loopback_stops_the_run_at_its_next_step(tmp_path, monkeypatch, capsys):
+    _tripping(monkeypatch)
     with pytest.raises(hf_lab.NetworkError, match="203.0.113.7:443"):
         _library(tmp_path)
     assert not (tmp_path / "records").exists()
+    # The command prints the error: the run itself does not say it too.
+    assert OUTWARD not in capsys.readouterr().err
+
+
+@WINDOWS_ONLY
+def test_a_refused_run_says_what_its_shut_down_and_its_watch_found(tmp_path, monkeypatch, capsys):
+    _quiet(monkeypatch)
+    stop, stuck = hf_lab._LabRun.shut_down, "the helper (PID 10) did not exit"
+
+    def stopping(run):
+        # The watch looks on until everything has stopped: it finds this only now.
+        monkeypatch.setattr(hf_lab, "net_problems", lambda text, pids: [OUTWARD])
+        run.watch.poll()
+        return [*stop(run), stuck]
+
+    monkeypatch.setattr(hf_lab._LabRun, "shut_down", stopping)
+    with pytest.raises(HelperError, match="CPU only, but torch is built for CUDA 12.4"):
+        _library(tmp_path, helper_args=("--torch-cuda", "12.4"))
+    assert not (tmp_path / "records").exists()
+    # The command prints the reason itself, after these.
+    assert _said(capsys) == [stuck, OUTWARD]
+
+
+@WINDOWS_ONLY
+def test_an_interrupted_run_says_what_its_watch_found(tmp_path, monkeypatch, capsys):
+    def interrupted(*args):
+        raise KeyboardInterrupt
+
+    _tripping(monkeypatch)
+    monkeypatch.setattr(hf_lab, "check_identity", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _library(tmp_path)
+    assert _said(capsys) == [OUTWARD]
+
+
+def test_a_refusal_says_whatever_its_reason_does_not(capsys):
+    # The reason may hold other words too, and one problem's text can begin another's.
+    blind = "the network watch could not look: OSError"
+    err = hf_lab.NetworkError(f"the launcher refused start: {OUTWARD}; {blind}: [Errno 12]")
+    hf_lab._say_refused(err, ["a process still runs"], [OUTWARD, blind])
+    assert _said(capsys) == ["a process still runs", blind]
 
 
 @WINDOWS_ONLY

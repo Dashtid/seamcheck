@@ -24,12 +24,14 @@ import _fake_vllm_launcher as launcher_fake
 import pytest
 from test_hf_lab import (
     GIB,
+    OUTWARD,
     QUIET,
     WINDOWS_ONLY,
     _free_port,
     _held,
     _outside_git,
     _own_lines,
+    _said,
     _started_watches,
 )
 from test_report_cli import RENDER_RUN, REPO, REVISION, write_snapshot
@@ -1750,6 +1752,19 @@ def test_a_launcher_that_does_not_answer_is_timed_out(tmp_path):
         assert client.close() is None
 
 
+def test_a_refused_run_says_all_its_launcher_sent_without_an_end_line(tmp_path, monkeypatch):
+    monkeypatch.setattr(hf_lab, "_netstat", lambda: QUIET)
+    lab_run = _render_run(tmp_path, FakeWsl())
+    lab_run.launcher = _scripted(tmp_path, "not json", "[1, 2]")
+    lab_run.ready_log = [_access("10.0.0.5:40010")]
+    assert lab_run.shut_down() == ["the launcher sent no end line"]
+    assert lab_run.problems_found() == [
+        "the launcher's channel carried a line that is not JSON",
+        "the launcher sent a line that is not a JSON object",
+        vllm_lab.access_problem(lab_run.ready_log),
+    ]
+
+
 # --- runs refused before the launcher starts ---------------------------------------------------
 
 
@@ -1910,12 +1925,39 @@ def test_a_distro_without_the_marker_is_neither_terminated_nor_used(tmp_path, mo
     ids=["boot-script", "wsl-conf", "drives", "interop", "dns"],
 )
 def test_a_distro_not_isolated_is_refused_and_terminated_again(
-    tmp_path, monkeypatch, changes, failing
+    tmp_path, monkeypatch, capsys, changes, failing
 ):
     wsl = FakeWsl(changes)
     _refused(tmp_path, monkeypatch, wsl=wsl)
     checked = DISTRO_CHECKS[: DISTRO_CHECKS.index(failing) + 1]
     assert wsl.calls == [LIST, MARKER, TERMINATE, *checked, TERMINATE]
+    # No launcher started, so there is nothing to say of its end.
+    assert "[-]" not in capsys.readouterr().err
+
+
+def test_a_refused_run_says_what_its_shut_down_could_not_do(tmp_path, monkeypatch, capsys):
+    class Stuck(FakeWsl):
+        """The distro is terminated before the run, and not after it."""
+
+        def __call__(self, args):
+            answer = super().__call__(args)
+            return WslAnswer(1, "") if self.calls.count(TERMINATE) == 2 else answer
+
+    error = _refused(tmp_path, monkeypatch, wsl=Stuck({DRIVES: WslAnswer(0, "")}))
+    said = "`wsl.exe --terminate seamcheck-vllm` exited with code 1"
+    assert said not in str(error)
+    assert f"[-] {said}\n" in capsys.readouterr().err
+
+
+def test_an_interrupted_run_terminates_the_distro_too(tmp_path, monkeypatch):
+    def interrupted(*args):
+        raise KeyboardInterrupt
+
+    wsl = FakeWsl()
+    monkeypatch.setattr(vllm_lab, "check_distro", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _refused(tmp_path, monkeypatch, wsl=wsl)
+    assert wsl.calls == [LIST, MARKER, TERMINATE, TERMINATE]
 
 
 def test_the_launcher_starts_through_wsl_exe_as_lab_json_says(tmp_path, monkeypatch):
@@ -2509,3 +2551,106 @@ def test_a_server_that_exits_before_windows_shows_its_port_says_why(tmp_path, mo
     monkeypatch.setattr(vllm_lab, "FORWARD_TIMEOUT", 0.5)
     caught = _stopped(tmp_path, monkeypatch, forwarded=False)
     assert (type(caught), str(caught)) == (LabError, EXITED)
+
+
+NOT_READY = "/health did not answer 200 within 300 s"
+
+
+@WINDOWS_ONLY
+@pytest.mark.parametrize(
+    "refusal, events, end, said",
+    [
+        (NOT_READY, [], {}, [OUTWARD]),
+        (
+            NOT_READY,
+            [],
+            {"why": "net", "problems": [launcher_fake.NET_PROBLEM]},
+            [launcher_fake.NET_PROBLEM, OUTWARD],
+        ),
+        (NOT_READY, _memory(100), {"why": "exit", "code": 1}, [EXITED, LOW_MEMORY, OUTWARD]),
+        # The launcher refuses start with the reason its end line gives.
+        (EXITED, [], {"why": "exit", "code": 1}, [OUTWARD]),
+        (NOT_READY, _memory(100, 97, 103), {}, [LOW_MEMORY, OUTWARD]),
+        (
+            NOT_READY,
+            [{"event": "log", "line": _access("10.0.0.5:40010")}],
+            {},
+            [
+                OUTWARD,
+                "the render server's log holds 1 access line(s) from a client other than "
+                "127.0.0.1, the first from '10.0.0.5:40010'",
+            ],
+        ),
+        # The run's own watch refuses it, and says what it found.
+        (None, [], {}, []),
+    ],
+    ids=[
+        "helper",
+        "both-watches",
+        "exit",
+        "exit-at-start",
+        "memory",
+        "another-client",
+        "nothing-twice",
+    ],
+)
+def test_a_run_refused_before_its_record_says_what_the_record_would_have(
+    tmp_path, monkeypatch, capsys, refusal, events, end, said
+):
+    new_watch, close = vllm_lab._RenderRun.new_watch, vllm_lab.LauncherClient.close
+
+    def looked(lab_run):
+        watch = new_watch(lab_run)
+        watch.poll()  # before the launcher starts, so that every later step finds it tripped
+        return watch
+
+    def closing(client):
+        for event in events:
+            client._take(event)
+        return {**close(client), **end}
+
+    monkeypatch.setattr(hf_lab, "net_problems", lambda text, pids: [OUTWARD])
+    monkeypatch.setattr(vllm_lab._RenderRun, "new_watch", looked)
+    monkeypatch.setattr(vllm_lab.LauncherClient, "close", closing)
+    flags = ("--start-error", refusal) if refusal else ()
+    caught = _stopped(tmp_path, monkeypatch, flags=flags)
+    # The command prints this reason itself, after the lines below.
+    assert str(caught) == (f"the launcher refused start: {refusal}" if refusal else OUTWARD)
+    assert _said(capsys) == said
+
+
+@WINDOWS_ONLY
+def test_a_refused_run_says_what_its_watch_finds_as_it_shuts_down(tmp_path, monkeypatch, capsys):
+    stop = vllm_lab._RenderRun.shut_down
+
+    def stopping(lab_run):
+        monkeypatch.setattr(hf_lab, "net_problems", lambda text, pids: [OUTWARD])
+        lab_run.watch.poll()
+        return stop(lab_run)
+
+    monkeypatch.setattr(vllm_lab._RenderRun, "shut_down", stopping)
+    _stopped(tmp_path, monkeypatch, flags=("--start-error", NOT_READY))
+    assert _said(capsys) == [OUTWARD]
+
+
+@WINDOWS_ONLY
+def test_a_refused_run_blames_no_port_its_server_closed_but_names_a_socket_off_loopback(
+    tmp_path, monkeypatch, capsys
+):
+    watches, close = _started_watches(monkeypatch), vllm_lab.LauncherClient.close
+    end = {"why": "exit", "code": 1}
+
+    def refused(backend, texts, *, forbidden):
+        # After the last check of the watch the server exits, and one look finds another socket
+        # on its port, which is gone again as the run stops.
+        quiet = QUIET + _own_lines(watches)
+        exposed = quiet + _row(f"0.0.0.0:{watches[0].port}")
+        monkeypatch.setattr(hf_lab, "_netstat", lambda: exposed)
+        watches[0].poll()
+        monkeypatch.setattr(hf_lab, "_netstat", lambda: quiet)
+        raise StartCheckError("a start check failed")
+
+    monkeypatch.setattr(vllm_lab.RenderBackend, "start_checks", refused)
+    monkeypatch.setattr(vllm_lab.LauncherClient, "close", lambda client: {**close(client), **end})
+    assert str(_stopped(tmp_path, monkeypatch)) == "a start check failed"
+    assert _said(capsys) == [EXITED, f"a socket on 0.0.0.0:{watches[0].port}, off loopback"]
