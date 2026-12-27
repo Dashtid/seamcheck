@@ -882,8 +882,14 @@ class LauncherClient:
         """Stop pinging and end the launcher's stdin, which stops the server; wait for the end
         line and for wsl.exe to exit. Returns the end line, None if none came."""
         self._stop.set()
-        with self._send_lock, contextlib.suppress(OSError, ValueError):
-            self._stdin.close()
+        # A ping whose write wsl.exe never reads keeps the lock, and its write would hold up the
+        # close too: stdin then stays open until the caller stops wsl.exe.
+        if self._send_lock.acquire(timeout=timeout):
+            try:
+                with contextlib.suppress(OSError, ValueError):
+                    self._stdin.close()
+            finally:
+                self._send_lock.release()
         self.ended.wait(timeout)
         with contextlib.suppress(subprocess.TimeoutExpired):
             self.proc.wait(timeout)

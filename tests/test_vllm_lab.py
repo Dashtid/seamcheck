@@ -9,6 +9,7 @@ everywhere. lab.json's paths are synthetic, and test_results' LOCAL matches none
 """
 
 import base64
+import contextlib
 import dataclasses
 import datetime
 import functools
@@ -1648,13 +1649,15 @@ SCRIPTED = (
     "    sys.stdout.flush()\n"
     "sys.stdin.buffer.read()\n"
 )
+# One that reads nothing, as a wsl.exe that hangs.
+DEAF = "import time\ntime.sleep(600)\n"
 
 
-def _scripted(tmp_path, *lines):
+def _scripted(tmp_path, *lines, script=SCRIPTED):
     log = tmp_path / vllm_lab.LAUNCHER_LOG_NAME
     with open(log, "wb") as err:
         proc = subprocess.Popen(  # noqa: S603 - this test's own Python and script
-            [sys.executable, "-I", "-c", SCRIPTED, *lines],
+            [sys.executable, "-I", "-c", script, *lines],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=err,
@@ -1750,6 +1753,27 @@ def test_a_launcher_that_does_not_answer_is_timed_out(tmp_path):
             client.call("facts", 0.2)
     finally:
         assert client.close() is None
+
+
+def test_closing_the_channel_waits_for_no_write_that_never_ends(tmp_path, monkeypatch):
+    monkeypatch.setattr(vllm_lab, "PING_INTERVAL", 600)
+    client = _scripted(tmp_path, script=DEAF)
+
+    def ping():
+        # More than a pipe holds: the one write waits for a reader.
+        with contextlib.suppress(OSError):
+            client._send({"op": "ping", "fill": "x" * 2**20})
+
+    closer = threading.Thread(target=client.close, args=(0.2,), daemon=True)
+    try:
+        threading.Thread(target=ping, daemon=True).start()
+        _until(client._send_lock.locked)
+        closer.start()
+        closer.join(30)
+        assert not closer.is_alive()
+    finally:
+        client.proc.kill()
+        client.close()
 
 
 def test_a_refused_run_says_all_its_launcher_sent_without_an_end_line(tmp_path, monkeypatch):
