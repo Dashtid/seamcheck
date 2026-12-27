@@ -8,6 +8,15 @@ import pytest
 from seamcheck import lab
 
 
+@pytest.fixture(autouse=True)
+def no_config_file(tmp_path_factory, monkeypatch):
+    """Whatever this machine holds, llama-server would find no config file."""
+    empty = str(tmp_path_factory.mktemp("settings"))
+    for name in ("PROGRAMDATA", "APPDATA", "XDG_CONFIG_HOME"):
+        monkeypatch.setenv(name, empty)
+    monkeypatch.setattr(lab, "_SYSTEM_CONFIG", empty)
+
+
 def test_port_in_use():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -110,6 +119,45 @@ def test_server_env_drops_engine_settings():
         "HUGGING_FACE_HUB_TOKEN": "t",
     }
     assert lab.server_env(env) == {"PATH": "p", "SystemRoot": "s"}
+
+
+def _config_file(root, folder="llama.cpp"):
+    path = root / folder / "config.ini"
+    path.parent.mkdir(parents=True)
+    path.write_text("ctx-size = 8\n", encoding="utf-8")
+    return str(path)
+
+
+def test_config_files_are_the_ones_llama_server_reads(tmp_path, monkeypatch):
+    # llama.cpp common/arg.cpp, common_params_apply_system_config: the system's, then the user's.
+    system, user, home = tmp_path / "system", tmp_path / "user", tmp_path / "home"
+    monkeypatch.setattr(lab, "_SYSTEM_CONFIG", str(system))
+    windows = {"PROGRAMDATA": str(system), "APPDATA": str(user), "HOME": str(home)}
+    posix = {"XDG_CONFIG_HOME": str(user), "HOME": str(home), "APPDATA": str(home)}
+    for env, on_windows in ((windows, True), (posix, False), ({}, True)):
+        assert lab.config_files(env, windows=on_windows) == []
+    in_home = _config_file(home / ".config")
+    assert lab.config_files({"HOME": str(home)}, windows=False) == [in_home]
+    both = [
+        _config_file(root, folder) for root in (system, user) for folder in ("llama.cpp", "llama")
+    ]
+    assert lab.config_files(windows, windows=True) == both
+    assert lab.config_files(posix, windows=False) == both
+    assert lab.config_files({}, windows=True) == []
+
+
+def test_no_llama_server_runs_while_it_would_read_a_config_file(tmp_path, monkeypatch):
+    config = _config_file(tmp_path / "user")
+    monkeypatch.setenv("APPDATA", str(tmp_path / "user"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "user"))
+    monkeypatch.setattr(lab, "port_in_use", lambda port: False)
+    monkeypatch.setattr(lab, "subprocess", None)  # nothing may be run
+    exe, model, work = tmp_path / "llama-server", tmp_path / "m.gguf", tmp_path / "work"
+    for run in (lambda: lab.engine_version(exe), lambda: lab.start(exe, model, work)):
+        with pytest.raises(RuntimeError, match="no record would show them") as info:
+            run()
+        assert config in str(info.value)
+    assert not work.exists()
 
 
 class _ExitedProcess:

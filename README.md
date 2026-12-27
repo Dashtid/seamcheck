@@ -249,14 +249,15 @@ llama-server with
 `--host 127.0.0.1 --port 9931 -c 4096 -np 1 --no-ui --offline --no-mmproj --cache-ram 0`, plus
 `--slot-save-path` and `--log-prompts-dir` inside the work directory, without the caller's
 `LLAMA_*`, `GGML_*` and Hugging Face environment variables; it probes every channel and stops the
-server. With `--no-chat-input-special`, `lab` also starts llama-server with that option (a build
-without it refuses to start), sets the record's `engine.mode` to `no-chat-input-special`, and
-skips the cross-check. Keep the work directory at `./work`, which `.gitignore` excludes: it holds
-raw server logs and rendered prompts. `summary` prints a record's table; given two or more
-records, it prints one column per record, headed by its Ollama mode (as in
+server. It refuses to run while llama-server would find a `config.ini` of the system's or the user's
+own, whose options no record would show. With `--no-chat-input-special`, `lab` also starts
+llama-server with that option (a build without it refuses to start), sets the record's `engine.mode`
+to `no-chat-input-special`, and skips the cross-check. Keep the work directory at `./work`, which
+`.gitignore` excludes: it holds raw server logs and rendered prompts. `summary` prints a record's
+table; given two or more records, it prints one column per record, headed by its Ollama mode (as in
 `native no-chat-input-special` for an `ollama-lab` run with that option), its llama-server build
-(followed by `no-chat-input-special` for a `lab` run with that option), or its transformers or
-vLLM engine, version and sanitizer mode (as in `transformers-serve 5.25.1 sanitizer:on` or
+(followed by `no-chat-input-special` for a `lab` run with that option), or its transformers or vLLM
+engine, version and sanitizer mode (as in `transformers-serve 5.25.1 sanitizer:on` or
 `vllm-render 0.35.0+cpu sanitizer:off`), or by its file name where two headings would be the same.
 
 To probe a llama-server you started yourself, create the slot directory first, start the server

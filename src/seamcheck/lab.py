@@ -6,7 +6,9 @@ rendered prompts into the run's work directory, never downloads anything
 host-memory prompt cache (--cache-ram 0) and serves no web UI (--no-ui). It
 starts without the caller's llama.cpp and Hugging Face environment variables,
 which llama-server would otherwise read as options (LLAMA_ARG_CONNECT opens a
-peer-to-peer tunnel, LLAMA_ARG_RPC sends work to other machines).
+peer-to-peer tunnel, LLAMA_ARG_RPC sends work to other machines). It does not
+start at all while a llama.cpp config file lies where llama-server looks for
+one: the options in it would apply too, and no record would show them.
 
 The server is stopped on normal exit, on errors and on Ctrl+C. If the Python
 process itself is killed outright, the server keeps running on 127.0.0.1 until
@@ -30,6 +32,7 @@ import os
 import socket
 import struct
 import subprocess
+import sys
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -46,11 +49,45 @@ _DROPPED_ENV_PREFIXES = ("LLAMA_", "GGML_", "HF_", "HUGGING_FACE_")
 # engine mode for a run started with it.
 NO_CHAT_INPUT_SPECIAL = "--no-chat-input-special"
 NO_CHAT_INPUT_SPECIAL_MODE = "no-chat-input-special"
+# The folders llama-server looks in for a config.ini, below the system's folder for settings and
+# the user's own (llama.cpp common/arg.cpp, common_params_apply_system_config). Older builds know
+# the first name only; a newer one reads both, and moves the user's file from the first to the
+# second.
+_CONFIG_FOLDERS = ("llama.cpp", "llama")
+_SYSTEM_CONFIG = "/etc"
 
 
 def server_env(environ: Mapping[str, str]) -> dict[str, str]:
     """The environment for the lab server: the caller's, minus engine settings."""
     return {k: v for k, v in environ.items() if not k.upper().startswith(_DROPPED_ENV_PREFIXES)}
+
+
+def config_files(
+    environ: Mapping[str, str], *, windows: bool = sys.platform == "win32"
+) -> list[str]:
+    """The config files llama-server would take options from, before its command line."""
+    if windows:
+        roots = [environ.get("PROGRAMDATA"), environ.get("APPDATA")]
+    else:
+        home = environ.get("HOME") or os.path.expanduser("~")
+        roots = [_SYSTEM_CONFIG, environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")]
+    places = [
+        os.path.join(root, folder, "config.ini")
+        for root in roots
+        if root
+        for folder in _CONFIG_FOLDERS
+    ]
+    return [place for place in places if os.path.exists(place)]
+
+
+def refuse_config_files() -> None:
+    """Raise while a config file would set options for the server that no record shows."""
+    found = config_files(os.environ)
+    if found:
+        raise RuntimeError(
+            f"llama-server would take options from {', '.join(found)}, and no record would "
+            "show them; move the file away for the run"
+        )
 
 
 @dataclass
@@ -75,8 +112,10 @@ def engine_version(exe: Path) -> str:
     """The build lines of `llama-server --version`: version, build, commit, compiler.
 
     Only those two lines are kept; anything else the binary prints stays out of
-    the record.
+    the record. A config file is refused here too: llama-server reads it before
+    it prints them.
     """
+    refuse_config_files()
     out = subprocess.run(  # noqa: S603 - the user names their own server binary
         [str(exe), "--version"],
         capture_output=True,
@@ -186,6 +225,7 @@ def start(
 ) -> LabServer:
     if port_in_use(port):
         raise RuntimeError(f"port {port} on {HOST} is already in use; pick another with --port")
+    refuse_config_files()
     # The server runs with the work directory as its cwd, so every path it is
     # given must be absolute.
     exe, model, work_dir = exe.resolve(), model.resolve(), work_dir.resolve()
