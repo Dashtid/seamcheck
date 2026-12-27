@@ -17,7 +17,8 @@ files into its run folder, reports the venv's facts, starts `vllm launch render`
 127.0.0.1:PORT and watches its sockets in the distro; WSL forwards the port to Windows'
 loopback. On Windows the helper's network watch also checks, in every poll, that 127.0.0.1:PORT
 listens and that no socket on PORT is off loopback, whatever process holds it (RenderWatch).
-Once all stopped, a record is marked aborted unless the server's access log is on, which the
+Once all stopped, a record is marked aborted if the launcher had ended by itself (early_end),
+as it does when the server exits, and unless the server's access log is on, which the
 launcher's own GET /health shows, and names no client but 127.0.0.1 (access_problem).
 
 The record names lab.json's paths by placeholders only (distro_roots). What only the lab may
@@ -160,6 +161,9 @@ TRIPPED = "the network watch saw a socket off loopback, or could not look"
 ACCESS_TRIPPED = (
     "the render server logged a request from a client other than 127.0.0.1, or logged no request"
 )
+# What an end line says after vllm-lab ended the launcher, by the end of its stdin or by stop.
+# With any other reason the launcher ended by itself, once it had stopped the server.
+ENDED_BY_VLLM_LAB = ("eof", "stop")
 SHARED_NAMESPACE = (
     "every WSL2 distro shares the VM's network namespace: a process in another distro can reach "
     f"127.0.0.1:{PORT}, and neither watch sees it"
@@ -580,13 +584,18 @@ def look_at_port(netstat_text: str, port: int) -> PortLook:
     return PortLook(off, listening)
 
 
+def not_listening(port: int) -> str:
+    """The port check's problem while HOST:port does not listen."""
+    return f"nothing listens on {HOST}:{port}"
+
+
 def port_check(netstat_text: str, port: int) -> list[str]:
     """What the Windows port check finds: a socket on `port` off loopback (127.0.0.1 or [::1]),
     and HOST:port not listening, as WSL's forwarding of the server's port shows it."""
     seen = look_at_port(netstat_text, port)
     problems = [f"a socket on {address}, off loopback" for address in seen.off_loopback]
     if not seen.listening:
-        problems.append(f"nothing listens on {HOST}:{port}")
+        problems.append(not_listening(port))
     return problems
 
 
@@ -600,9 +609,10 @@ def port_rows(netstat_text: str, port: int) -> list[str]:
     return rows
 
 
-def wait_forwarded(port: int, timeout: float) -> str:
+def wait_forwarded(port: int, timeout: float, check: Callable[[], None]) -> str:
     """Wait until Windows shows HOST:port listening, as WSL forwards the server's port; a socket
-    on it off loopback refuses the run at once. Returns the netstat table that showed it."""
+    on it off loopback refuses the run at once, as does what `check` raises: a launcher that
+    has ended says why no port shows. Returns the netstat table that showed it."""
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -618,10 +628,10 @@ def wait_forwarded(port: int, timeout: float) -> str:
             )
         if seen.listening:
             return text
+        check()
         if time.monotonic() >= deadline:
             raise NetworkError(
-                f"at ready, nothing listens on {HOST}:{port} on Windows: WSL did not forward the "
-                "server's port"
+                f"at ready, {not_listening(port)} on Windows: WSL did not forward the server's port"
             )
         time.sleep(0.25)
 
@@ -655,6 +665,16 @@ def _last_line(path: Path) -> str:
     except OSError:
         return ""
     return next((line.strip()[:200] for line in reversed(lines) if line.strip()), "")
+
+
+def early_end(end: Mapping[str, Any]) -> str:
+    """Why the launcher ended by itself, from its end line, in words a record may carry."""
+    why = end.get("why")
+    if why == "exit":
+        return f"the render server exited with code {end.get('code')}"
+    if why == "heartbeat":
+        return "the launcher lost vllm-lab's heartbeat and stopped the server"
+    return f"the launcher ended during the run ({why})"
 
 
 class LauncherClient:
@@ -767,12 +787,13 @@ class LauncherClient:
                 value = message.get(key)
                 if _is_int(value):
                     seen[f"peak_{key}"] = max(seen[f"peak_{key}"], value)
+            lowest = seen["lowest_available"]
             if available is not None:
-                lowest = seen["lowest_available"]
                 seen["lowest_available"] = available if lowest is None else min(lowest, available)
         if available is None:
             self._add_trouble("the VM's available memory could not be read: the run stops")
-        elif available < VM_FLOOR:
+        elif available < VM_FLOOR and (lowest is None or lowest >= VM_FLOOR):
+            # Once, by the first reading below: each later one is another number.
             self._add_trouble(
                 f"the VM has {available / 2**20:.0f} MiB available, below "
                 f"{VM_FLOOR / 2**20:.0f} MiB: the run stops"
@@ -782,6 +803,13 @@ class LauncherClient:
         """The server's log lines since ready, and what the memory events said, so far."""
         with self._state:
             return list(self.lines), dict(self.memory)
+
+    @property
+    def trouble(self) -> list[str]:
+        """The trouble reported so far: too little memory in the VM, or a line that is not the
+        protocol's."""
+        with self._state:
+            return list(self._trouble)
 
     def why(self) -> str:
         """Why the channel ended, as far as vllm-lab can tell: the end line's reason, or the last
@@ -826,21 +854,18 @@ class LauncherClient:
     def check(self) -> None:
         """Raise NetworkError once the launcher's watch has tripped, LabError once it has ended
         otherwise or reported trouble."""
+        # Read before `end`, which _take sets first: an ended channel then shows its end line.
+        ended = self.ended.is_set()
         with self._state:
             end, trouble = self.end, list(self._trouble)
         if end is not None:
-            problems = [str(problem) for problem in end.get("problems") or []]
-            why = end.get("why")
-            if why == "net":
+            if end.get("why") == "net":
+                problems = [str(problem) for problem in end.get("problems") or []]
                 raise NetworkError(
                     "the launcher's watch tripped in the distro: " + "; ".join(problems[:5])
                 )
-            if why == "exit":
-                raise LabError(f"the render server exited with code {end.get('code')}")
-            if why == "heartbeat":
-                raise LabError("the launcher lost vllm-lab's heartbeat and stopped the server")
-            raise LabError(f"the launcher ended during the run ({why})")
-        if self.ended.is_set():
+            raise LabError(early_end(end))
+        if ended:
             raise LabError(f"the launcher's channel closed during the run: {self.why()}")
         if trouble:
             raise LabError(trouble[0])
@@ -860,7 +885,9 @@ class LauncherClient:
 
 class RenderWatch(hf_lab.NetWatch):
     """The helper's NetWatch, which also stops the run once the launcher has (check()), and,
-    once armed, makes the Windows port check of `port` in every look (port_check)."""
+    while armed, makes the Windows port check of `port` in every look (port_check). A look
+    under way as the watch is armed or disarmed makes none: its table may be from before the
+    port showed, or from after the server was told to stop."""
 
     def __init__(
         self,
@@ -874,11 +901,17 @@ class RenderWatch(hf_lab.NetWatch):
         self.armed = False
         self.port_polls = 0
         self._port_problems: list[str] = []
+        # `armed` as this thread's look began, before it took its table.
+        self._table = threading.local()
         self.launcher: LauncherClient | None = None
+
+    def poll(self) -> None:
+        self._table.armed = self.armed
+        super().poll()
 
     def look(self, netstat_text: str, pids: Collection[int]) -> list[str]:
         found = super().look(netstat_text, pids)
-        if self.armed:
+        if self._table.armed and self.armed:
             problems = port_check(netstat_text, self.port)
             with self._lock:
                 self.port_polls += 1
@@ -892,9 +925,22 @@ class RenderWatch(hf_lab.NetWatch):
             return list(self._port_problems)
 
     def check(self) -> None:
-        super().check()
+        """Raise NetworkError once the watch has tripped, with the launcher's trouble beside it,
+        or else what the launcher reports. But the port of a server that stops by itself closes
+        before the launcher's end line says why: when the port is all that is missing, wait up
+        to END_TIMEOUT seconds for that line, and raise its reason first."""
+        lost = [not_listening(self.port)]
+        problems = self.problems
+        trouble: list[str] = []
         if self.launcher is not None:
-            self.launcher.check()
+            if problems == lost:
+                self.launcher.ended.wait(END_TIMEOUT)
+                problems = self.problems
+            if problems in ([], lost):
+                self.launcher.check()
+            trouble = self.launcher.trouble
+        if problems:
+            raise NetworkError("; ".join([*problems[:5], *trouble]))
 
 
 # --- refusals before the server starts -------------------------------------------------------
@@ -1134,9 +1180,13 @@ def network_block(
 ) -> tuple[dict[str, Any], list[str]]:
     """The record's network block, by side: the server's watch in the distro, from the
     launcher's end line; the helper's on Windows; and the Windows port check. Only a run whose
-    three sides each looked and found nothing carries NETWORK_CLAIM. Also what they found."""
+    three sides each looked and found nothing carries NETWORK_CLAIM. Also what they found. A
+    launcher that ended by itself had stopped the server: that its port closed is no problem
+    of the port check, and _finish marks the record aborted with the launcher's reason."""
     port = watch.port_problems
     helper = [problem for problem in watch.problems if problem not in port]
+    if end is not None and end.get("why") not in ENDED_BY_VLLM_LAB:
+        port = [problem for problem in port if problem != not_listening(watch.port)]
     server = [str(problem) for problem in (end or {}).get("problems") or []]
     polls = (end or {}).get("polls")
     if isinstance(polls, bool) or not isinstance(polls, int):
@@ -1335,7 +1385,7 @@ class _RenderRun(hf_lab.HelperRun):
         if f"{HOST}:{self.port}" not in listeners:
             raise LabError(f"the render server does not listen on {HOST}:{self.port} in the distro")
         self.labfacts["server"] = {"pid": ready.get("pid"), "listeners": listeners}
-        forwarded = wait_forwarded(self.port, FORWARD_TIMEOUT)
+        forwarded = wait_forwarded(self.port, FORWARD_TIMEOUT, launcher.check)
         self.labfacts["netstat_at_ready"] = port_rows(forwarded, self.port)
         self.watch.armed = True
         self.watch.poll()
@@ -1564,8 +1614,13 @@ def _finish(
 ) -> dict[str, Any]:
     """The verdicts that come once everything stopped; labfacts.json; the record, scrubbed and
     written. Problems of the shut-down are raised once the record is written."""
-    engine = record["engine"]
-    network, found = network_block(lab_run.watch, lab_run.end)
+    engine, end = record["engine"], lab_run.end
+    if end is not None and end.get("why") not in (*ENDED_BY_VLLM_LAB, "net"):
+        # The server stopped before vllm-lab stopped it. For `net`, the network block says why.
+        early = early_end(end)
+        print(f"[-] {early}: the record is marked aborted", file=sys.stderr)
+        hf_lab._mark_aborted(record, early)
+    network, found = network_block(lab_run.watch, end)
     engine["network"] = network
     if network["claim"] != hf_lab.NETWORK_CLAIM:
         for problem in found:
@@ -1586,7 +1641,7 @@ def _finish(
     facts = {
         **lab_run.labfacts,
         "memory": launcher.seen()[1] if launcher is not None else None,
-        "end": lab_run.end,
+        "end": end,
         "server_log": lines,
         "flagged": flagged,
         "preconditions": list(PRECONDITIONS),

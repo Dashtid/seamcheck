@@ -21,9 +21,11 @@ MemAvailable, which start compares with min_available as the launcher does;
 arguments for FakeRender; and --inject KIND with --after N, what happens once N render requests
 for the served model came: the end line the launcher would send for net, exit or heartbeat, a
 memory event below the floor for memory, and for port EXPOSED on stderr, from which the tests'
-netstat shows the port off loopback on Windows. The request that brings it is answered half a
-second later, once vllm-lab has read it; a run that has not read an event by then asks for more,
-and that next request waits 5 s.
+netstat shows the port off loopback on Windows. The launcher stops the server before it sends
+an end line, so STOPPED goes to stderr first: from then on that netstat shows no port. The
+request that brings it is answered half a second later, once vllm-lab has read it; a run that
+has not read an event by then asks for more, and that next request waits 5 s. With crash, the
+end line is exit's, and the request is not answered.
 """
 
 from __future__ import annotations
@@ -299,7 +301,12 @@ class FakeLauncher:
         elif kind == "port":
             print(EXPOSED, file=sys.stderr, flush=True)
         else:
-            self.end(kind, 1 if kind == "exit" else None, [NET_PROBLEM] if kind == "net" else [])
+            print(STOPPED, file=sys.stderr, flush=True)
+            died = kind in ("exit", "crash")
+            problems = [NET_PROBLEM] if kind == "net" else []
+            self.end("exit" if died else kind, 1 if died else None, problems)
+            if kind == "crash":
+                raise ConnectionAbortedError("the server died before it answered")
         time.sleep(0.5)
 
     def stream(self) -> None:
@@ -324,7 +331,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--available", type=int, default=4 * GIB)
     parser.add_argument("--no-content-format", action="store_true")
     parser.add_argument("--render")
-    parser.add_argument("--inject", choices=("net", "exit", "heartbeat", "memory", "port"))
+    kinds = ("net", "exit", "crash", "heartbeat", "memory", "port")
+    parser.add_argument("--inject", choices=kinds)
     parser.add_argument("--after", type=int, default=1)
     parser.add_argument("--log-interval", type=float, default=0.05)
     parser.add_argument("--memory-interval", type=float, default=0.2)

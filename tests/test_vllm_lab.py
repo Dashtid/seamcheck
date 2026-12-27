@@ -11,10 +11,12 @@ everywhere. lab.json's paths are synthetic, and test_results' LOCAL matches none
 import base64
 import dataclasses
 import datetime
+import functools
 import hashlib
 import json
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -700,6 +702,43 @@ def test_the_port_check_runs_in_every_look_once_armed(monkeypatch):
         watch.check()
 
 
+def test_a_look_under_way_as_the_watch_is_armed_or_disarmed_skips_the_port(monkeypatch):
+    watch = vllm_lab.RenderWatch(set, port=8791)
+
+    def netstat():
+        # The main thread arms the watch during the first look, whose table is from before
+        # the port showed, and disarms it during the second, as the server stops.
+        watch.armed = not watch.armed
+        return QUIET
+
+    monkeypatch.setattr(hf_lab, "_netstat", netstat)
+    watch.poll()
+    watch.poll()
+    watch.check()
+    assert (watch.polls, watch.port_polls) == (2, 0)
+
+
+def test_a_look_goes_by_the_flag_its_own_thread_read(monkeypatch):
+    watch = vllm_lab.RenderWatch(set, port=8791)
+    tables = [QUIET, FORWARDED]
+
+    def netstat():
+        table = tables.pop(0)
+        if table == QUIET:
+            # While this look is under way, another thread arms the watch and looks itself, as
+            # the main thread does at ready.
+            watch.armed = True
+            other = threading.Thread(target=watch.poll)
+            other.start()
+            other.join()
+        return table
+
+    monkeypatch.setattr(hf_lab, "_netstat", netstat)
+    watch.poll()
+    watch.check()
+    assert (watch.polls, watch.port_polls) == (2, 1)
+
+
 def test_a_netstat_that_fails_trips_the_port_check(monkeypatch):
     def failing():
         raise subprocess.CalledProcessError(1, "netstat")
@@ -711,7 +750,7 @@ def test_a_netstat_that_fails_trips_the_port_check(monkeypatch):
     with pytest.raises(NetworkError, match="the network watch could not look: CalledProcessError"):
         watch.check()
     with pytest.raises(NetworkError, match="netstat failed"):
-        vllm_lab.wait_forwarded(8791, 60)
+        vllm_lab.wait_forwarded(8791, 60, _still_up)
 
 
 def test_the_watch_stops_the_run_once_the_launcher_has():
@@ -725,16 +764,149 @@ def test_the_watch_stops_the_run_once_the_launcher_has():
         watch.check()
 
 
+class Stopping:
+    """Stands in for a LauncherClient whose server stopped by itself: its end line, `error` as
+    check() raises it, comes once a run waits for it, or came before if `told`. With no error it
+    never comes. `waits` keeps how long each wait would have been."""
+
+    trouble = ()
+
+    def __init__(self, error=None, *, told=False):
+        self.ended, self.error, self.told, self.waits = self, error, told, []
+
+    def wait(self, timeout):
+        self.waits.append(timeout)
+
+    def check(self):
+        if (self.told or self.waits) and self.error is not None:
+            raise self.error
+
+
+def test_a_port_that_is_gone_waits_for_the_launcher_to_say_why(monkeypatch):
+    watch = _watched(monkeypatch, QUIET)
+    watch.launcher = Stopping(LabError("the render server exited with code 1"))
+    with pytest.raises(LabError, match="the render server exited with code 1"):
+        watch.check()
+    # A launcher that has nothing to say leaves it to the port check.
+    watch.launcher = Stopping()
+    with pytest.raises(NetworkError, match="^nothing listens on 127.0.0.1:8791$"):
+        watch.check()
+    assert watch.launcher.waits == [vllm_lab.END_TIMEOUT]
+
+
+def test_a_port_that_goes_while_the_run_checks_waits_for_the_launcher_too(monkeypatch):
+    watch = _watched(monkeypatch, FORWARDED)
+
+    class Closing(Stopping):
+        def check(self):
+            # The watch's thread sees the port gone while the run asks the launcher.
+            monkeypatch.setattr(hf_lab, "_netstat", lambda: QUIET)
+            watch.poll()
+            super().check()
+
+    watch.launcher = Closing(LabError("the render server exited with code 1"))
+    watch.check()  # the port was there as the check began: the next one meets its loss
+    assert watch.launcher.waits == []
+    with pytest.raises(LabError, match="the render server exited with code 1"):
+        watch.check()
+    assert watch.launcher.waits == [vllm_lab.END_TIMEOUT]
+
+
+def test_a_socket_off_loopback_seen_during_the_wait_comes_before_the_launchers_reason(monkeypatch):
+    watch = _watched(monkeypatch, QUIET)
+
+    class Exposing(Stopping):
+        def wait(self, timeout):
+            super().wait(timeout)
+            monkeypatch.setattr(hf_lab, "_netstat", lambda: QUIET + _row("0.0.0.0:8791"))
+            watch.poll()
+
+    watch.launcher = Exposing(LabError("the render server exited with code 1"))
+    both = "^nothing listens on 127.0.0.1:8791; a socket on 0.0.0.0:8791, off loopback$"
+    with pytest.raises(NetworkError, match=both):
+        watch.check()
+
+
+def test_a_port_that_is_there_waits_for_nothing(monkeypatch):
+    watch = _watched(monkeypatch, FORWARDED)
+    watch.launcher = Stopping(LabError("the render server exited with code 1"))
+    watch.check()
+    assert watch.launcher.waits == []
+
+
+@pytest.mark.parametrize("told", [False, True], ids=["launcher-silent", "launcher-ended"])
+@pytest.mark.parametrize("table", [FORWARDED, QUIET], ids=["port-there", "port-gone"])
+@pytest.mark.parametrize(
+    "seen, problem",
+    [
+        (_row("0.0.0.0:8791"), "a socket on 0.0.0.0:8791, off loopback"),
+        (
+            _row("10.0.0.5:50000", 4343, state="ESTABLISHED", remote="192.0.2.7:443"),
+            "process 4343 has a connection to 192.0.2.7:443",
+        ),
+    ],
+    ids=["port", "helper"],
+)
+def test_a_socket_off_loopback_stops_the_run_at_once_whatever_the_launcher_says(
+    monkeypatch, seen, problem, table, told
+):
+    # Before there is a record, what check() raises is what the command prints.
+    watch = _watched(monkeypatch, table + seen, pids=(4343,))
+    watch.launcher = Stopping(LabError("the render server exited with code 1"), told=told)
+    with pytest.raises(NetworkError, match=problem):
+        watch.check()
+    assert watch.launcher.waits == []
+
+
+# What vllm-lab says of a memory event below VM_FLOOR.
+LOW_MEMORY = "the VM has 100 MiB available, below 512 MiB: the run stops"
+
+
+def _memory(*readings):
+    """The launcher's memory event for each of `readings`, in MiB."""
+    return [{"event": "memory", "available": mib * 2**20} for mib in readings]
+
+
+@pytest.mark.parametrize("table", [FORWARDED, QUIET], ids=["port-there", "port-gone"])
+def test_a_socket_off_loopback_hides_no_trouble_the_launcher_reported(monkeypatch, table):
+    # The run stops here: no later check comes to say it.
+    exposed = [f"10.0.0.{host}:8791" for host in range(1, 7)]
+    watch = _watched(monkeypatch, table + "".join(map(_row, exposed)))
+    watch.launcher = Stopping()
+    watch.launcher.trouble = [LOW_MEMORY, "the launcher sent a line that is not a JSON object"]
+    with pytest.raises(NetworkError) as caught:
+        watch.check()
+    # The error names five of the problems, and all the trouble.
+    problems = [f"a socket on {local}, off loopback" for local in exposed[:5]]
+    assert str(caught.value) == "; ".join([*problems, *watch.launcher.trouble])
+
+
+def _still_up():
+    """The launcher's check() while its server runs."""
+
+
 def test_the_server_counts_as_up_once_windows_shows_its_port_forwarded(monkeypatch):
     monkeypatch.setattr(hf_lab, "_netstat", lambda: FORWARDED)
-    assert vllm_lab.wait_forwarded(8791, 60) == FORWARDED
+    assert vllm_lab.wait_forwarded(8791, 60, _still_up) == FORWARDED
     monkeypatch.setattr(hf_lab, "_netstat", lambda: QUIET)
     with pytest.raises(NetworkError, match="WSL did not forward the server's port"):
-        vllm_lab.wait_forwarded(8791, 0)
+        vllm_lab.wait_forwarded(8791, 0, _still_up)
     # A socket off loopback refuses the run at once, however long the wait.
     monkeypatch.setattr(hf_lab, "_netstat", lambda: QUIET + _row("0.0.0.0:8791"))
     with pytest.raises(NetworkError, match="at ready, a socket on port 8791 is off loopback"):
-        vllm_lab.wait_forwarded(8791, 60)
+        vllm_lab.wait_forwarded(8791, 60, _still_up)
+
+
+@pytest.mark.parametrize("timeout", [0, 60])
+def test_a_server_that_stops_before_its_port_shows_says_why_at_once(monkeypatch, timeout):
+    tables = iter([QUIET])
+    monkeypatch.setattr(hf_lab, "_netstat", lambda: next(tables))
+
+    def stopped():
+        raise LabError("the render server exited with code 1")
+
+    with pytest.raises(LabError, match="the render server exited with code 1"):
+        vllm_lab.wait_forwarded(8791, timeout, stopped)
 
 
 def test_the_port_counts_as_free_once_no_process_holds_it(monkeypatch):
@@ -1198,10 +1370,10 @@ def test_the_servers_environment_names_its_paths_by_placeholders():
     }
 
 
-def _watched(monkeypatch, table, *, armed=True):
-    """A RenderWatch that looked twice at `table`."""
+def _watched(monkeypatch, table, *, armed=True, pids=()):
+    """A RenderWatch over the processes `pids` that looked twice at `table`."""
     monkeypatch.setattr(hf_lab, "_netstat", lambda: table)
-    watch = vllm_lab.RenderWatch(set, port=8791)
+    watch = vllm_lab.RenderWatch(lambda: set(pids), port=8791)
     watch.armed = armed
     watch.poll()
     watch.poll()
@@ -1212,12 +1384,15 @@ END = {"event": "end", "why": "eof", "code": None, "polls": 5, "problems": [], "
 
 
 def test_a_run_whose_three_sides_looked_and_found_nothing_carries_the_claim(monkeypatch):
-    network, found = vllm_lab.network_block(_watched(monkeypatch, FORWARDED), END)
+    watch = _watched(monkeypatch, FORWARDED)
+    watch.armed = False
+    watch.poll()  # a look that makes no port check
+    network, found = vllm_lab.network_block(watch, END)
     assert network == {
         "claim": hf_lab.NETWORK_CLAIM,
         "sides": {
             "server": {"polls": 5, "violations": 0},
-            "helper": {"polls": 2, "violations": 0},
+            "helper": {"polls": 3, "violations": 0},
             "windows_port": {"polls": 2, "violations": 0},
         },
     }
@@ -1242,10 +1417,20 @@ def test_a_run_whose_three_sides_looked_and_found_nothing_carries_the_claim(monk
             {"windows_port": 1},
             ["a socket on 0.0.0.0:8791, off loopback"],
         ),
+        (QUIET, END, True, {"windows_port": 1}, ["nothing listens on 127.0.0.1:8791"]),
+        (QUIET, None, True, {"windows_port": 1}, ["nothing listens on 127.0.0.1:8791"]),
         (FORWARDED, {**END, "polls": 0}, True, {}, []),
         (FORWARDED, END, False, {}, []),
     ],
-    ids=["no-end-line", "server-side", "windows-port", "server-never-looked", "port-unchecked"],
+    ids=[
+        "no-end-line",
+        "server-side",
+        "windows-port",
+        "port-gone",
+        "port-gone-and-no-end-line",
+        "server-never-looked",
+        "port-unchecked",
+    ],
 )
 def test_a_side_that_tripped_or_never_looked_trips_the_run(
     monkeypatch, table, end, armed, sides, found
@@ -1255,6 +1440,48 @@ def test_a_side_that_tripped_or_never_looked_trips_the_run(
     violations = {side: counts["violations"] for side, counts in network["sides"].items()}
     assert violations == {"server": 0, "helper": 0, "windows_port": 0, **sides}
     assert all(any(text in problem for problem in problems) for text in found)
+
+
+def test_a_launcher_that_ended_by_itself_had_closed_the_port(monkeypatch):
+    end = {**END, "why": "exit", "code": 1}
+    network, problems = vllm_lab.network_block(_watched(monkeypatch, QUIET), end)
+    assert (network["claim"], problems) == (hf_lab.NETWORK_CLAIM, [])
+    # Whatever else the port check found still counts.
+    table = QUIET + _row("0.0.0.0:8791")
+    network, problems = vllm_lab.network_block(_watched(monkeypatch, table), end)
+    assert (network["claim"], problems) == (
+        hf_lab.NETWORK_TRIPPED,
+        ["a socket on 0.0.0.0:8791, off loopback"],
+    )
+
+
+@pytest.mark.parametrize(
+    "why, aborted",
+    [
+        ("eof", None),
+        ("stop", None),
+        ("exit", "the render server exited with code 3"),
+        ("heartbeat", "the launcher lost vllm-lab's heartbeat and stopped the server"),
+        ("signal", "the launcher ended during the run (signal)"),
+        ("error", "the launcher ended during the run (error)"),
+    ],
+)
+def test_a_record_says_that_the_launcher_ended_by_itself(
+    tmp_path, monkeypatch, capsys, why, aborted
+):
+    # As late as after the last channel, where no check of the run can meet the end line.
+    lab_run = _render_run(tmp_path, FakeWsl())
+    assert lab_run.shut_down() == []
+    lab_run.watch = _watched(monkeypatch, FORWARDED)
+    lab_run.end = {**END, "why": why, "code": 3 if why == "exit" else None}
+    lab_run.ready_log = [_access("127.0.0.1:50000")]
+    out = tmp_path / "records" / "render.json"
+    record = vllm_lab._finish(lab_run, {"run": {}, "engine": {}}, out, [])
+    assert record["run"].get("aborted") == aborted
+    lines = [line for line in capsys.readouterr().err.splitlines() if line.startswith("[-]")]
+    assert lines == ([f"[-] {aborted}: the record is marked aborted"] if aborted else [])
+    assert record["engine"]["network"]["claim"] == hf_lab.NETWORK_CLAIM
+    assert json.loads(out.read_text(encoding="utf-8")) == record
 
 
 def test_labfacts_go_beside_the_record_and_never_into_a_git_work_tree(tmp_path):
@@ -1365,7 +1592,7 @@ def test_the_launcher_client_speaks_the_launchers_protocol(tmp_path, monkeypatch
         ("net", NetworkError, "the launcher's watch tripped in the distro: process 4243 has"),
         ("exit", LabError, "the render server exited with code 1"),
         ("heartbeat", LabError, "the launcher lost vllm-lab's heartbeat and stopped the server"),
-        ("memory", LabError, "the VM has 100 MiB available, below 512 MiB: the run stops"),
+        ("memory", LabError, LOW_MEMORY),
     ],
     ids=["net", "exit", "heartbeat", "memory"],
 )
@@ -1479,6 +1706,37 @@ def test_trouble_on_the_launchers_channel_stops_the_run(tmp_path, line, message)
     try:
         _until(lambda: _check_error(client) is not None)
         assert str(_check_error(client)) == message
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize(
+    "readings",
+    [(100, 97, 103), (4096, 100, 97, 103)],
+    ids=["low-from-the-start", "low-later"],
+)
+def test_too_little_memory_in_the_vm_is_said_once(tmp_path, readings):
+    client = _scripted(tmp_path, *map(json.dumps, _memory(*readings)))
+    try:
+        _until(lambda: client.seen()[1]["events"] == len(readings))
+        assert client.trouble == [LOW_MEMORY]
+        assert client.seen()[1]["lowest_available"] == 97 * 2**20
+    finally:
+        client.close()
+
+
+def test_an_end_line_that_comes_while_the_run_checks_still_says_why(tmp_path, monkeypatch):
+    client = _scripted(tmp_path)
+    is_set = client.ended.is_set
+
+    def meanwhile():
+        client._take({"event": "end", "why": "net", "problems": [launcher_fake.NET_PROBLEM]})
+        return is_set()
+
+    monkeypatch.setattr(client.ended, "is_set", meanwhile)
+    try:
+        with pytest.raises(NetworkError, match="the launcher's watch tripped in the distro"):
+            client.check()
     finally:
         client.close()
 
@@ -1982,24 +2240,40 @@ def test_a_request_run_records_the_content_format_the_server_detected(tmp_path, 
     assert record["run"]["aborted"] == "SanitizerRefusedError before channel 1 of 4"
 
 
+# What a record says of a launcher that ended by itself, for --inject's exit, crash and
+# heartbeat.
+EXITED = "the render server exited with code 1"
+UNHEARD = "the launcher lost vllm-lab's heartbeat and stopped the server"
+
+
 @WINDOWS_ONLY
 @pytest.mark.parametrize(
     "kind, aborted, claim",
     [
         ("net", f"NetworkError in channel 1 of 4; {vllm_lab.TRIPPED}", hf_lab.NETWORK_TRIPPED),
-        ("exit", "LabError in channel 1 of 4", hf_lab.NETWORK_CLAIM),
-        ("heartbeat", "LabError in channel 1 of 4", hf_lab.NETWORK_CLAIM),
+        ("exit", f"LabError in channel 1 of 4; {EXITED}", hf_lab.NETWORK_CLAIM),
+        ("crash", f"RenderError in channel 1 of 4; {EXITED}", hf_lab.NETWORK_CLAIM),
+        ("heartbeat", f"LabError in channel 1 of 4; {UNHEARD}", hf_lab.NETWORK_CLAIM),
         ("memory", "LabError in channel 1 of 4", hf_lab.NETWORK_CLAIM),
     ],
-    ids=["net", "exit", "heartbeat", "memory"],
+    ids=["net", "exit", "crash", "heartbeat", "memory"],
 )
 def test_trouble_the_launcher_reports_mid_run_aborts_the_record(
     tmp_path, monkeypatch, kind, aborted, claim
 ):
+    # The watch looks often enough to see the port of a stopped server gone before the run
+    # goes on.
+    often = functools.partial(vllm_lab.RenderWatch, interval=0.05)
+    monkeypatch.setattr(vllm_lab, "RenderWatch", often)
     record, port = _render(tmp_path, monkeypatch, flags=("--inject", kind))
     assert record["run"]["aborted"] == aborted
-    assert record["engine"]["network"]["claim"] == claim
-    assert record["engine"]["network"]["sides"]["server"]["violations"] == (kind == "net")
+    network = record["engine"]["network"]
+    assert network["claim"] == claim
+    assert {side: counts["violations"] for side, counts in network["sides"].items()} == {
+        "server": int(kind == "net"),
+        "helper": 0,
+        "windows_port": 0,
+    }
     assert (tmp_path / "records" / "render.json").is_file()
     assert not lab.port_in_use(port)
     check_no_local_detail(record)
@@ -2219,3 +2493,19 @@ def test_a_server_port_windows_never_shows_is_refused_at_ready(tmp_path, monkeyp
     caught = _stopped(tmp_path, monkeypatch, forwarded=False)
     assert type(caught) is NetworkError
     assert "WSL did not forward the server's port" in str(caught)
+
+
+@WINDOWS_ONLY
+def test_a_server_that_exits_before_windows_shows_its_port_says_why(tmp_path, monkeypatch):
+    call = vllm_lab.LauncherClient.call
+
+    def then_exits(client, op, timeout, **args):
+        answer = call(client, op, timeout, **args)
+        if op == "start":
+            client._take({**END, "why": "exit", "code": 1})
+        return answer
+
+    monkeypatch.setattr(vllm_lab.LauncherClient, "call", then_exits)
+    monkeypatch.setattr(vllm_lab, "FORWARD_TIMEOUT", 0.5)
+    caught = _stopped(tmp_path, monkeypatch, forwarded=False)
+    assert (type(caught), str(caught)) == (LabError, EXITED)

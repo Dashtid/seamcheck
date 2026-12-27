@@ -13,6 +13,7 @@ import ctypes
 import errno
 import gc
 import hashlib
+import http.client
 import importlib.util
 import io
 import ipaddress
@@ -120,6 +121,12 @@ def stat(pid, ppid, start, session, state="S", vsize=4096000, threads=1):
     """A /proc/<pid>/stat line, its command holding parentheses and spaces as a command may."""
     fields = [state, ppid, session, session, 0, -1, 4194560, *[0] * 10, threads, 0, start, vsize]
     return f"{pid} (vllm (render) x) " + " ".join(map(str, [*fields, 100])) + "\n"
+
+
+def reaped(pid, start):
+    """The stat line of a process or a thread reaped since the read found it: it has no parent,
+    group, session, memory or threads any more (fs/proc/array.c, do_task_stat)."""
+    return stat(pid, 0, start, -1, "X", vsize=0, threads=0)
 
 
 class FakeProc(render.Proc):
@@ -246,9 +253,10 @@ def fake(tcp=(SERVER_ROW,), tcp6=(), udp=(), udp6=(), own=True):
 
 
 def watching(proc, listening=True):
-    """A watch over the server's tree, once the server is ready unless `listening` is false."""
+    """A watch over the server's tree, once the server is ready unless `listening` is false. As
+    in a run, the tree of the facts script, which is gone, comes first."""
     watch = render.Watch(proc, OWN)
-    watch.trees = (render.Tree(proc, SERVER, START),)
+    watch.trees = (render.Tree(proc, 90, START - 10), render.Tree(proc, SERVER, START))
     watch.server_listening = listening
     return watch
 
@@ -353,6 +361,14 @@ def test_a_stat_line_reads_after_the_commands_last_parenthesis():
         render.parse_stat(stat(4242, 1, 777, 4242, vsize=-1))
     with pytest.raises(ValueError, match="not a number"):
         render.parse_stat(stat(4242, 1, 777, 4242, threads="x"))
+
+
+def test_the_stat_of_a_process_reaped_as_it_is_read_says_that_it_is_gone():
+    with pytest.raises(ProcessLookupError, match="reaped"):
+        render.parse_stat(reaped(4242, 777))
+    # A session of -1 beside a parent is nothing the kernel prints.
+    with pytest.raises(ValueError, match="not a number"):
+        render.parse_stat(stat(4242, 1, 777, -1))
 
 
 @pytest.mark.parametrize(
@@ -1528,13 +1544,16 @@ def test_a_look_that_fails_trips_the_watch(how, problem):
 
 
 @pytest.mark.parametrize(
-    "how", ["stat", "fd folder", "reused", "exiting", "link", "zombie", "tasks"]
+    "how", ["stat", "reaped", "fd folder", "reused", "exiting", "link", "zombie", "tasks"]
 )
 def test_a_process_that_exits_while_it_is_read_is_skipped(how):
     proc = fake(tcp=[SERVER_ROW, row(ANY4, 9000, inode=HELD)])
     if how == "stat":
         # Listed, then gone before its stat is read.
         proc.errors[(str(CHILD), "stat")] = FileNotFoundError("gone")
+    elif how == "reaped":
+        # Listed, then reaped as its stat is read.
+        proc.stats[CHILD] = reaped(CHILD, START + 50)
     elif how == "tasks":
         # Gone before its threads are listed.
         proc.errors[("task", CHILD)] = FileNotFoundError("gone")
@@ -1572,7 +1591,7 @@ def test_a_zombie_whose_other_threads_run_has_its_files_read_through_them():
     assert watching(proc).look().problems == ["process 101 listens on 0.0.0.0:9000"]
 
 
-@pytest.mark.parametrize("how", ["gone", "exiting", "dead"])
+@pytest.mark.parametrize("how", ["gone", "reaped", "exiting", "dead"])
 def test_a_thread_that_exits_while_it_is_read_is_skipped(how):
     proc = fake(tcp=[SERVER_ROW, row(ANY4, 9000, inode=8000)])
     proc.thread(CHILD, THREAD, START + 60, fds=["socket:[8000]"])
@@ -1580,6 +1599,9 @@ def test_a_thread_that_exits_while_it_is_read_is_skipped(how):
     if how == "gone":
         # Listed, then released before its stat is read.
         proc.errors[(str(CHILD), "task", str(THREAD), "stat")] = FileNotFoundError("gone")
+    elif how == "reaped":
+        # Listed, then released as its stat is read.
+        proc.threads[CHILD][THREAD] = reaped(THREAD, START + 60)
     elif how == "exiting":
         # Its memory let go: its fd folder is root's now.
         proc.thread(CHILD, THREAD, START + 60, vsize=0, fds=["socket:[8000]"])
@@ -1609,6 +1631,93 @@ def test_after_ready_a_look_without_the_servers_listener_trips_the_watch(tcp):
         "the server's processes do not listen on 127.0.0.1:8791"
     ]
     assert watching(fake(tcp=tcp), listening=False).look().problems == []
+
+
+@pytest.mark.parametrize(
+    "how",
+    [
+        "gone",
+        "gone as listed",
+        "reaped",
+        "reused",
+        "zombie",
+        "exiting",
+        "thread exiting",
+        "gone before",
+        "reused before",
+    ],
+)
+def test_a_server_that_exited_has_no_listener_to_miss(monkeypatch, how):
+    # Its exit ends the launcher with its own reason: a look that comes first takes none.
+    now = {
+        "reaped": reaped(SERVER, START),
+        "reused": stat(SERVER, 1, START + 900, 999),
+        "zombie": stat(SERVER, 1, START, SERVER, "Z"),
+        # Its memory let go, its files closed, not yet dead by its stat.
+        "exiting": stat(SERVER, 1, START, SERVER, "R", vsize=0),
+        # Its first thread is dead, and another only as far as that.
+        "thread exiting": stat(SERVER, 1, START, SERVER, "Z", vsize=0, threads=2),
+    }
+    proc = fake(tcp=[])
+    read = proc.read
+
+    def exit_first(*parts):
+        # The server exits after its fds were read, just before the tables are.
+        if parts == ("net", "tcp"):
+            proc.stats.pop(SERVER, None)
+            if how in now:
+                proc.stats[SERVER] = now[how]
+            if how == "thread exiting":
+                proc.thread(SERVER, THREAD, START + 60, "R", vsize=0)
+            if how == "gone as listed":
+                # Released between the lookup of its folder and the listing of its threads.
+                proc.errors[("task", SERVER)] = ProcessLookupError("gone")
+        return read(*parts)
+
+    if how == "gone before":
+        del proc.stats[SERVER]
+    elif how == "reused before":
+        proc.stats[SERVER] = now["reused"]
+    else:
+        monkeypatch.setattr(proc, "read", exit_first)
+    assert watching(proc).look().problems == []
+
+
+def test_a_childs_exit_excuses_no_missing_listener(monkeypatch):
+    proc = fake(tcp=[])
+    read = proc.read
+
+    def child_exits(*parts):
+        # The server's child exits during the look; the server runs, and listens no more.
+        if parts == ("net", "tcp"):
+            proc.stats.pop(CHILD, None)
+        return read(*parts)
+
+    monkeypatch.setattr(proc, "read", child_exits)
+    assert watching(proc).look().problems == [
+        "the server's processes do not listen on 127.0.0.1:8791"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tcp", "problems"),
+    [
+        ([SERVER_ROW], []),
+        ([], ["the server's processes do not listen on 127.0.0.1:8791"]),
+        (
+            [row("127.0.0.1", 8791, inode=777)],
+            ["the server's processes do not listen on 127.0.0.1:8791"],
+        ),
+    ],
+    ids=["listens", "listens-no-more", "another-listens"],
+)
+def test_a_server_whose_first_thread_exited_has_not_while_another_runs(tcp, problems):
+    # The zombie's fd folder is root's, and the thread that runs holds the server's files.
+    proc = fake(tcp=tcp)
+    proc.stats[SERVER] = stat(SERVER, 1, START, SERVER, "Z", vsize=0, threads=2)
+    proc.errors[("fd", SERVER)] = PermissionError("root's")
+    proc.thread(SERVER, THREAD, START + 60, fds=[f"socket:[{SERVED}]"])
+    assert watching(proc).look().problems == problems
 
 
 def test_the_servers_listener_may_show_in_tcp6_on_mapped_loopback():
@@ -1746,6 +1855,135 @@ def test_start_refuses_below_min_available_bytes_of_memavailable(monkeypatch):
         launcher.start(request | {"min_available": -1})
     with pytest.raises(render.BadRequest, match="min_available must be an integer"):
         launcher.start(request | {"min_available": float(available)})
+
+
+# As vllm-lab reads the end line that follows, so that a refused run says it once.
+EXITED_EARLY = vllm_lab.early_end({"why": "exit", "code": 3})
+
+
+@pytest.mark.parametrize("healthy", [False, True], ids=["no-answer", "settling"])
+@pytest.mark.parametrize(
+    ("why", "signalled", "code", "reason"),
+    [
+        ("exit", False, 3, EXITED_EARLY),
+        # The launcher has noticed its exit and is about to end for it.
+        (None, False, 3, EXITED_EARLY),
+        # The kill that follows a trip makes the server exit too.
+        ("net", False, -9, "the server was stopped before ready (net)"),
+        ("heartbeat", False, None, "the server was stopped before ready (heartbeat)"),
+        (None, True, None, "the server was stopped before ready (signal)"),
+    ],
+    ids=["exit", "exit-noticed", "net", "heartbeat", "signal"],
+)
+def test_the_wait_for_ready_ends_with_the_reason(
+    monkeypatch, why, signalled, code, reason, healthy
+):
+    launcher = render.Launcher(io.BytesIO(), io.BytesIO(), proc=FakeProc())
+    launcher._why, launcher._signalled = why, signalled
+    launcher._wake.set()
+    monkeypatch.setattr(render, "_healthy", lambda: healthy)
+    group = SimpleNamespace(exited=threading.Event(), code=code)
+    if code is not None:
+        group.exited.set()
+    with pytest.raises(render.LauncherError) as caught:
+        launcher._wait_ready(group)
+    assert str(caught.value) == reason
+
+
+class Started:
+    """The group start gets for a server that is up. While start waits for its exit, the launcher
+    ends for `why`, unless None, and the server's exit status, `code`, is known; `waits` keeps
+    how long each wait would have been. `killed` once a trip has killed it."""
+
+    def __init__(self, launcher, why=None, code=None):
+        self.popen = SimpleNamespace(pid=SERVER, stdout=None)
+        self.tree = render.Tree(launcher.proc, SERVER, START)
+        self.launcher, self.why, self.status = launcher, why, code
+        self.exited, self.code, self.waits, self.killed = self, None, [], False
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout):
+        self.waits.append(timeout)
+        self.code = self.status
+        if self.why is not None:
+            self.launcher._end(self.why)
+
+    def is_set(self):
+        return self.code is not None
+
+
+def starting(monkeypatch, tcp, *, exits=False, **end):
+    """Have a launcher start a server whose rows are `tcp`, and which answers /health at once; it
+    exits right after that if `exits`. Returns the launcher, the server's group (Started, with
+    `end`) and the error start raised, None when it answered."""
+    proc = fake(tcp=[])
+    launcher = render.Launcher(io.BytesIO(), io.BytesIO(), proc=proc)
+    launcher._run, launcher._venv = RUN, VENV
+    launcher._watch = render.Watch(proc, OWN)
+    group = Started(launcher, **end)
+
+    def spawn(*args):
+        proc.files[("net", "tcp")] = table(row("127.0.0.1", 41000, inode=OWN), *tcp)
+        return group
+
+    def wait_ready(group):
+        # The watch's thread looks until then, so its tree holds the server's child.
+        launcher._watch.look()
+        if exits:
+            del proc.stats[SERVER]
+
+    monkeypatch.setattr(launcher, "_spawn", spawn)
+    monkeypatch.setattr(launcher, "_wait_ready", wait_ready)
+    try:
+        launcher.start({"id": 4, "op": "start", "mode": "off", "min_available": 0})
+    except render.LauncherError as err:
+        return launcher, group, str(err)
+    finally:
+        launcher._wake.set()  # ends the thread that reports the memory
+    return launcher, group, None
+
+
+def test_start_answers_ok_once_its_look_finds_the_server_listening(monkeypatch):
+    launcher, group, error = starting(monkeypatch, [SERVER_ROW])
+    assert (error, group.waits) == (None, [])
+    answer = json.loads(launcher._stdout.getvalue().splitlines()[0])
+    assert (answer["id"], answer["ok"]["listeners"]) == (4, ["127.0.0.1:8791"])
+
+
+@pytest.mark.parametrize(
+    ("why", "code", "reason"),
+    [
+        ("exit", 3, EXITED_EARLY),
+        ("net", -9, "the server was stopped before ready (net)"),
+        (None, None, "the server does not listen on 127.0.0.1:8791 at ready"),
+    ],
+    ids=["exit", "net", "exit-unnoticed"],
+)
+@pytest.mark.parametrize("left", [[], [row("127.0.0.1", 9000, inode=HELD)]], ids=["none", "child"])
+def test_start_is_refused_when_the_server_is_gone_by_its_look(monkeypatch, left, why, code, reason):
+    # That a server which is gone does not listen is no problem to the look, whether or not a
+    # child of it still listens elsewhere.
+    launcher, group, error = starting(monkeypatch, left, exits=True, why=why, code=code)
+    assert error == reason
+    assert group.waits == [render.KILL_TIMEOUT]
+    # What it had logged goes out all the same.
+    assert launcher._streaming
+
+
+@pytest.mark.parametrize(
+    ("tcp", "problem"),
+    [
+        ([SERVER_ROW, row(ANY4, 9000, inode=HELD)], "process 101 listens on 0.0.0.0:9000"),
+        ([], "the server's processes do not listen on 127.0.0.1:8791"),
+    ],
+    ids=["off-loopback", "listens-no-more"],
+)
+def test_start_trips_on_what_its_own_look_finds(monkeypatch, tcp, problem):
+    launcher, group, error = starting(monkeypatch, tcp)
+    assert error == f"the network watch tripped at ready: {problem}"
+    assert (launcher._why, group.killed, group.waits) == ("net", True, [])
 
 
 class Stopping:
@@ -2429,9 +2667,14 @@ import os
 import socket
 import subprocess
 import sys
+import threading
+import time
 
 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
 print("pids", os.getpid(), child.pid, flush=True)
+# As vLLM's server has them: each goes through the server's exit on its own.
+for _ in range(8):
+    threading.Thread(target=time.sleep, args=(120,), daemon=True).start()
 with open(os.path.join(sys.argv[3], "config.json"), encoding="utf-8") as fh:
     config = json.load(fh)
 if config.get("listen_also"):
@@ -2443,6 +2686,8 @@ print({LOG_LINE!r}, flush=True)
 
 class Health(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/exit":
+            os._exit(3)
         self.send_response(200 if self.path == "/health" else 404)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -2565,12 +2810,8 @@ def logged_pids(log):
 
 def gone(pid):
     """True when `pid` has exited: it has no stat, or a zombie's."""
-    try:
-        with open(f"/proc/{pid}/stat", "rb") as fh:
-            text = fh.read().decode("ascii", errors="replace")
-    except (FileNotFoundError, ProcessLookupError):
-        return True
-    return render.parse_stat(text).state in render.DEAD
+    found = proc_stat(pid)
+    return found is None or found.state in render.DEAD
 
 
 @LINUX_ONLY
@@ -2632,6 +2873,39 @@ def test_a_lost_heartbeat_stops_the_server_and_its_group(tmp_path, session):
     memory = [line for line in lines if line.get("event") == "memory"]
     assert memory and memory[0]["available"] > 0 and memory[0]["processes"] == 2
     assert all(gone(pid) for pid in logged_pids(log))
+    assert s.code == 1
+
+
+@LINUX_ONLY
+def test_a_server_that_exits_by_itself_ends_the_launcher_with_its_code(
+    tmp_path, monkeypatch, session
+):
+    s = session(heartbeat=60.0, grace=2.0, interval=0.01)
+    exits = render._wait_unreaped
+
+    def exits_and_two_looks(pid):
+        """Let the launcher notice the exit only once the watch has looked twice since."""
+        exits(pid)
+        polls = s.launcher._watch.report()[0]
+        while s.launcher._watch.report()[0] < polls + 2:
+            if s.launcher._watch_stop.wait(0.001):
+                break
+
+    monkeypatch.setattr(render, "_wait_unreaped", exits_and_two_looks)
+    with pinging(s, 1.0):
+        hello(s, tmp_path)
+        ask(s, 2, "files", files=encoded({"config.json": b"{}"}))
+        ready = ask(s, 3, "start", mode="off", min_available=0)
+        connection = http.client.HTTPConnection("127.0.0.1", 8791, timeout=60)
+        connection.request("GET", "/exit")
+        with pytest.raises(ConnectionError):
+            connection.getresponse()
+        connection.close()
+        lines = s.until_end()
+    end = lines[-1]
+    assert (end["why"], end["code"], end["problems"], end["left"]) == ("exit", 3, [], [])
+    # The child it left running is stopped too.
+    assert all(gone(pid) for pid in logged_pids(logged(ready, lines)))
     assert s.code == 1
 
 

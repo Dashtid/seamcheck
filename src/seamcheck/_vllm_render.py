@@ -410,11 +410,16 @@ class Stat(NamedTuple):
 
 
 def parse_stat(text: str) -> Stat:
-    """/proc/<pid>/stat, split after the command's closing parenthesis, which it may contain."""
+    """/proc/<pid>/stat, split after the command's closing parenthesis, which it may contain;
+    ProcessLookupError for a process reaped meanwhile."""
     _, paren, tail = text.rpartition(")")
     fields = tail.split()
     if not paren or len(fields) < 21:
         raise ValueError("a process's stat cannot be read")
+    if fields[1:4] == ["0", "-1", "-1"]:
+        # What the kernel leaves there for a task it released since the read found it
+        # (fs/proc/array.c, do_task_stat): no other has a session of -1.
+        raise ProcessLookupError("a process was reaped as its stat was read")
     numbers = (*fields[1:4], *fields[19:21], fields[17])
     if not all(_NUMBER.fullmatch(field) for field in numbers):
         raise ValueError("a process's stat holds a field that is not a number")
@@ -736,7 +741,8 @@ class Watch:
     it is read, an fd that another file takes over, or a table the kernel lacks.
     Every look must also find the launcher's own listener (`own`, its inode) on 127.0.0.1 in
     /proc/net/tcp, and, once server_listening is set, a listener of the trees on
-    127.0.0.1:PORT.
+    127.0.0.1:PORT, unless the server has exited: that ends the launcher by itself, with its
+    own reason (Launcher._exited).
     """
 
     def __init__(self, proc: Proc, own: int) -> None:
@@ -776,8 +782,10 @@ class Watch:
                     found.append(
                         "the network watch could not look: /proc/net/tcp does not show its socket"
                     )
-                if self.server_listening and not any(
-                    _server_listener(sock, owners) for sock in sockets
+                if (
+                    self.server_listening
+                    and not any(_server_listener(sock, owners) for sock in sockets)
+                    and not self._server_gone(members)
                 ):
                     found.append(f"the server's processes do not listen on {HOST}:{PORT}")
                 listeners = listening(sockets, owners)
@@ -791,6 +799,20 @@ class Watch:
                 if problem not in self._problems:
                     self._problems.append(problem)
             return Look(found, listeners)
+
+    def _server_gone(self, members: Mapping[int, Stat]) -> bool:
+        """True when the server, the root of the last tree, has exited or is exiting, by stats
+        read after the tables: each of its threads lets its memory go before its files, so once
+        its exit has closed its listener, _task_gone sees them all gone. A server that closed
+        its listener and runs on, in any thread, is not gone."""
+        root = self.trees[-1].root
+        if root not in members:
+            return True
+        try:
+            tasks = self.proc.tasks(root)
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+        return all(self._task_gone(root, task, members[root]) for task in tasks)
 
     def _other_sockets(self, owners: Mapping[int, int]) -> list[str]:
         """A problem for each of the trees' sockets in OTHER_TABLES."""
@@ -1570,6 +1592,11 @@ class Launcher:
                 raise LauncherError(
                     "the network watch tripped at ready: " + "; ".join(look.problems)
                 )
+            if f"{HOST}:{PORT}" not in look.listeners:
+                # A look reports no problem for a server that is gone (Watch._server_gone).
+                group.exited.wait(KILL_TIMEOUT)
+                self._check_up(group)
+                raise LauncherError(f"the server does not listen on {HOST}:{PORT} at ready")
         except LauncherError:
             self._release_log()
             raise
@@ -1649,18 +1676,19 @@ class Launcher:
         """Wait for /health to answer 200, then SETTLE seconds for the pump."""
         deadline = time.monotonic() + self.ready_timeout
         while not _healthy():
-            if group.exited.is_set():
-                raise LauncherError(f"the server exited with code {group.code} before ready")
-            if self._ending():
-                raise LauncherError(
-                    f"the server was stopped before ready ({self._why or 'signal'})"
-                )
+            self._check_up(group)
             if time.monotonic() >= deadline:
                 raise LauncherError(f"/health did not answer 200 within {self.ready_timeout:.0f} s")
             self._wake.wait(WAIT_STEP)
         self._wake.wait(SETTLE)
-        if self._ending():
+        self._check_up(group)
+
+    def _check_up(self, group: Group) -> None:
+        """Raise LauncherError, saying why, once the end has begun or the server has exited."""
+        if self._ending() and self._why != "exit":
             raise LauncherError(f"the server was stopped before ready ({self._why or 'signal'})")
+        if group.exited.is_set():
+            raise LauncherError(f"the render server exited with code {group.code}")
 
     def _exited(self) -> None:
         if not self._stopping:
