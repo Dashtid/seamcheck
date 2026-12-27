@@ -25,8 +25,10 @@ build without that option refuses to start.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import os
 import socket
+import struct
 import subprocess
 import time
 from collections.abc import Mapping
@@ -138,8 +140,8 @@ def wait_ready(client: Client, proc: subprocess.Popen[bytes], timeout: float) ->
             last = repr(health)
         except ServerError as err:
             last = str(err)
-        except OSError as err:
-            last = str(err)
+        except (OSError, ValueError, http.client.HTTPException) as err:
+            last = repr(err)[:300]
         time.sleep(0.5)
     raise TimeoutError(f"llama-server not ready after {timeout:.0f}s ({last})")
 
@@ -148,7 +150,16 @@ def port_in_use(port: int) -> bool:
     """True if something already accepts connections on HOST:port."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(1.0)
-        return sock.connect_ex((HOST, port)) == 0
+        if sock.connect_ex((HOST, port)) != 0:
+            return False
+        # On a free port of the system's own range, the socket may have been given that
+        # very port and be connected to itself.
+        own: int = sock.getsockname()[1]
+        if own == port:
+            # Reset, not closed: a socket left in TIME_WAIT would keep the server off the port
+            # for a minute on Linux.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        return own != port
 
 
 def check_identity(client: Client, model: Path) -> None:

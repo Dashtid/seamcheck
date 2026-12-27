@@ -1,5 +1,7 @@
+import http.client
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +15,58 @@ def test_port_in_use():
         port = sock.getsockname()[1]
         assert lab.port_in_use(port) is True
     assert lab.port_in_use(port) is False
+
+
+def test_a_socket_that_connects_to_itself_finds_no_port_in_use_and_leaves_it_free(monkeypatch):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        # The check's socket has the very port it connects to, as the system may give it any
+        # free port of its own range.
+        with monkeypatch.context() as patched:
+            patched.setattr(socket, "socket", lambda *args: sock)
+            assert lab.port_in_use(port) is False
+    # A server can bind the port at once. Closed without a reset, the connection would hold it
+    # for a minute on Linux.
+    socket.create_server(("127.0.0.1", port)).close()
+
+
+class _Health:
+    """A client whose GET /health gives each of `answers` in turn, the last for good."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+
+    def get(self, path):
+        assert path == "/health"
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+@pytest.mark.parametrize(
+    "answer, said",
+    [
+        (http.client.BadStatusLine("GET /health HTTP/1.1\r\n"), "BadStatusLine"),
+        (http.client.IncompleteRead(b""), "IncompleteRead"),
+        (ValueError("Expecting value"), "Expecting value"),
+        (ConnectionRefusedError("refused"), "refused"),
+        ({"status": "loading"}, "loading"),
+    ],
+    ids=["its-own-request", "cut-short", "not-json", "refused", "loading"],
+)
+def test_a_server_not_ready_is_asked_again_until_the_deadline(monkeypatch, answer, said):
+    now = [0.0]
+    clock = SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda seconds: now.append(now.pop() + seconds)
+    )
+    monkeypatch.setattr(lab, "time", clock)
+    running = SimpleNamespace(poll=lambda: None)
+    lab.wait_ready(_Health(answer, {"status": "ok"}), running, timeout=60)
+    assert now == [0.5]
+    with pytest.raises(TimeoutError, match=f"llama-server not ready after 60s .*{said}"):
+        lab.wait_ready(_Health(answer), running, timeout=60)
 
 
 class _Props:

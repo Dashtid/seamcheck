@@ -395,8 +395,8 @@ if sys.platform == "win32":
         k.Process32NextW.restype = boolean
         k.GlobalMemoryStatusEx.argtypes = (ctypes.POINTER(_MemoryStatus),)
         k.GlobalMemoryStatusEx.restype = boolean
-        k.GetSystemTimeAsFileTime.argtypes = (filetime,)
-        k.GetSystemTimeAsFileTime.restype = None
+        k.GetSystemTimePreciseAsFileTime.argtypes = (filetime,)
+        k.GetSystemTimePreciseAsFileTime.restype = None
         k.CreateJobObjectW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p)
         k.CreateJobObjectW.restype = handle
         k.SetInformationJobObject.argtypes = (
@@ -506,9 +506,11 @@ if sys.platform == "win32":
         return int(status.ullAvailPhys)
 
     def system_time() -> int:
-        """The time now, in the 100 ns units WinProcess.created() gives a start time in."""
+        """The time now, in the 100 ns units WinProcess.created() gives a start time in, by
+        the precise clock: GetSystemTimeAsFileTime moves on only as the system timer ticks,
+        and can read earlier than the start time of a process that already runs."""
         now = ctypes.c_ulonglong()
-        _kernel32().GetSystemTimeAsFileTime(ctypes.byref(now))
+        _kernel32().GetSystemTimePreciseAsFileTime(ctypes.byref(now))
         return int(now.value)
 
     def _resume(pid: int) -> None:

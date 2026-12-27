@@ -770,6 +770,13 @@ SLEEPER = [sys.executable, "-I", "-c", "import time; time.sleep(60)"]
 
 
 @WINDOWS_ONLY
+def test_the_time_is_the_precise_clocks():
+    # The other clock stands still between two ticks of the system timer, so that a thousand
+    # reads in a row show a time or two.
+    assert len({hf_lab.system_time() for _ in range(1000)}) > 100
+
+
+@WINDOWS_ONLY
 def test_a_tree_takes_in_no_process_newer_than_its_list_or_older_than_its_parent(tmp_path):
     member = subprocess.Popen(SLEEPER, stdin=subprocess.DEVNULL, cwd=tmp_path)  # noqa: S603
     tree = hf_lab.ProcessTree(hf_lab.PopenProcess(member, "the member"))
